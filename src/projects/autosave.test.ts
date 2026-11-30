@@ -75,12 +75,12 @@ describe('createAutosave', () => {
   });
 
   it('keeps the review claim when the re-save after a demotion skips', async () => {
-    // The rename's write returns the demoted row; the duration-only re-save
-    // that lands behind it is skipped, and the skip must answer with the
-    // server's last confirmed state, not the stale loaded record — otherwise
-    // the save line reverts to plain "Saved" for a project the server just
-    // returned to review (T52). The page wires exactly this: the real
-    // createProjectSave over the API, under the controller's debounce.
+    // The rename's write returns the demoted row; a no-op re-save that lands
+    // behind it is skipped, and the skip must answer with the server's last
+    // confirmed state, not the stale loaded record — otherwise the save line
+    // reverts to plain "Saved" for a project the server just returned to
+    // review (T52). The page wires exactly this: the real createProjectSave
+    // over the API, under the controller's debounce.
     const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
       async () => serverProject({ publicationStatus: 'pending' }),
     );
@@ -102,8 +102,9 @@ describe('createAutosave', () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(saveProject).toHaveBeenCalledTimes(1);
 
-    // The player stamps the duration while the rename's write is in flight.
-    autosave.mutate((c) => ({ ...c, duration: 456.789 }));
+    // A mutation that changes nothing new lands while the rename's write is
+    // in flight.
+    autosave.mutate((c) => ({ ...c }));
     releaseFirstSave();
     await vi.advanceTimersByTimeAsync(500);
 
@@ -141,15 +142,17 @@ describe('createAutosave', () => {
     expect(autosave.status()).toBe('saved');
   });
 
-  it('stays idle on a mutation the server cannot persist — no Saving flash for the in-memory stamp', async () => {
+  it('stays idle on a mutation that changes nothing persisted — no Saving flash for a no-op stamp', async () => {
     const save = vi.fn<(record: ServerProject) => Promise<ServerProject>>(async (record) => record);
-    const autosave = createAutosave(serverProject(), { save });
+    const initial = serverProject();
+    const autosave = createAutosave(initial, { save });
     const seen: SaveStatus[] = [];
     autosave.subscribe((status) => seen.push(status));
 
-    // The player stamps the embed-reported duration; nothing persistable
-    // changed, so the controller must not claim a save is happening.
-    autosave.mutate((c) => ({ ...c, duration: 456.789 }));
+    // A reopened video reports the same duration the record already holds;
+    // nothing persistable changed, so the controller must not claim a save is
+    // happening.
+    autosave.mutate((c) => ({ ...c, duration: initial.duration }));
     await vi.advanceTimersByTimeAsync(5_000);
 
     expect(seen).toEqual([]);
@@ -399,21 +402,46 @@ describe('createAutosave in manual mode', () => {
 });
 
 describe('createProjectSave', () => {
-  it('skips the PATCH when only the in-memory duration changes — a no-op must not demote a published project', async () => {
+  it('persists a duration correction — the embed measured a real length for a bare project', async () => {
+    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
+      async () => initial,
+    );
+    const initial = serverProject({ publicationStatus: 'published', duration: 0 });
+    const save = createProjectSave({ saveProject }, initial);
+
+    // The embed reports the recording's real duration; the correction now
+    // reaches the transport (the duration-persistence migration's grant and
+    // trigger exemption are what make this safe — it never demotes the
+    // project through review on its own).
+    await save({ ...initial, duration: 456.789 });
+
+    expect(saveProject).toHaveBeenCalledTimes(1);
+    expect(saveProject.mock.calls[0]).toEqual([
+      'project-1',
+      {
+        name: initial.name,
+        markers: initial.markers,
+        movements: initial.movements,
+        duration: 456.789,
+      },
+    ]);
+  });
+
+  it('skips the PATCH when a reopened video reports the duration already stored', async () => {
     const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
       async () => initial,
     );
     const initial = serverProject({ publicationStatus: 'published' });
     const save = createProjectSave({ saveProject }, initial);
 
-    // The player stamps the embed-reported duration; the server cannot persist
-    // it, so nothing should reach the transport.
-    await save({ ...initial, duration: 456.789 });
+    // A no-op stamp: the measured duration matches what the record already
+    // holds, so nothing should reach the transport.
+    await save({ ...initial, duration: initial.duration });
 
     expect(saveProject).not.toHaveBeenCalled();
   });
 
-  it('writes a real edit, then skips subsequent duration-only stamps', async () => {
+  it('writes a real edit, then skips a subsequent no-op save', async () => {
     const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
       async () => initial,
     );
@@ -425,12 +453,17 @@ describe('createProjectSave', () => {
     expect(saveProject).toHaveBeenCalledTimes(1);
     expect(saveProject.mock.calls[0]).toEqual([
       'project-1',
-      { name: 'Renamed', markers: initial.markers, movements: initial.movements },
+      {
+        name: 'Renamed',
+        markers: initial.markers,
+        movements: initial.movements,
+        duration: initial.duration,
+      },
     ]);
 
-    // The rename is on the server now; the player's duration stamp must not
+    // The rename is on the server now; re-saving the same state must not
     // PATCH again.
-    await save({ ...renamed, duration: 456.789 });
+    await save(renamed);
     expect(saveProject).toHaveBeenCalledTimes(1);
   });
 
@@ -502,20 +535,20 @@ describe('createProjectSave', () => {
     const initial = serverProject();
     const save = createProjectSave({ saveProject }, initial);
 
-    // The player's in-memory duration stamp changes nothing the server can
-    // persist, so no write happens and no review return can have happened; the
-    // answer is the row the server last confirmed (the loaded one).
-    const result = await save({ ...initial, duration: 456.789 });
+    // A reopened video's duration stamp matches what's already stored, so no
+    // write happens and no review return can have happened; the answer is the
+    // row the server last confirmed (the loaded one).
+    const result = await save({ ...initial, duration: initial.duration });
 
     expect(saveProject).not.toHaveBeenCalled();
     expect(result.publicationStatus).toBe('published');
   });
 
   it('returns the demoted row on a skip after a demoting save — the review claim survives', async () => {
-    // The duration-only re-save that lands after a demoting write must not
-    // resurrect the loaded publication status: the skipped save answers with
-    // the row the server last confirmed (pending), so the save line keeps its
-    // "back to review" claim (T52).
+    // The no-op re-save that lands after a demoting write must not resurrect
+    // the loaded publication status: the skipped save answers with the row
+    // the server last confirmed (pending), so the save line keeps its "back
+    // to review" claim (T52).
     const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
       async () => serverProject({ publicationStatus: 'pending' }),
     );
@@ -525,7 +558,7 @@ describe('createProjectSave', () => {
     const demoted = await save({ ...initial, name: 'Renamed' });
     expect(demoted.publicationStatus).toBe('pending');
 
-    const result = await save({ ...initial, name: 'Renamed', duration: 456.789 });
+    const result = await save({ ...initial, name: 'Renamed' });
 
     expect(saveProject).toHaveBeenCalledTimes(1);
     expect(result.publicationStatus).toBe('pending');

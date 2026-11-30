@@ -21,10 +21,10 @@ export interface PlayerProps {
   controller: AudioController;
   /**
    * A read-only session (T50): the public project view opens a stranger's
-   * published project, which must never be written — not even the duration
-   * stamp, the one write an editing session makes. The player then skips
-   * every mutation and never flushes on unmount; playback, seeking, and the
-   * markers are all read-only either way.
+   * published project, which must never be written — not even a duration
+   * correction, the one write an editing session makes on its own. The player
+   * then skips every mutation and never flushes on unmount; playback,
+   * seeking, and the markers are all read-only either way.
    */
   readOnly?: boolean;
   /**

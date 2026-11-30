@@ -27,6 +27,12 @@ const viewsMigrationUrl = resolve(
   'supabase/migrations/20261028000000_project_views.sql',
 );
 
+/** The duration-persistence migration — the grant and the review trigger it redefines. */
+const durationMigrationUrl = resolve(
+  process.cwd(),
+  'supabase/migrations/20261129000000_persist_measured_duration.sql',
+);
+
 /**
  * The baseline migration's contracts, pinned the way the seed test pins the
  * seed: what an actor can and cannot read or write is the database's own rule,
@@ -332,6 +338,53 @@ describe('the project views migration', () => {
   });
 
   it('never drops or renames', () => {
+    expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
+    expect(migration).not.toMatch(/\brename\s+to\b/i);
+  });
+});
+
+/**
+ * The duration-persistence migration. The column was already in the baseline
+ * (it is part of recording identity, written only at creation); this file's
+ * contract is the grant that lets an owner correct the placeholder, and the
+ * review trigger's redefinition that keeps that correction from moving a
+ * project through the queue by itself.
+ */
+describe('the duration-persistence migration', () => {
+  const migration = readFileSync(durationMigrationUrl, 'utf8');
+
+  it('grants the client an update on duration, and nothing else', () => {
+    expect(migration).toMatch(/grant update \(duration\) on public\.projects to authenticated;/);
+    expect(migration).not.toMatch(/grant insert/);
+    expect(migration).not.toMatch(/grant (select|delete|all)/);
+  });
+
+  it('moves a project through the queue only on a change to its own content', () => {
+    expect(migration).toMatch(
+      /content_changed :=\s+new\.name is distinct from old\.name\s+or new\.markers is distinct from old\.markers\s+or new\.movements is distinct from old\.movements;/,
+    );
+    expect(migration).toMatch(
+      /if old\.publication_status = 'published' then\s+if content_changed and not public\.user_is_trusted\(new\.owner_id\) then\s+new\.publication_status = 'pending';/,
+    );
+    expect(migration).toMatch(
+      /if old\.publication_status = 'rejected' then\s+if content_changed then[\s\S]*?when public\.user_is_trusted\(new\.owner_id\) then 'published'/,
+    );
+  });
+
+  it('leaves the private-project bypass and the new-submission gate untouched', () => {
+    expect(migration).toMatch(/if new\.visibility = 'private' then\s+return new;/);
+    expect(migration).toMatch(
+      /if old\.visibility = 'private' and new\.visibility = 'public' then[\s\S]*?else 'pending'/,
+    );
+  });
+
+  it('does not stamp updated_at when only duration (or view_count) moves', () => {
+    expect(migration).toMatch(
+      /create or replace trigger projects_set_updated_at[\s\S]*?when \(\s+old\.name is distinct from new\.name\s+or old\.markers is distinct from new\.markers\s+or old\.movements is distinct from new\.movements\s+or old\.visibility is distinct from new\.visibility\s+or old\.naming is distinct from new\.naming\s+or old\.publication_status is distinct from new\.publication_status\s+\)/,
+    );
+  });
+
+  it('is a migration, not a baseline — it never drops or renames', () => {
     expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
     expect(migration).not.toMatch(/\brename\s+to\b/i);
   });

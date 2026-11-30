@@ -138,8 +138,8 @@ export function MarkingsPage({ projectsApi, controllerFactory, onNotice }: Marki
           autosave: createAutosave(project, {
             // The same wire the project page saves through: a write reaches the
             // server only when a persisted field has actually changed, so a
-            // visit that edits nothing sends nothing — the recording load's
-            // duration stamp is not a persisted field.
+            // visit that edits nothing — including a reopened video whose
+            // measured duration matches the record — sends nothing.
             save: createProjectSave(projectsApi, project),
             // The save-mode rule (T56, ADR-0007), decided once from the project
             // as the server returned it: a published or rejected public project

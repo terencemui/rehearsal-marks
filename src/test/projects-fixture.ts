@@ -68,11 +68,13 @@ export function fakeProjectsApi(): FakeProjectsApi {
   }
 
   /**
-   * The T49 review trigger's general rule, for the fakes that write: it is
-   * row-level, not column-aware, so *any* write to a public project that was
-   * not already pending returns it to the queue — an edit, a rename, or, since
-   * T72, a naming change. The server enforces one exception the fake has no
-   * notion of: a trusted owner's write stays published.
+   * The T49 review trigger's general rule, for the fakes that write: any
+   * write to a public project that was not already pending returns it to the
+   * queue — an edit, a rename, or, since T72, a naming change. A duration
+   * correction is the one exception (the duration-persistence migration):
+   * `saveProject` below only calls this when real content changed. The server
+   * enforces a second exception the fake has no notion of: a trusted owner's
+   * write stays published.
    */
   function afterWrite(project: ServerProject): PublicationStatus {
     return project.visibility === 'public' && project.publicationStatus !== 'pending'
@@ -130,16 +132,26 @@ export function fakeProjectsApi(): FakeProjectsApi {
       if (project === undefined) {
         throw new ProjectsError('This project was not found.', 'not-found');
       }
+      // A duration correction is not content — mirrors the migration's
+      // `content_changed` guard, which is what keeps it from moving a
+      // project through the queue or bumping updated_at by itself.
+      const contentChanged =
+        (update.name !== undefined && update.name !== project.name) ||
+        (update.markers !== undefined &&
+          JSON.stringify(update.markers) !== JSON.stringify(project.markers)) ||
+        (update.movements !== undefined &&
+          JSON.stringify(update.movements) !== JSON.stringify(project.movements));
       const next: ServerProject = {
         ...project,
         name: update.name ?? project.name,
         markers: update.markers ?? project.markers,
         movements: update.movements ?? project.movements,
-        updatedAt: Date.now(),
+        duration: update.duration ?? project.duration,
+        updatedAt: contentChanged ? Date.now() : project.updatedAt,
       };
       // See afterWrite: the returned row and the list badge both reflect the
       // demotion an edit to a published public project causes.
-      next.publicationStatus = afterWrite(project);
+      next.publicationStatus = contentChanged ? afterWrite(project) : project.publicationStatus;
       projects.set(id, next);
       return next;
     }),
