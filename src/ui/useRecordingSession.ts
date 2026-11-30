@@ -58,10 +58,12 @@ export interface RecordingSession {
  * The recording session behind a player surface: it owns the container the
  * embed loads into, runs the load once per session (again on a retry), and
  * stamps the measured duration into the record's in-memory copy — the ruler's
- * fallback length when the video is private, removed, or region-blocked. The
- * server never sees that stamp: the save wire skips a write whose persisted
- * fields are unchanged, so it neither demotes a published project through
- * review nor reorders the list. A read-only session (T50) makes no mutation
+ * fallback length when the video is private, removed, or region-blocked. That
+ * stamp now persists (the duration-persistence migration), but only as a
+ * correction: the server-side trigger exemption keeps it from demoting a
+ * published project through review or reordering the list by itself, and the
+ * save wire still skips the write entirely when the measured duration matches
+ * what the record already holds. A read-only session (T50) makes no mutation
  * at all.
  *
  * Teardown is the session's too: on unmount the pending write settles, the

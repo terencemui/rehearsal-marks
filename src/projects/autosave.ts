@@ -47,8 +47,9 @@ export interface Autosave {
   get(): ServerProject;
   /**
    * Applies a mutation to the current record and schedules a save. A mutation
-   * that changes nothing the server can persist — the player's in-memory
-   * duration stamp — and has nothing pending does not dirty the controller.
+   * that changes nothing persistable — a duration stamp equal to what the
+   * record already holds, or an edit session that returned to its loaded
+   * state — and has nothing pending does not dirty the controller.
    */
   mutate(fn: (current: ServerProject) => ServerProject): ServerProject;
   status(): SaveStatus;
@@ -175,13 +176,14 @@ export function createAutosave(
 
     mutate(fn) {
       current = fn(current);
-      // A mutation the server cannot persist — the player's in-memory duration
-      // stamp, or an edit session that returned to its loaded state — must not
-      // dirty the controller when nothing is pending: dirtying would flash
-      // Saving…→Saved around a write the wire would skip. The exception is a
-      // pending or in-flight save (currentVersion > savedVersion): there the
-      // record may have diverged mid-write, and the version bookkeeping must
-      // stay ahead so the pending save's continuation re-runs and reconciles.
+      // A mutation that changes nothing persistable — a duration stamp that
+      // matches what was last saved, or an edit session that returned to its
+      // loaded state — must not dirty the controller when nothing is pending:
+      // dirtying would flash Saving…→Saved around a write the wire would skip.
+      // The exception is a pending or in-flight save (currentVersion >
+      // savedVersion): there the record may have diverged mid-write, and the
+      // version bookkeeping must stay ahead so the pending save's
+      // continuation re-runs and reconciles.
       if (
         currentVersion === savedVersion &&
         sameProjection(persistedProjection(current), lastSavedProjection)
@@ -223,16 +225,18 @@ export function createAutosave(
 }
 
 /**
- * The fields an owner may persist to the server — exactly the update grant
- * the T49 migration gives the client. Everything else the record carries
- * (duration, the recording identity, the review state, stamps) is not
- * client-writable, so it is deliberately absent from a save.
+ * The fields an owner may persist to the server — the update grant the T49
+ * migration gives the client, plus `duration` (the duration-persistence
+ * migration). Everything else the record carries (the rest of the recording
+ * identity, the review state, stamps) is not client-writable, so it is
+ * deliberately absent from a save.
  */
 function persistedProjection(project: ServerProject): ProjectUpdate {
   return {
     name: project.name,
     markers: project.markers,
     movements: project.movements,
+    duration: project.duration,
   };
 }
 
@@ -245,6 +249,7 @@ function persistedProjection(project: ServerProject): ProjectUpdate {
 function sameProjection(a: ProjectUpdate, b: ProjectUpdate): boolean {
   return (
     a.name === b.name &&
+    a.duration === b.duration &&
     JSON.stringify(a.markers) === JSON.stringify(b.markers) &&
     JSON.stringify(a.movements) === JSON.stringify(b.movements)
   );
@@ -264,14 +269,13 @@ export interface ProjectSaveApi {
 
 /**
  * The autosave's save callback for a server project — the wire that decides
- * whether a mutation actually reaches the server. The player's one in-session
- * mutation, stamping the embed-reported duration, changes nothing the server
- * can persist; PATCHing anyway would hit the moderation gate's re-review
- * trigger (T49) and silently return a published public project to pending for
- * a change no one made. So a save that leaves the persisted fields unchanged
- * is skipped, and the last-known server state advances only on success — a
- * failed write stays different from the current record, so the next mutation
- * (or the error card's retry) re-saves it.
+ * whether a mutation actually reaches the server. The player's duration stamp
+ * now persists (the duration-persistence migration), but a save still skips
+ * when it would leave the persisted fields unchanged — a reopened video whose
+ * duration already matches the record, or the session's initial flush — so a
+ * visit that corrects nothing never PATCHes. The last-known server state
+ * advances only on success — a failed write stays different from the current
+ * record, so the next mutation (or the error card's retry) re-saves it.
  */
 export function createProjectSave(
   api: ProjectSaveApi,

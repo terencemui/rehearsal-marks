@@ -1846,10 +1846,12 @@ describe('App route-as-session project page (T45)', () => {
     await waitForPlayerSettled();
   });
 
-  it('browser Back returns to the Projects list, and the visit wrote nothing', async () => {
+  it('browser Back returns to the Projects list, flushing the load\'s duration correction', async () => {
     // Into the player: the load's measured duration differs from the stored
-    // one, but under ADR-0006 duration is in-memory only — the autosave skips
-    // the PATCH, so the server row is untouched however long the visit lasts.
+    // one, so the correction now reaches the server — the duration-
+    // persistence migration's trigger exemption keeps it from demoting the
+    // project through review on its own — while name and markers stay
+    // unchanged.
     const user = userEvent.setup();
     const api = fakeProjectsApi();
     api.seed(serverProject({ id: 'p1', name: 'Brahms Op. 118 No. 2', duration: 372 }));
@@ -1868,9 +1870,12 @@ describe('App route-as-session project page (T45)', () => {
     await go(-1);
     await waitForWorkspaceRow('Brahms Op. 118 No. 2');
 
-    // No write reached the server — duration, markers, and name all unchanged.
-    expect(api.get('p1')).toEqual(expect.objectContaining({ duration: 372 }));
-    expect(api.saveProject).not.toHaveBeenCalled();
+    // The duration correction reached the server; name and markers untouched.
+    expect(api.get('p1')).toEqual(expect.objectContaining({ duration: 500 }));
+    expect(api.saveProject).toHaveBeenCalledWith(
+      'p1',
+      expect.objectContaining({ duration: 500 }),
+    );
   });
 
   it('navigating from one project page to another closes the first and opens the second', async () => {

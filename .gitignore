@@ -30,3 +30,5 @@ coverage
 
 # Supabase CLI cache (supabase link/db push)
 supabase/.temp/
+.vercel
+.env*

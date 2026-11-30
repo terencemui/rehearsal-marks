@@ -58,12 +58,14 @@ export function createSupabaseProjectsApi(
 
     async saveProject(id, update) {
       await requireSession(client);
-      // The update grant only: name, markers, movements. Anything the caller
-      // did not set stays absent, so a partial edit never resets siblings.
+      // The update grant only: name, markers, movements, duration. Anything
+      // the caller did not set stays absent, so a partial edit never resets
+      // siblings.
       const row: Record<string, unknown> = {};
       if (update.name !== undefined) row.name = update.name;
       if (update.markers !== undefined) row.markers = update.markers;
       if (update.movements !== undefined) row.movements = update.movements;
+      if (update.duration !== undefined) row.duration = update.duration;
       // Return the row the server holds after the write — the review trigger
       // may have demoted a published edit to pending, and the caller surfaces
       // that (T52). The owner's own select grant covers the returned row.

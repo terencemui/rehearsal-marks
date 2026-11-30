@@ -147,11 +147,11 @@ describe('Player', () => {
     await waitForPlayerSettled();
   });
 
-  it('keeps the media duration learned from the load in memory, never persisting it', async () => {
-    // The duration stamp is the player's only in-session mutation, and it is
-    // in-memory only (T51): the server never persists it, so the flush's save
-    // wire — a change nothing the server can write — is skipped, and a
-    // published public project is never PATCHed back to review over it.
+  it('persists the media duration learned from the load — correcting a bare project\'s placeholder', async () => {
+    // The duration stamp is the player's one in-session mutation. It now
+    // persists as a correction (the duration-persistence migration's grant
+    // and trigger exemption keep it from demoting a published project
+    // through review on its own).
     const api = fakeProjectsApi();
     const record = serverProject({ duration: 0 });
     const autosave = createAutosave(record, { save: createProjectSave(api, record) });
@@ -162,7 +162,12 @@ describe('Player', () => {
     expect(autosave.get().duration).toBe(42);
     unmount();
 
-    await waitFor(() => expect(api.saveProject).not.toHaveBeenCalled());
+    await waitFor(() =>
+      expect(api.saveProject).toHaveBeenCalledWith(
+        record.id,
+        expect.objectContaining({ duration: 42 }),
+      ),
+    );
     expect(controller.destroy).toHaveBeenCalled();
   });
 
@@ -2690,10 +2695,11 @@ describe('Player — YouTube projects', () => {
     expect(wheel.defaultPrevented).toBe(false);
   });
 
-  it('keeps the embed-reported duration in memory, so the ruler stays honest', async () => {
-    // The embed's duration is in-memory only (T51): it corrects the ruler's
-    // timeline but never reaches the server — the save wire skips it, and a
-    // published public project is never demoted over it.
+  it('persists the embed-reported duration, correcting the ruler\'s timeline on the server too', async () => {
+    // The embed's duration corrects the ruler's timeline, and now persists as
+    // a correction too (the duration-persistence migration's trigger
+    // exemption keeps it from demoting a published public project on its
+    // own).
     const api = fakeProjectsApi();
     const record = serverProject({ duration: 0 });
     const autosave = createAutosave(record, { save: createProjectSave(api, record) });
@@ -2704,7 +2710,12 @@ describe('Player — YouTube projects', () => {
 
     expect(autosave.get().duration).toBe(372.5);
     unmount();
-    await waitFor(() => expect(api.saveProject).not.toHaveBeenCalled());
+    await waitFor(() =>
+      expect(api.saveProject).toHaveBeenCalledWith(
+        record.id,
+        expect.objectContaining({ duration: 372.5 }),
+      ),
+    );
   });
 
   describe('the practice split view (T27)', () => {

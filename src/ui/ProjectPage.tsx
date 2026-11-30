@@ -107,8 +107,9 @@ export function ProjectPage({ projectsApi, controllerFactory, onExitStatus, onNo
         built = {
           projectId: id,
           autosave: createAutosave(project, {
-            // The wire: persist only what changes (and nothing when the
-            // player's in-memory duration stamp is the only mutation).
+            // The wire: persist only what changes — including a duration
+            // correction, and nothing when a reopened video reports the same
+            // duration the record already holds.
             save: createProjectSave(projectsApi, project),
           }),
           controller: controllerFactory(),
