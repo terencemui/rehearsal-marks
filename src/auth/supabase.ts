@@ -46,27 +46,42 @@ export function readAuthEnv(
   return { url, anonKey };
 }
 
+/** What GoTrue adds to the return address when a sign-in fails. */
+const OAUTH_ERROR_PARAMS = ['error', 'error_code', 'error_description'];
+
 /**
- * The failure markers Google's OAuth return leaves in the URL fragment when
- * consent is denied or the provider reports an error (e.g. `#error=access_denied`).
+ * Whether one part of the address — its query or its fragment — carries an
+ * OAuth error return: the provider sends the user back with these when consent
+ * is denied or the provider reports an error (e.g. `#error=access_denied`).
  */
-export function isOAuthErrorReturn(hash: string): boolean {
-  if (!hash.startsWith('#')) return false;
-  const params = new URLSearchParams(hash.slice(1));
-  return params.has('error') || params.has('error_code') || params.has('error_description');
+export function isOAuthErrorReturn(part: string): boolean {
+  const params = new URLSearchParams(part.replace(/^[#?]/, ''));
+  return OAUTH_ERROR_PARAMS.some((name) => params.has(name));
 }
 
 /**
- * Strips an OAuth error return from the URL. supabase-js leaves `#error=...`
- * in place after a failed return and, seeing it during initialization, aborts
- * session recovery — a denied consent would otherwise pin an already
- * signed-in user to anonymous indefinitely. Only an OAuth error fragment is
- * removed; the page keeps its path, query, and any unrelated fragment.
+ * Strips an OAuth error return from the URL. GoTrue writes the error into the
+ * query and the fragment alike, and supabase-js reads both: seeing it in
+ * either during initialization, it aborts session recovery — a denied consent
+ * would otherwise pin an already signed-in user to anonymous — and, since
+ * sign-in returns to the current path and query, an error left in the query
+ * would come back with the next successful return and fail that one too. The
+ * page keeps its path, the rest of its query, and any unrelated fragment.
  * Returns true when an error return was cleared.
  */
 export function clearOAuthErrorReturn(): boolean {
-  if (!isOAuthErrorReturn(window.location.hash)) return false;
-  history.replaceState(null, '', window.location.pathname + window.location.search);
+  const { pathname, search, hash } = window.location;
+  const inQuery = isOAuthErrorReturn(search);
+  const inFragment = isOAuthErrorReturn(hash);
+  if (!inQuery && !inFragment) return false;
+  let query = search;
+  if (inQuery) {
+    const params = new URLSearchParams(search);
+    for (const name of OAUTH_ERROR_PARAMS) params.delete(name);
+    const kept = params.toString();
+    query = kept === '' ? '' : `?${kept}`;
+  }
+  history.replaceState(null, '', pathname + query + (inFragment ? '' : hash));
   return true;
 }
 

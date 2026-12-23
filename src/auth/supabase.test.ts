@@ -97,6 +97,30 @@ describe('clearOAuthErrorReturn', () => {
     expect(window.location.hash).toBe('#notes');
   });
 
+  it('strips the copy GoTrue writes into the query, keeping the page’s own query', () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/gallery/abc?error=access_denied&error_code=x&error_description=denied&x=1#error=access_denied&error_description=denied&sb=',
+    );
+
+    expect(clearOAuthErrorReturn()).toBe(true);
+
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      '/gallery/abc?x=1',
+    );
+  });
+
+  it('keeps an unrelated fragment when only the query carries the error', () => {
+    window.history.replaceState(null, '', '/projects?error=access_denied#notes');
+
+    expect(clearOAuthErrorReturn()).toBe(true);
+
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      '/projects#notes',
+    );
+  });
+
   it('returns true only when an OAuth error return was cleared', () => {
     window.history.replaceState(null, '', '/projects#error=access_denied&error_description=denied');
     expect(clearOAuthErrorReturn()).toBe(true);
@@ -138,6 +162,22 @@ describe('createSupabaseAuth', () => {
     expect(hashWhenClientCreated).toBe('');
     expect(window.location.pathname).toBe('/projects');
     expect(window.location.hash).toBe('');
+  });
+
+  it('does not carry a failed return into the next sign-in’s redirectTo', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/gallery/abc?x=1&error=access_denied&error_description=denied#error=access_denied',
+    );
+    const auth = createSupabaseAuth(GOOD_AUTH_ENV);
+
+    await auth.signInWithGoogle();
+
+    expect(signInWithOAuth).toHaveBeenCalledWith({
+      provider: 'google',
+      options: { redirectTo: `${window.location.origin}/gallery/abc?x=1` },
+    });
   });
 
   it('passes redirectTo with the current origin, path, and query without the fragment', async () => {
