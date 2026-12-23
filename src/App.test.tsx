@@ -4,6 +4,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { LoadOptions } from './audio';
+import { ProjectsError } from './projects/errors';
 import { renderApp, VIDEO_ID, VIDEO_TITLE, YOUTUBE_CANONICAL } from './test/app-fixture';
 import { mockAuth } from './test/auth-fixture';
 import type { MockAuthBackend } from './test/auth-fixture';
@@ -845,7 +846,7 @@ describe('App project visibility', () => {
     await openCardMore(user, 'Brahms Op. 118 No. 2');
     await user.click(screen.getByRole('button', { name: 'Make private' }));
 
-    expect(await screen.findByText('Save failed.')).toBeInTheDocument();
+    expect(await screen.findByText('This project was not found.')).toBeInTheDocument();
     expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
     expect(screen.queryByText('Brahms Op. 118 No. 2')).not.toBeInTheDocument();
   });
@@ -906,7 +907,7 @@ describe('App project naming', () => {
       'measures',
     );
 
-    expect(await screen.findByText('Save failed.')).toBeInTheDocument();
+    expect(await screen.findByText('This project was not found.')).toBeInTheDocument();
     expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
     expect(screen.queryByText('Brahms Op. 118 No. 2')).not.toBeInTheDocument();
   });
@@ -2597,6 +2598,374 @@ describe('Sign-in restore, list loading, and OAuth error return (T123)', () => {
     expect(window.location.hash).toBe('');
     expect(await screen.findByRole('button', { name: OWNER.name })).toBeInTheDocument();
     expect(await screen.findByRole('alert')).toHaveTextContent(/didn't work/i);
+  });
+});
+
+describe('Workspace action queue, error reasons, and notice clearing (T128)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  it('runs naming, make private, and rename in order, keeps the new name, and shows Saving… until the queue empties', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+
+    const order: string[] = [];
+    const dNaming = deferred();
+    const dVisibility = deferred();
+    const dRename = deferred();
+
+    const realSetNaming = vi.mocked(api.setNaming).getMockImplementation()!;
+    const realSetVisibility = vi.mocked(api.setVisibility).getMockImplementation()!;
+    const realSaveProject = vi.mocked(api.saveProject).getMockImplementation()!;
+
+    vi.mocked(api.setNaming).mockImplementation(async (id, naming) => {
+      order.push(`naming:${naming}`);
+      await dNaming.promise;
+      return realSetNaming(id, naming);
+    });
+    vi.mocked(api.setVisibility).mockImplementation(async (id, visibility) => {
+      order.push(`visibility:${visibility}`);
+      await dVisibility.promise;
+      return realSetVisibility(id, visibility);
+    });
+    vi.mocked(api.saveProject).mockImplementation(async (id, update) => {
+      order.push(`rename:${update.name}`);
+      await dRename.promise;
+      return realSaveProject(id, update);
+    });
+
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Naming for Brahms Op. 118 No. 2' }),
+      'measures',
+    );
+    await user.click(screen.getByRole('button', { name: 'Make private' }));
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'Queued Name{enter}');
+
+    // Only the first write has started; status is Saving….
+    expect(order).toEqual(['naming:measures']);
+    expect(screen.getByRole('status')).toHaveTextContent('Saving…');
+
+    await act(async () => {
+      dNaming.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(order).toEqual(['naming:measures', 'visibility:private']));
+    expect(screen.getByRole('status')).toHaveTextContent('Saving…');
+
+    await act(async () => {
+      dVisibility.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(order).toEqual(['naming:measures', 'visibility:private', 'rename:Queued Name']),
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('Saving…');
+
+    await act(async () => {
+      dRename.resolve();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('Queued Name')).toBeInTheDocument();
+    expect(api.get('project-1')).toMatchObject({
+      naming: 'measures',
+      visibility: 'private',
+      name: 'Queued Name',
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('Saving…')).not.toBeInTheDocument();
+    });
+  });
+
+  it('keeps two quick clicks on Make private private', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject({ visibility: 'public', publicationStatus: 'published' }));
+    const d1 = deferred();
+    const d2 = deferred();
+    const calls: string[] = [];
+    const realSetVisibility = vi.mocked(api.setVisibility).getMockImplementation()!;
+    vi.mocked(api.setVisibility).mockImplementation(async (id, visibility) => {
+      calls.push(visibility);
+      await (calls.length === 1 ? d1.promise : d2.promise);
+      return realSetVisibility(id, visibility);
+    });
+
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    const btn = screen.getByRole('button', { name: 'Make private' });
+    await user.click(btn);
+    await user.click(btn);
+
+    expect(calls).toEqual(['private']);
+    await act(async () => {
+      d1.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(calls).toEqual(['private', 'private']));
+    await act(async () => {
+      d2.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByText('Saving…')).not.toBeInTheDocument());
+    expect(api.get('project-1')?.visibility).toBe('private');
+  });
+
+  it('creates a project asked for while a card action is still running, once that action ends', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const naming = deferred();
+    const realSetNaming = vi.mocked(api.setNaming).getMockImplementation()!;
+    vi.mocked(api.setNaming).mockImplementation(async (id, value) => {
+      await naming.promise;
+      return realSetNaming(id, value);
+    });
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Naming for Brahms Op. 118 No. 2' }),
+      'measures',
+    );
+
+    await pasteLink(user, YOUTUBE_CANONICAL);
+    expect(api.createProject).not.toHaveBeenCalled();
+
+    await act(async () => {
+      naming.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(api.createProject).toHaveBeenCalledTimes(1));
+    expect(api.get('project-1')?.naming).toBe('measures');
+    await waitForPlayerSettled();
+  });
+
+  it('skips a queued rename if the project was deleted by the earlier action', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const dDelete = deferred();
+    const realDelete = vi.mocked(api.deleteProject).getMockImplementation()!;
+    vi.mocked(api.deleteProject).mockImplementation(async (id) => {
+      await dDelete.promise;
+      return realDelete(id);
+    });
+
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'Too Late{enter}');
+
+    await act(async () => {
+      dDelete.resolve();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('clears a delete failure when a retry succeeds, without letting the trailing refresh hide it', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    api.failNext('deleteProject');
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Something went wrong deleting the project.',
+    );
+
+    // Retry — should clear the error and leave no alert.
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('shows banned and expired-session errors beside the link field on create', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+
+    vi.mocked(api.createProject).mockRejectedValueOnce(
+      new ProjectsError('This account is suspended from editing projects.', 'banned'),
+    );
+    await pasteLink(user, YOUTUBE_CANONICAL);
+    const region = screen.getByRole('region', { name: 'Create project' });
+    expect(await within(region).findByRole('alert')).toHaveTextContent(/suspended/i);
+
+    vi.mocked(api.createProject).mockRejectedValueOnce(
+      new ProjectsError('Your session expired. Sign in again to do that.', 'not-signed-in'),
+    );
+    await user.click(within(region).getByRole('button', { name: /create from link/i }));
+    expect(await within(region).findByRole('alert')).toHaveTextContent(/sign in/i);
+  });
+
+  it('re-reads the list and tells the user to check it when create times out', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    const realCreate = vi.mocked(api.createProject).getMockImplementation()!;
+    vi.mocked(api.createProject).mockImplementationOnce(async (values) => {
+      // Simulate the write reaching the server before the client timed out.
+      await realCreate(values);
+      throw new ProjectsError('The request timed out. Check your connection and try again.', 'fetch-failed', {
+        timedOut: true,
+      });
+    });
+
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+
+    await pasteLink(user, YOUTUBE_CANONICAL);
+    const region = screen.getByRole('region', { name: 'Create project' });
+    expect(await within(region).findByRole('alert')).toHaveTextContent(/check/i);
+    expect(await screen.findByRole('button', { name: `Open ${VIDEO_TITLE}` })).toBeInTheDocument();
+  });
+
+  it('shows the error message directly for banned/not-signed-in on rename and delete', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    vi.mocked(api.saveProject).mockRejectedValueOnce(
+      new ProjectsError('This account is suspended from editing projects.', 'banned'),
+    );
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'Blocked{enter}');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/suspended/i);
+    expect(screen.queryByText('Save failed.')).not.toBeInTheDocument();
+
+    vi.mocked(api.deleteProject).mockRejectedValueOnce(
+      new ProjectsError('Your session expired. Sign in again to do that.', 'not-signed-in'),
+    );
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/sign in/i);
+  });
+
+  it('clears a list-read error on the next successful list read, and never mentions saving', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const auth = mockAuth(OWNER);
+    renderApp({ api, auth, initialEntry: '/projects' });
+    expect(await screen.findByText('Brahms Op. 118 No. 2')).toBeInTheDocument();
+
+    // Trigger a failed list refresh via leaving a project page.
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
+    api.failNext('listMyProjects');
+    await user.click(wordmark());
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('link', { name: 'My projects' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Something went wrong reading the project list.');
+    expect(alert.textContent).not.toMatch(/sav/i);
+
+    // Another open and return runs a successful list refresh -> clears the read error.
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
+    await user.click(wordmark());
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('link', { name: 'My projects' }));
+
+    await screen.findByText('Brahms Op. 118 No. 2');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('clears an open error on the next successful open', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const auth = mockAuth(OWNER);
+    renderApp({ api, auth, initialEntry: '/projects' });
+    expect(await screen.findByText('Brahms Op. 118 No. 2')).toBeInTheDocument();
+
+    // Failed open bounces to /projects with the open notice.
+    api.failNext('getProject');
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't open that project. Try again.");
+
+    // Successful open clears it; returning to /projects shows no alert.
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
+    await user.click(wordmark());
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('link', { name: 'My projects' }));
+
+    await screen.findByText('Brahms Op. 118 No. 2');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('does not clear an open error on an unrelated background list refresh, and clears it on a new action', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const { auth, navigateTo } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    // Trigger a failed open so the open notice is set.
+    api.failNext('getProject');
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't open that project. Try again.");
+
+    // Visiting an unrelated page and returning does not clear it.
+    await navigateTo('/privacy');
+    await navigateTo('/projects');
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't open that project. Try again.");
+
+    // Starting a new workspace action clears it.
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Make private' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
   });
 });
 

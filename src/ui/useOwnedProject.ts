@@ -81,6 +81,8 @@ export function useOwnedProject({
       .getProject(id)
       .then((result) => {
         if (cancelled || idRef.current !== id) return;
+        // The read answered, so an earlier failure to open is over (T128).
+        onNoticeRef.current(null);
         if (result.kind === 'missing') {
           setState({ kind: 'missing', id, authUserId: startedForUserId });
           return;
