@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Navigate, useParams } from 'react-router';
 import type { AudioController } from '../audio';
-import type { AuthState } from '../auth';
+import type { AuthState, NewTabSignInResult } from '../auth';
 import {
   activeRowId,
   addMarker,
@@ -41,6 +41,8 @@ import { usePlayerKeys } from './playerKeys';
 import { tearDownProjectSession, useRecordingSession } from './useRecordingSession';
 import { useNavigationBlocker, useTabCloseGuard } from './exitGuards';
 import { useShiftHeld } from './useShiftHeld';
+import { useSessionAuth } from './useSessionAuth';
+import type { ActiveSessionGuard } from './useSessionAuth';
 import './markings.css';
 
 /** One markings page session: the autosave over the loaded project and its controller. */
@@ -51,6 +53,8 @@ interface MarkingsSession {
   projectName: string;
   autosave: Autosave;
   controller: AudioController;
+  ownerUserIdRef: { current: string | null };
+  wrongUserRef: { current: boolean };
 }
 
 /** The outcome reported to the shell when a loaded markings session ends (T125). */
@@ -75,6 +79,10 @@ export interface MarkingsPageProps {
   authState: AuthState;
   /** Starts Google sign-in from the signed-out not-found page. */
   onSignIn: () => void;
+  /** Opens Google sign-in in a new tab from the save line without leaving (T127). */
+  onSignInInNewTab?: () => Promise<NewTabSignInResult>;
+  /** Registers this page's sign-out / account-delete guard with the app shell (T127). */
+  onRegisterSessionGuard?: (guard: ActiveSessionGuard | null) => void;
 }
 
 /**
@@ -120,6 +128,8 @@ export function MarkingsPage({
   onNotice,
   authState,
   onSignIn,
+  onSignInInNewTab,
+  onRegisterSessionGuard,
 }: MarkingsPageProps) {
   const { id } = useParams();
   const read = useOwnedProject({ id, projectsApi, authState, onNotice });
@@ -129,24 +139,42 @@ export function MarkingsPage({
   onExitRef.current = onExit;
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
+  const authUserIdRef = useRef<string | null>(
+    authState.kind === 'signed-in' ? authState.user.id : null,
+  );
+  authUserIdRef.current = authState.kind === 'signed-in' ? authState.user.id : null;
 
   useEffect(() => {
     if (ownedProject === null) {
       setSession(null);
       return;
     }
+    const ownerUserIdRef = { current: authUserIdRef.current };
+    const wrongUserRef = { current: false };
+    const baseSave = createProjectSave(projectsApi, ownedProject, {
+      onSaved: () => onSavedRef.current(ownedProject.id),
+    });
+    const save = Object.assign(
+      async (record: Parameters<typeof baseSave>[0], options?: Parameters<typeof baseSave>[1]) => {
+        if (wrongUserRef.current) {
+          throw new ProjectsError('This project was not found.', 'not-found');
+        }
+        return baseSave(record, options);
+      },
+      { adopt: baseSave.adopt },
+    );
     const built: MarkingsSession = {
       projectId: ownedProject.id,
       projectName: ownedProject.name,
+      ownerUserIdRef,
+      wrongUserRef,
       autosave: createAutosave(ownedProject, {
         // Content saves never carry `duration`; the measured length is sent
         // separately as a best-effort duration-only correction (T122).
         // `onSaved` reports only actual content writes (or recovered lost
         // replies) that succeeded — never skipped no-ops or duration
         // corrections (T125, T126).
-        save: createProjectSave(projectsApi, ownedProject, {
-          onSaved: () => onSavedRef.current(ownedProject.id),
-        }),
+        save,
         correctDuration: createDurationSave(projectsApi, ownedProject.id),
         // The save-mode rule (T56, ADR-0007), decided once from the project
         // as the server returned it: a published or rejected public project
@@ -202,6 +230,11 @@ export function MarkingsPage({
       key={session.projectId}
       autosave={session.autosave}
       controller={session.controller}
+      authState={authState}
+      ownerUserIdRef={session.ownerUserIdRef}
+      wrongUserRef={session.wrongUserRef}
+      onSignInInNewTab={onSignInInNewTab}
+      onRegisterSessionGuard={onRegisterSessionGuard}
     />
   );
 }
@@ -209,6 +242,11 @@ export function MarkingsPage({
 interface MarkingsSurfaceProps {
   autosave: Autosave;
   controller: AudioController;
+  authState: AuthState;
+  ownerUserIdRef: { current: string | null };
+  wrongUserRef: { current: boolean };
+  onSignInInNewTab?: () => Promise<NewTabSignInResult>;
+  onRegisterSessionGuard?: (guard: ActiveSessionGuard | null) => void;
 }
 
 /**
@@ -219,7 +257,15 @@ interface MarkingsSurfaceProps {
  * project — the page itself mounts and unmounts around the read, which hooks
  * cannot follow.
  */
-function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
+function MarkingsSurface({
+  autosave,
+  controller,
+  authState,
+  ownerUserIdRef,
+  wrongUserRef,
+  onSignInInNewTab,
+  onRegisterSessionGuard,
+}: MarkingsSurfaceProps) {
   const session = useRecordingSession({ autosave, controller });
   const { record, mutate } = session;
   // The playback view of the recording — the shared derivation (T55), the same
@@ -460,6 +506,23 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
   /** The boundary the correction keys correct, when the block is on a movement's row. */
   const blockMovement = record.movements.find((movement) => movement.id === blockRow) ?? null;
 
+  const {
+    wrongUser,
+    sessionRestored,
+    signOutPromptOpen,
+    stayFromSignOut,
+    discardAndSignOut,
+    leavingRef,
+  } = useSessionAuth({
+    autosave,
+    authState,
+    ownerUserIdRef,
+    wrongUserRef,
+    hasDraft,
+    onDiscardDrafts: clearDrafts,
+    onRegisterGuard: onRegisterSessionGuard,
+  });
+
   // The mode the session was built in, read off the autosave that owns it: this
   // page shows a Save control exactly when the project waits for one.
   const needsCommit = autosave.mode === 'manual';
@@ -483,16 +546,22 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
    * Whether there is a commit for the Save control to make — `hasDraft` or
    * `uncommitted` less the write already in flight, an unresolved conflict
    * (where only Load that version or Keep this version may resolve it, T126),
-   * and a save the server refused for breaking row limits (`invalid-project`),
-   * which retrying the same payload will not fix until the owner edits the
-   * document. Save commits any typed text first, then writes waiting work or
-   * retries a refused save.
+   * a different signed-in User (T127), and a save refusal that retrying will
+   * not fix (`invalid-project`, `banned`, `not-found`, or `not-signed-in`
+   * until the same User returns, T127). Save commits any typed text first,
+   * then writes waiting work or retries a refused save.
    */
   const saveError = status === 'error' ? autosave.error() : null;
-  const saveRejected = saveError instanceof ProjectsError && saveError.code === 'invalid-project';
+  const saveUnrecoverable =
+    saveError instanceof ProjectsError &&
+    (saveError.code === 'invalid-project' ||
+      saveError.code === 'banned' ||
+      saveError.code === 'not-found' ||
+      (saveError.code === 'not-signed-in' && !sessionRestored));
   const canCommit =
+    !wrongUser &&
     status !== 'conflict' &&
-    (hasDraft || status === 'dirty' || (status === 'error' && !saveRejected));
+    (hasDraft || status === 'dirty' || (status === 'error' && !saveUnrecoverable));
   /**
    * Whether an in-app exit would cost work only the owner can settle (T60) —
    * uncommitted text still sitting in a field in either save mode (T131),
@@ -504,7 +573,9 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
   const hasWorkToLose =
     hasDraft ||
     (uncommitted && (needsCommit || status === 'error' || status === 'conflict'));
-  const blocker = useNavigationBlocker(hasWorkToLose);
+  const hasWorkToLoseRef = useRef(hasWorkToLose);
+  hasWorkToLoseRef.current = hasWorkToLose;
+  const blocker = useNavigationBlocker(() => hasWorkToLoseRef.current && !leavingRef.current);
   useTabCloseGuard(uncommitted);
 
   /**
@@ -932,10 +1003,11 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     markers: labeled,
     duration,
     settled: session.settled,
-    // The leave prompt takes the keyboard while it is up (T60): a mark placed
-    // or a seek made behind the question would be changing the very work the
-    // owner is being asked about.
-    inert: blocker.state === 'blocked',
+    // The leave prompt takes the keyboard while it is up (T60, T127): a mark
+    // placed or a seek made behind the question would be changing the very work
+    // the owner is being asked about.
+    // Nor for another User, from whom the project is hidden.
+    inert: blocker.state === 'blocked' || signOutPromptOpen || wrongUser,
     onAddMarker: addAtPlayhead,
     // The correction keys act on the row the playhead is on and on nothing
     // else, so before the first mark they do nothing at all. Which kind of row
@@ -990,7 +1062,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     onDraftChange: setDraftEntry,
     onNudgeStart: startNudgePress,
     isPressingNudge,
-    navBlocked: blocker.state === 'blocked',
+    navBlocked: blocker.state === 'blocked' || signOutPromptOpen,
   };
 
   return (
@@ -1010,9 +1082,19 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
           }}
         />
       )}
+      {signOutPromptOpen && (
+        <UnsavedChangesDialog
+          intent="sign-out"
+          onStay={stayFromSignOut}
+          onDiscard={discardAndSignOut}
+        />
+      )}
       <div className="markings-save-bar">
         <SaveStatusLine
           autosave={autosave}
+          onSignInInNewTab={onSignInInNewTab}
+          wrongUser={wrongUser}
+          sessionRestored={sessionRestored}
           onLoadServerVersion={() => {
             clearDrafts();
             setAliasError(null);
@@ -1029,7 +1111,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
             void autosave.keepLocalVersion().catch(() => {});
           }}
         />
-        {needsCommit && (
+        {needsCommit && !wrongUser && (
           <button
             type="button"
             className="markings-save"
@@ -1049,80 +1131,84 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
             Save changes
           </button>
         )}
-        {needsCommit && <p className="markings-save-note">{RETURN_TO_REVIEW_NOTE}</p>}
+        {needsCommit && !wrongUser && <p className="markings-save-note">{RETURN_TO_REVIEW_NOTE}</p>}
       </div>
-      <RecordingSurface
-        controller={controller}
-        record={record}
-        videoRef={session.containerRef}
-        settled={session.settled}
-        loadFailed={session.loadFailed}
-        onRetryLoad={session.retryLoad}
-        // The stave (T98): the authoring page hands the shared surface's
-        // timeline slot the same strip the practice surface draws (`Player`)
-        // — the drawing itself is unchanged, and this is the authoring page
-        // handing one over rather than a second one being built.
-        timeline={
-          <Stave
-            markers={labeled}
-            naming={naming}
-            passedId={passedId}
-            movements={record.movements}
-            duration={duration}
-            currentTime={playback.currentTime}
-            onSeek={(time) => controller.seek(time)}
-          />
-        }
-        side={(markersMaxHeight) =>
-          // Empty means empty of everything the column holds (T58): a recording
-          // with its movements laid out and no marks in them yet is a project
-          // being filled, and the panel is what shows the boundaries back.
-          labeled.length === 0 && record.movements.length === 0 ? (
-            <MarkingsEmptyState
-              onAddMarker={addAtPlayhead}
-              onAddMovement={addMovementAtPlayhead}
-              addDisabled={!session.settled}
-              movementAddError={movementAddError}
-            />
-          ) : (
-            // The same panel the practice surface shows: the same rows, the
-            // same derived labels, the same movement grouping — and the rows
-            // jump the recording when clicked. What changes on this page is
-            // only what can be done to them (T56), which the authoring surface
-            // supplies.
-            <MarkersPanel
+      {/* Hidden rather than unmounted while another User is signed in (T127):
+          the project is not theirs to see, and its owner may yet return to it. */}
+      <div hidden={wrongUser}>
+        <RecordingSurface
+          controller={controller}
+          record={record}
+          videoRef={session.containerRef}
+          settled={session.settled}
+          loadFailed={session.loadFailed}
+          onRetryLoad={session.retryLoad}
+          // The stave (T98): the authoring page hands the shared surface's
+          // timeline slot the same strip the practice surface draws (`Player`)
+          // — the drawing itself is unchanged, and this is the authoring page
+          // handing one over rather than a second one being built.
+          timeline={
+            <Stave
               markers={labeled}
-              movements={record.movements}
               naming={naming}
-              duration={duration}
               passedId={passedId}
-              // The row the correction block goes on, and so the row the panel
-              // follows (T64) — resolved here, where the pin is held, so the row
-              // the panel draws the block in is the row this page corrects. The
-              // active row is derived from the playhead rather than picked out by
-              // a click, so it is never stale: a mark placed a moment ago is the
-              // row the playhead has just passed.
-              blockRowId={blockRow}
-              onSeek={(marker) => {
-                // The click says which row it asked for (#220): a mark's row,
-                // even one standing on a boundary.
-                forgetTimeError(marker.id);
-                setChosenId(marker.id);
-                controller.seek(marker.time);
-              }}
-              onSeekMovement={(movement) => {
-                // The click says which row it asked for (#220): the band,
-                // even over a mark standing on it.
-                forgetMovementTimeError(movement.id);
-                setChosenId(movement.id);
-                controller.seek(movement.start);
-              }}
-              maxHeight={markersMaxHeight ?? undefined}
-              authoring={authoring}
+              movements={record.movements}
+              duration={duration}
+              currentTime={playback.currentTime}
+              onSeek={(time) => controller.seek(time)}
             />
-          )
-        }
-      />
+          }
+          side={(markersMaxHeight) =>
+            // Empty means empty of everything the column holds (T58): a recording
+            // with its movements laid out and no marks in them yet is a project
+            // being filled, and the panel is what shows the boundaries back.
+            labeled.length === 0 && record.movements.length === 0 ? (
+              <MarkingsEmptyState
+                onAddMarker={addAtPlayhead}
+                onAddMovement={addMovementAtPlayhead}
+                addDisabled={!session.settled}
+                movementAddError={movementAddError}
+              />
+            ) : (
+              // The same panel the practice surface shows: the same rows, the
+              // same derived labels, the same movement grouping — and the rows
+              // jump the recording when clicked. What changes on this page is
+              // only what can be done to them (T56), which the authoring surface
+              // supplies.
+              <MarkersPanel
+                markers={labeled}
+                movements={record.movements}
+                naming={naming}
+                duration={duration}
+                passedId={passedId}
+                // The row the correction block goes on, and so the row the panel
+                // follows (T64) — resolved here, where the pin is held, so the row
+                // the panel draws the block in is the row this page corrects. The
+                // active row is derived from the playhead rather than picked out by
+                // a click, so it is never stale: a mark placed a moment ago is the
+                // row the playhead has just passed.
+                blockRowId={blockRow}
+                onSeek={(marker) => {
+                  // The click says which row it asked for (#220): a mark's row,
+                  // even one standing on a boundary.
+                  forgetTimeError(marker.id);
+                  setChosenId(marker.id);
+                  controller.seek(marker.time);
+                }}
+                onSeekMovement={(movement) => {
+                  // The click says which row it asked for (#220): the band,
+                  // even over a mark standing on it.
+                  forgetMovementTimeError(movement.id);
+                  setChosenId(movement.id);
+                  controller.seek(movement.start);
+                }}
+                maxHeight={markersMaxHeight ?? undefined}
+                authoring={authoring}
+              />
+            )
+          }
+        />
+      </div>
     </>
   );
 }

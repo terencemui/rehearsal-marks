@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useBlocker } from 'react-router';
-import type { Blocker } from 'react-router';
+import type { Blocker, BlockerFunction } from 'react-router';
 
 /**
  * The two ways out of a page, and the two different questions they ask (T60,
@@ -37,7 +37,7 @@ import type { Blocker } from 'react-router';
  * blocker, whose own `state` is `'blocked'` for the different fact that a
  * navigation is being held right now.
  */
-export function useNavigationBlocker(hasWorkToLose: boolean): Blocker {
+export function useNavigationBlocker(hasWorkToLose: boolean | BlockerFunction): Blocker {
   return useBlocker(hasWorkToLose);
 }
 

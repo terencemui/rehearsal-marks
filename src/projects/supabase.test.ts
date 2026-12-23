@@ -267,6 +267,34 @@ describe('createSupabaseProjectsApi writes', () => {
     }
   });
 
+  it('tells a session the server will not renew from a server it cannot reach', async () => {
+    const expire = (): void => {
+      const key = Object.keys(localStorage).find((name) => name.endsWith('-auth-token'))!;
+      const session = JSON.parse(localStorage.getItem(key)!) as Record<string, unknown>;
+      localStorage.setItem(key, JSON.stringify({ ...session, expires_at: 1 }));
+    };
+
+    const refused = setupAdapter(() =>
+      jsonResponse({ code: 'refresh_token_not_found', message: 'Invalid Refresh Token' }, 400),
+    );
+    expire();
+    await expect(refused.api.setNaming(projectId, 'letters')).rejects.toMatchObject({
+      code: 'not-signed-in',
+    });
+
+    localStorage.clear();
+    vi.useFakeTimers();
+    const unreachable = setupAdapter(() => {
+      throw new TypeError('Failed to fetch');
+    });
+    expire();
+    const outcome = expect(unreachable.api.setNaming(projectId, 'letters')).rejects.toMatchObject({
+      code: 'fetch-failed',
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await outcome;
+  });
+
   it('uses distinct read and write fetch-failed wording, and reads never mention saving', async () => {
     const readFail = setupAdapter(() => jsonResponse({ message: 'boom', code: '500' }, 500));
     const readErr = await readFail.api.listMyProjects().catch((err: unknown) => err);
