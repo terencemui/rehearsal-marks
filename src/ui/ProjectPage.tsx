@@ -11,6 +11,7 @@ import { NotFoundPage } from './NotFoundPage';
 import { Player } from './Player';
 import { SaveStatusLine } from './SaveStatusLine';
 import { useOwnedProject } from './useOwnedProject';
+import { tearDownProjectSession } from './useRecordingSession';
 
 /** One project page session: the autosave over the loaded project and its controller. */
 interface ProjectSession {
@@ -79,22 +80,6 @@ export function ProjectPage({
   const onExitStatusRef = useRef(onExitStatus);
   onExitStatusRef.current = onExitStatus;
 
-  /**
-   * Page teardown (the authoritative exit): settle the pending write and
-   * report the result, then release. The player's own safety-net teardown
-   * runs first (child cleanups), and its flush typically already wrote — so
-   * this flush is the no-op; the report is the point, and it lands after the
-   * write, before the workspace re-reads the list.
-   */
-  function tearDown({ autosave, controller }: ProjectSession): void {
-    controller.destroy();
-    void autosave
-      .flush()
-      .then(() => onExitStatusRef.current('idle'))
-      .catch(() => onExitStatusRef.current('error'))
-      .finally(() => autosave.dispose());
-  }
-
   useEffect(() => {
     if (ownedProject === null) {
       setSession(null);
@@ -112,7 +97,11 @@ export function ProjectPage({
     };
     setSession(built);
     return () => {
-      tearDown(built);
+      tearDownProjectSession({
+        autosave: built.autosave,
+        controller: built.controller,
+        onSettled: (failed) => onExitStatusRef.current(failed ? 'error' : 'idle'),
+      });
     };
     // The session is rebuilt only when the loaded owned project, the api, or
     // the seam changes — never on the shell's incidental re-renders or a later

@@ -37,7 +37,7 @@ import { UnsavedChangesDialog } from './UnsavedChangesDialog';
 import { useLabeledPlayback } from './useLabeledPlayback';
 import { useOwnedProject } from './useOwnedProject';
 import { usePlayerKeys } from './playerKeys';
-import { useRecordingSession } from './useRecordingSession';
+import { tearDownProjectSession, useRecordingSession } from './useRecordingSession';
 import { useNavigationBlocker, useTabCloseGuard } from './exitGuards';
 import { useShiftHeld } from './useShiftHeld';
 import './markings.css';
@@ -46,8 +46,17 @@ import './markings.css';
 interface MarkingsSession {
   /** The project id this session was built for — keys the surface by project. */
   projectId: string;
+  /** The project name as loaded, used when a final exit write fails (T125). */
+  projectName: string;
   autosave: Autosave;
   controller: AudioController;
+}
+
+/** The outcome reported to the shell when a loaded markings session ends (T125). */
+export interface MarkingsExit {
+  projectId: string;
+  projectName: string;
+  failed: boolean;
 }
 
 export interface MarkingsPageProps {
@@ -55,6 +64,10 @@ export interface MarkingsPageProps {
   projectsApi: ProjectsApi;
   /** Test seam: the audio controller each page session runs on. */
   controllerFactory: () => AudioController;
+  /** The shell's exit channel: called after a session's final write settles (T125). */
+  onExit: (exit: MarkingsExit) => void;
+  /** Called when a content save for this project succeeds on the server (T125). */
+  onSaved: (projectId: string) => void;
   /** The workspace's failure channel — a page whose record cannot be read must be heard. */
   onNotice: (notice: string | null) => void;
   /** The shell's session state — decides the missing-project sign-in prompt and re-read. */
@@ -101,6 +114,8 @@ export interface MarkingsPageProps {
 export function MarkingsPage({
   projectsApi,
   controllerFactory,
+  onExit,
+  onSaved,
   onNotice,
   authState,
   onSignIn,
@@ -109,6 +124,10 @@ export function MarkingsPage({
   const read = useOwnedProject({ id, projectsApi, authState, onNotice });
   const ownedProject = read.kind === 'owned' ? read.project : null;
   const [session, setSession] = useState<MarkingsSession | null>(null);
+  const onExitRef = useRef(onExit);
+  onExitRef.current = onExit;
+  const onSavedRef = useRef(onSaved);
+  onSavedRef.current = onSaved;
 
   useEffect(() => {
     if (ownedProject === null) {
@@ -117,10 +136,22 @@ export function MarkingsPage({
     }
     const built: MarkingsSession = {
       projectId: ownedProject.id,
+      projectName: ownedProject.name,
       autosave: createAutosave(ownedProject, {
         // Content saves never carry `duration`; the measured length is sent
         // separately as a best-effort duration-only correction (T122).
-        save: createProjectSave(projectsApi, ownedProject),
+        // Wrapping the api here reports only actual content writes that
+        // succeeded — never skipped no-ops or duration corrections (T125).
+        save: createProjectSave(
+          {
+            async saveProject(projectId, update) {
+              const saved = await projectsApi.saveProject(projectId, update);
+              onSavedRef.current(projectId);
+              return saved;
+            },
+          },
+          ownedProject,
+        ),
         correctDuration: createDurationSave(projectsApi, ownedProject.id),
         // The save-mode rule (T56, ADR-0007), decided once from the project
         // as the server returned it: a published or rejected public project
@@ -137,10 +168,17 @@ export function MarkingsPage({
     };
     setSession(built);
     return () => {
-      // The surface's own session teardown runs first (child cleanups), so
-      // releasing here is the safety net beneath it.
-      built.controller.destroy();
-      built.autosave.dispose();
+      tearDownProjectSession({
+        autosave: built.autosave,
+        controller: built.controller,
+        onSettled(failed) {
+          onExitRef.current({
+            projectId: built.projectId,
+            projectName: built.projectName,
+            failed,
+          });
+        },
+      });
     };
     // The session is rebuilt only when the loaded owned project, the api, or
     // the seam changes — never on the shell's incidental re-renders or a later

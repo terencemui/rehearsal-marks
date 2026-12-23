@@ -14,6 +14,7 @@ import { GalleryScreen } from './ui/GalleryScreen';
 import { LandingScreen } from './ui/LandingScreen';
 import { PrivacyPolicy, TermsOfService } from './ui/Legal';
 import { MarkingsPage } from './ui/MarkingsPage';
+import type { MarkingsExit } from './ui/MarkingsPage';
 import { Navbar } from './ui/Navbar';
 import { NotWiredUpScreen } from './ui/NotWiredUpScreen';
 import { ProjectPage } from './ui/ProjectPage';
@@ -107,8 +108,14 @@ function WiredApp({
    */
   const location = useLocation();
   const [notice, setNotice] = useState<string | null>(null);
+  /** Durable alert for a Markings page write that failed after leaving (T125). */
+  const [saveFailure, setSaveFailure] = useState<{ projectId: string; message: string } | null>(
+    null,
+  );
   /** The user session — starts restoring until the first event, answer, or timeout. */
   const [authState, setAuthState] = useState<AuthState>({ kind: 'restoring' });
+  const authKindRef = useRef<AuthState['kind']>('restoring');
+  authKindRef.current = authState.kind;
   /**
    * Remembers an OAuth error return cleared before the auth client was built,
    * surviving React StrictMode's dev effect replay and test doubles that ignore
@@ -216,6 +223,7 @@ function WiredApp({
       setProjects(null);
       setStatus('idle');
       setNotice(null);
+      setSaveFailure(null);
       return;
     }
     void refreshProjects();
@@ -259,7 +267,33 @@ function WiredApp({
    */
   function handleExitStatus(exitStatus: SaveStatus): void {
     setStatus(exitStatus);
-    if (authState.kind === 'signed-in') void refreshProjects();
+    if (authKindRef.current === 'signed-in') void refreshProjects();
+  }
+
+  /**
+   * The markings page's exit channel (T125): waits for the final write (if any)
+   * before re-reading the list, and raises a durable alert naming the project
+   * if that write failed. Signed out, neither the alert nor the list read runs.
+   */
+  function handleMarkingsExit({ projectId, projectName, failed }: MarkingsExit): void {
+    if (authKindRef.current !== 'signed-in') return;
+    if (failed) {
+      setSaveFailure({
+        projectId,
+        message: `Your last changes to "${projectName}" couldn't be saved.`,
+      });
+    }
+    void refreshProjects();
+  }
+
+  /** A later successful content save dismisses the alert for that project only (T125). */
+  function handleProjectSaved(projectId: string): void {
+    setSaveFailure((current) => (current?.projectId === projectId ? null : current));
+  }
+
+  /** A new workspace action dismisses any lingering markings save failure alert (T125). */
+  function handleDismissSaveFailure(): void {
+    setSaveFailure(null);
   }
 
   /**
@@ -314,8 +348,10 @@ function WiredApp({
                       projects={projects}
                       status={status}
                       notice={notice}
+                      saveAlert={saveFailure?.message ?? null}
                       onStatus={setStatus}
                       onNotice={setNotice}
+                      onDismissSaveFailure={handleDismissSaveFailure}
                       refreshProjects={refreshProjects}
                       fetchTitle={fetchTitle}
                       getNavigateToken={() => navigateTokenRef.current}
@@ -363,6 +399,8 @@ function WiredApp({
                   <MarkingsPage
                     projectsApi={projectsApiRef.current}
                     controllerFactory={controllerFactory}
+                    onExit={handleMarkingsExit}
+                    onSaved={handleProjectSaved}
                     onNotice={setNotice}
                     authState={authState}
                     onSignIn={handleSignIn}

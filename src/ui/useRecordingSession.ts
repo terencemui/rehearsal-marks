@@ -190,3 +190,34 @@ export function useRecordingSession({
     }, []),
   };
 }
+
+export interface TearDownProjectSessionOptions {
+  autosave: Autosave;
+  controller: AudioController;
+  /** Called on a microtask once the final flush settles (or right away in manual mode). */
+  onSettled: (failed: boolean) => void;
+}
+
+/**
+ * Shared route teardown for `ProjectPage` and `MarkingsPage` (T45, T125):
+ * destroys the audio controller, waits for any `auto` session's pending flush
+ * to settle (never flushing a `manual` session), reports whether that flush
+ * failed, and disposes the autosave.
+ */
+export function tearDownProjectSession({
+  autosave,
+  controller,
+  onSettled,
+}: TearDownProjectSessionOptions): void {
+  controller.destroy();
+  if (autosave.mode !== 'auto') {
+    autosave.dispose();
+    void Promise.resolve().then(() => onSettled(false));
+    return;
+  }
+  void autosave
+    .flush()
+    .then(() => onSettled(false))
+    .catch(() => onSettled(true))
+    .finally(() => autosave.dispose());
+}
