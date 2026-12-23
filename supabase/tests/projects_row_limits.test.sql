@@ -818,17 +818,17 @@ select lives_ok(
 -- ---------------------------------------------------------------------------
 
 select throws_ok(
-  $$select public.project_js_trim('abc')$$,
+  $$select internal.project_js_trim('abc')$$,
   '42501', null,
   'anon cannot execute project_js_trim'
 );
 select throws_ok(
-  $$select public.valid_project_markers('[]'::jsonb)$$,
+  $$select internal.valid_project_markers('[]'::jsonb)$$,
   '42501', null,
   'anon cannot execute valid_project_markers'
 );
 select throws_ok(
-  $$select public.valid_project_movements('[]'::jsonb)$$,
+  $$select internal.valid_project_movements('[]'::jsonb)$$,
   '42501', null,
   'anon cannot execute valid_project_movements'
 );

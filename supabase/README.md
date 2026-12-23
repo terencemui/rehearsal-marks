@@ -22,6 +22,36 @@ authorization boundary.
 - `tests/` — pgTAP tests run against the local database by `npm run test:db`
   and in CI (see **Database tests** below).
 
+## Internal schema
+
+PostgREST exposes only the schemas listed in `[api] schemas` in `config.toml`
+(`public` and `graphql_public`). Database helpers that exist for RLS policies,
+triggers, or `CHECK` constraints — and that no client or maintainer query calls
+directly — live in the unexposed `internal` schema rather than `public`:
+
+- `internal.user_banned(uuid)`
+- `internal.user_is_trusted(uuid)`
+- `internal.project_js_trim(text)`
+- `internal.valid_project_markers(jsonb)`
+- `internal.valid_project_movements(jsonb)`
+- `internal.is_duration_edit(double precision, double precision)`
+
+Functions that the app or maintainer docs call directly stay in `public`
+(`record_project_view`, `delete_my_account`, `moderate_project`). Trigger
+functions (`returns trigger`) are not exposed by PostgREST and stay in `public`
+beside their triggers.
+
+When adding a new database helper:
+
+1. Put it in `internal`, never `public`, unless a client or maintainer must call
+   it as an RPC.
+2. `revoke execute on function ... from public, anon, authenticated, service_role;`
+   and then `grant execute` explicitly only to the roles that evaluate the
+   policy, trigger, or constraint calling it (default privileges differ between
+   hosted and local Supabase, so revoking from `public` alone is not enough).
+3. Keep `security definer` helpers pinned with `set search_path = public` and
+   schema-qualified table names.
+
 ## Database tests
 
 `npm run test:db` runs the pgTAP suite in `supabase/tests/` against the local
