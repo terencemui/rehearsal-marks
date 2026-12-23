@@ -212,7 +212,7 @@ export function ProjectsScreen({
   return (
     <section aria-label="Projects" className="workspace">
       <div className="workspace-header">
-        <h2>My Projects</h2>
+        <h1 tabIndex={-1}>My Projects</h1>
         {createControl}
       </div>
       {/* The plain "Saved" state is dropped (T114 follow-up) — it only ever

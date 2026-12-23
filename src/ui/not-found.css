@@ -10,7 +10,7 @@
   text-align: center;
 }
 
-.not-found h2 {
+.not-found h1 {
   margin: 0 0 8px;
   font: 600 20px/1.2 var(--serif);
   color: var(--ink);

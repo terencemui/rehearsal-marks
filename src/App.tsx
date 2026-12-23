@@ -11,6 +11,7 @@ import { ProjectsError } from './projects/errors';
 import type { ProjectSummary } from './projects/types';
 import { isOwnerProjectPath, MARKINGS_ROUTE, PROJECT_ROUTE } from './routes';
 import { fetchYouTubeTitle } from './youtube';
+import { DocumentTitle, SITE_NAME } from './ui/documentTitle';
 import { GalleryScreen } from './ui/GalleryScreen';
 import { LandingScreen } from './ui/LandingScreen';
 import { PrivacyPolicy, TermsOfService } from './ui/Legal';
@@ -22,6 +23,7 @@ import { ProjectPage } from './ui/ProjectPage';
 import { PublicProjectView } from './ui/PublicProjectView';
 import { LegalLine } from './ui/UserControl';
 import type { ActiveSessionGuard } from './ui/useSessionAuth';
+import { useRouteFocus } from './ui/useRouteFocus';
 import { WorkspaceScreen } from './ui/WorkspaceScreen';
 import type { MutationQueueState } from './ui/WorkspaceScreen';
 import './ui/app.css';
@@ -118,6 +120,8 @@ function WiredApp({
    * navigation token that a slow create reads before it lands.
    */
   const location = useLocation();
+  const pageRef = useRef<HTMLDivElement>(null);
+  useRouteFocus(pageRef);
   const navigate = useNavigate();
   const pathnameRef = useRef(location.pathname);
   pathnameRef.current = location.pathname;
@@ -412,7 +416,7 @@ function WiredApp({
           onSignOut={handleSignOut}
           onDeleteAccount={handleDeleteAccount}
         />
-        <div className={`${railClass} app-page`}>
+        <div className={`${railClass} app-page`} ref={pageRef}>
           <Routes>
             {/* The front door (T50): the public gallery. The api is created on
                 mount (T51's "first factory wins" rule); the null guard below is
@@ -432,7 +436,9 @@ function WiredApp({
             <Route
               path="/projects"
               element={
-                authState.kind === 'restoring' ? null : authState.kind === 'signed-in' ? (
+                authState.kind === 'restoring' ? (
+                  <DocumentTitle title={SITE_NAME} />
+                ) : authState.kind === 'signed-in' ? (
                   projectsApiRef.current === null ? null : (
                     <WorkspaceScreen
                       projectsApi={projectsApiRef.current}

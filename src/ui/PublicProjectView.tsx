@@ -4,6 +4,7 @@ import type { AudioController } from '../audio';
 import type { Autosave } from '../projects/autosave';
 import type { PublicProject, ProjectsApi } from '../projects';
 import type { ServerProject } from '../projects/types';
+import { pageTitle, SITE_NAME, useDocumentTitle } from './documentTitle';
 import { NotFoundPage } from './NotFoundPage';
 import { Player } from './Player';
 import './public-project.css';
@@ -35,7 +36,26 @@ export function PublicProjectView({ api, controllerFactory }: PublicProjectViewP
   const [session, setSession] = useState<{ autosave: Autosave; controller: AudioController } | null>(
     null,
   );
-  const [state, setState] = useState<'loading' | 'not-found' | 'error' | 'ready'>('loading');
+  const [status, setStatus] = useState<
+    { id: string; kind: 'not-found' | 'error' | 'ready' } | { kind: 'loading' }
+  >({ kind: 'loading' });
+  const state =
+    id === undefined
+      ? 'not-found'
+      : status.kind !== 'loading' && status.id === id
+        ? status.kind
+        : 'loading';
+  const currentProject =
+    state === 'ready' && session !== null && session.autosave.get().id === id
+      ? session.autosave.get()
+      : null;
+  useDocumentTitle(
+    state === 'not-found'
+      ? pageTitle('Not found')
+      : currentProject !== null
+        ? pageTitle(currentProject.name)
+        : SITE_NAME,
+  );
   /**
    * The routed id as of the latest render. A read's resolution is compared
    * against this, not just the effect's `cancelled` flag: the cleanup that
@@ -49,14 +69,14 @@ export function PublicProjectView({ api, controllerFactory }: PublicProjectViewP
 
   useEffect(() => {
     if (id === undefined) {
-      setState('not-found');
+      setStatus({ kind: 'loading' });
       return;
     }
     let cancelled = false;
     let built: { autosave: Autosave; controller: AudioController } | null = null;
     // A new id is a fresh view: drop the old session, then read the row.
     setSession(null);
-    setState('loading');
+    setStatus({ kind: 'loading' });
     void api
       .getPublicProject(id)
       .then((project) => {
@@ -64,20 +84,20 @@ export function PublicProjectView({ api, controllerFactory }: PublicProjectViewP
         // its player (or its not-found) under a URL it no longer names.
         if (cancelled || idRef.current !== id) return;
         if (project === null) {
-          setState('not-found');
+          setStatus({ id, kind: 'not-found' });
           return;
         }
         const autosave = readOnlyAutosave(projectRecordFrom(project));
         const controller = controllerFactory();
         built = { autosave, controller };
         setSession(built);
-        setState('ready');
+        setStatus({ id, kind: 'ready' });
         // Fire-and-forget: a failed count never costs the visitor the page.
         void api.recordView(id).catch(() => {});
       })
       .catch(() => {
         if (cancelled || idRef.current !== id) return;
-        setState('error');
+        setStatus({ id, kind: 'error' });
       });
     return () => {
       cancelled = true;
@@ -97,7 +117,7 @@ export function PublicProjectView({ api, controllerFactory }: PublicProjectViewP
   if (state === 'error') {
     return (
       <section className="public-project-error" role="alert">
-        <h2>Couldn’t open that project</h2>
+        <h1 tabIndex={-1}>Couldn’t open that project</h1>
         <p className="public-project-error-copy">
           The gallery couldn’t be reached. Check your connection and try again.
         </p>
@@ -108,7 +128,7 @@ export function PublicProjectView({ api, controllerFactory }: PublicProjectViewP
     );
   }
   // The row read is in flight — the view paints nothing until it lands.
-  if (session === null) return null;
+  if (session === null || currentProject === null) return null;
 
   return (
     <div className="public-project">

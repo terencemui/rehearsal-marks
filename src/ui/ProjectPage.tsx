@@ -8,6 +8,7 @@ import type { ProjectsApi } from '../projects/api';
 import { ProjectsError } from '../projects/errors';
 import type { SaveStatus } from '../projects/autosave';
 import { galleryPath, markingsPath } from '../routes';
+import { DocumentTitle, pageTitle, SITE_NAME, useDocumentTitle } from './documentTitle';
 import { NotFoundPage } from './NotFoundPage';
 import { Player } from './Player';
 import { SaveStatusLine } from './SaveStatusLine';
@@ -142,14 +143,19 @@ export function ProjectPage({
     return <Navigate to={galleryPath(read.id)} replace />;
   }
   if (read.kind === 'missing') {
-    return <NotFoundPage onSignIn={read.showSignIn ? onSignIn : undefined} />;
+    return (
+      <>
+        <DocumentTitle title={pageTitle('Not found')} />
+        <NotFoundPage onSignIn={read.showSignIn ? onSignIn : undefined} />
+      </>
+    );
   }
   if (read.kind === 'failed') {
     return <Navigate to="/projects" replace />;
   }
   if (ownedProject === null || session === null || session.projectId !== ownedProject.id) {
     // The record read or session setup is in flight — paint nothing until ready.
-    return null;
+    return <DocumentTitle title={SITE_NAME} />;
   }
 
   // Keyed by project: a fresh recording must start a fresh player — the zoom
@@ -187,6 +193,8 @@ function ProjectSessionView({
     wrongUserRef: session.wrongUserRef,
     onRegisterGuard: onRegisterSessionGuard,
   });
+  // A project hidden from another User (T127) is not named in their tab either.
+  useDocumentTitle(wrongUser ? SITE_NAME : pageTitle(session.autosave.get().name));
 
   return (
     <>

@@ -30,6 +30,7 @@ import { requiresExplicitSave } from '../projects/types';
 import { galleryPath } from '../routes';
 import { MarkingsAddControls, MarkersHead, MarkersPanel } from './MarkersPanel';
 import type { DraftFieldKey, MarkingsAddControlsProps, MarkersAuthoring } from './MarkersPanel';
+import { DocumentTitle, pageTitle, SITE_NAME, useDocumentTitle } from './documentTitle';
 import { NotFoundPage } from './NotFoundPage';
 import { RecordingSurface } from './RecordingSurface';
 import { SaveStatusLine } from './SaveStatusLine';
@@ -212,14 +213,19 @@ export function MarkingsPage({
     return <Navigate to={galleryPath(read.id)} replace />;
   }
   if (read.kind === 'missing') {
-    return <NotFoundPage onSignIn={read.showSignIn ? onSignIn : undefined} />;
+    return (
+      <>
+        <DocumentTitle title={pageTitle('Not found')} />
+        <NotFoundPage onSignIn={read.showSignIn ? onSignIn : undefined} />
+      </>
+    );
   }
   if (read.kind === 'failed') {
     return <Navigate to="/projects" replace />;
   }
   if (ownedProject === null || session === null || session.projectId !== ownedProject.id) {
     // The record read or session setup is in flight — paint nothing until ready.
-    return null;
+    return <DocumentTitle title={SITE_NAME} />;
   }
 
   // Keyed by project: a fresh recording must start a fresh session — the
@@ -522,6 +528,9 @@ function MarkingsSurface({
     onDiscardDrafts: clearDrafts,
     onRegisterGuard: onRegisterSessionGuard,
   });
+  // The record's own name, so a version loaded over this one (T126) renames the
+  // tab with the heading. A project hidden from another User (T127) is not named.
+  useDocumentTitle(wrongUser ? SITE_NAME : pageTitle(`Markings: ${record.name}`));
 
   // The mode the session was built in, read off the autosave that owns it: this
   // page shows a Save control exactly when the project waits for one.

@@ -46,7 +46,7 @@
   text-align: center;
 }
 
-.public-project-error h2 {
+.public-project-error h1 {
   margin: 0 0 8px;
   font: 600 20px/1.2 var(--serif);
   color: var(--ink);

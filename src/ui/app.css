@@ -168,3 +168,9 @@ body {
     font-family: var(--sans);
   }
 }
+
+/* Route-change focus moves to the page heading (T136); a heading is not an
+   interactive control, so script-driven focus draws no ring. */
+.app-page h1[tabindex='-1']:focus {
+  outline: none;
+}

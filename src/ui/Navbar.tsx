@@ -178,12 +178,12 @@ export function Navbar({
   return (
     <nav className="app-nav" aria-label="Primary">
       <div className={`${railClass} app-nav-inner`}>
-        <h1 className="app-name">
+        <div className="app-name">
           <Link to="/" className="app-name-link">
             <span className="app-mark" aria-hidden="true">R</span>
             <span className="app-name-text">Rehearsal Marks</span>
           </Link>
-        </h1>
+        </div>
         <form
           ref={formRef}
           className="app-nav-search"

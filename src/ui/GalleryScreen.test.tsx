@@ -136,7 +136,7 @@ describe('GalleryScreen', () => {
         }),
       );
     }
-    const titles = () => screen.getAllByRole('heading', { level: 3 }).map((h) => h.textContent);
+    const titles = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
 
     it('offers a labelled sort control, Trending selected, cards in order', async () => {
       const api = fakeProjectsApi();

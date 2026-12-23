@@ -375,7 +375,7 @@ describe('the markings page opens on a project and plays it (T55)', () => {
       await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' }),
     ).toBeInTheDocument();
     // The page is shell chrome: the persistent navbar frames it.
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Rehearsal Marks' })).toBeInTheDocument();
     expect(container.querySelector('.player-ruler')).toBeInTheDocument();
 
     await waitForPlayerSettled();
@@ -5280,7 +5280,7 @@ describe('MarkingsPage — partial saves and cross-tab conflicts (T126)', () => 
       marker('m2', 20),
       marker('tab1', 80, ['Server C']),
     ];
-    await api.saveProject('p1', { markers: tab1Markers });
+    await api.saveProject('p1', { name: 'Renamed elsewhere', markers: tab1Markers });
 
     await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
     await screen.findByRole('button', { name: 'Load that version' });
@@ -5289,6 +5289,7 @@ describe('MarkingsPage — partial saves and cross-tab conflicts (T126)', () => 
 
     await waitFor(() => expect(markerRows(container)).toHaveLength(3));
     expect(screen.getByText('Server A')).toBeInTheDocument();
+    expect(document.title).toBe('Markings: Renamed elsewhere · Rehearsal Marks');
     expect(screen.getByText('Server C')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByRole('status')).toHaveTextContent('Saved');
@@ -5948,6 +5949,7 @@ describe('MarkingsPage — signing out and session loss (T127)', () => {
     });
     expect(screen.queryByRole('region', { name: 'Markers' })).toBeNull();
     expect(screen.queryByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeNull();
+    expect(document.title).toBe('Rehearsal Marks');
 
     // Straight from the other User back to the owner, with no signed-out gap.
     act(() => {
@@ -5955,6 +5957,7 @@ describe('MarkingsPage — signing out and session loss (T127)', () => {
       auth.backend.setUser(OWNER);
     });
     expect(screen.getByRole('region', { name: 'Markers' })).toBeInTheDocument();
+    expect(document.title).toBe('Markings: Brahms Op. 118 No. 2 · Rehearsal Marks');
     await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
   });
 

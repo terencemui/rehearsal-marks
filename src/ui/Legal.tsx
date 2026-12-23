@@ -10,16 +10,18 @@
  * `src/projects/` and `supabase/migrations/`, and account deletion in
  * `src/auth/`.
  */
+import { pageTitle, useDocumentTitle } from './documentTitle';
 import './legal.css';
 
 /** The privacy policy: what the app holds, what it loads from third parties, and what is public. */
 export function PrivacyPolicy() {
+  useDocumentTitle(pageTitle('Privacy policy'));
   return (
     <section className="legal">
-      <h2>Privacy policy</h2>
+      <h1 tabIndex={-1}>Privacy policy</h1>
       <p className="legal-updated">Last updated: December 23, 2026</p>
 
-      <h3>Your projects live on the server, in your account</h3>
+      <h2>Your projects live on the server, in your account</h2>
       <p>
         Projects — your markers, aliases, movements, and the YouTube videos they're pinned to —
         live in your account on the server, and only you can change them. Creating and editing
@@ -28,7 +30,7 @@ export function PrivacyPolicy() {
         storage so you stay signed in across reloads. Nothing project-shaped is stored there.
       </p>
 
-      <h3>What is loaded from Google and YouTube</h3>
+      <h2>What is loaded from Google and YouTube</h2>
       <p>
         Several parts of the app contact Google or YouTube directly from your browser, under{' '}
         <a href="https://policies.google.com/privacy">Google's privacy policy</a>:
@@ -54,7 +56,7 @@ export function PrivacyPolicy() {
         </li>
       </ul>
 
-      <h3>View counts</h3>
+      <h2>View counts</h2>
       <p>
         Opening a published public project's read-only page adds one to its view count, whether
         you are signed in or not, with no deduplication and no record of who opened it. Views are
@@ -62,7 +64,7 @@ export function PrivacyPolicy() {
         in the app; it is used only to sort the public gallery.
       </p>
 
-      <h3>Public projects are public by definition</h3>
+      <h2>Public projects are public by definition</h2>
       <p>
         New projects are public by default, and a published public project is listed on the public
         gallery where anyone can read and play it. For most accounts, each new or edited public
@@ -73,7 +75,7 @@ export function PrivacyPolicy() {
         private hides it from everyone but you and skips review.
       </p>
 
-      <h3>Creating holds an account</h3>
+      <h2>Creating holds an account</h2>
       <p>
         Creating and editing a project requires signing in with Google. The app stores the name
         and email your Google account provides; your projects are linked to that account. A{' '}
@@ -81,7 +83,7 @@ export function PrivacyPolicy() {
         published — though the public gallery does not display your name or email.
       </p>
 
-      <h3>Deleting your account</h3>
+      <h2>Deleting your account</h2>
       <p>
         You can delete your account from the app at any time, with the{' '}
         <strong>Delete account</strong> item in the account menu. Deleting removes your account
@@ -89,14 +91,14 @@ export function PrivacyPolicy() {
         undone.
       </p>
 
-      <h3>Where the data lives</h3>
+      <h2>Where the data lives</h2>
       <p>
         The server runs on Supabase, a hosted Postgres database. Your Google sign-in and your
         projects are held there, behind row-level security: anonymous readers see published
         public projects only, and only you can change your own.
       </p>
 
-      <h3>Contact</h3>
+      <h2>Contact</h2>
       <p>
         Questions about this policy? Open an issue on the{' '}
         <a href="https://github.com/terencemui/rehearsal-marks">project's GitHub repository</a>.
@@ -107,19 +109,20 @@ export function PrivacyPolicy() {
 
 /** The terms: what the app is, what publishing means, and the honest limits. */
 export function TermsOfService() {
+  useDocumentTitle(pageTitle('Terms'));
   return (
     <section className="legal">
-      <h2>Terms</h2>
+      <h1 tabIndex={-1}>Terms</h1>
       <p className="legal-updated">Last updated: December 23, 2026</p>
 
-      <h3>What the app is</h3>
+      <h2>What the app is</h2>
       <p>
         Rehearsal Marks is a practice tool: your projects live on the server in your account, and
         published public projects are readable by everyone. Using the app means accepting these
         terms.
       </p>
 
-      <h3>Your projects are your responsibility</h3>
+      <h2>Your projects are your responsibility</h2>
       <p>
         Your account and the projects in it are yours. A published public project can be read and
         played by anyone; a private one is visible only to you. Keep your account's access — the
@@ -127,7 +130,7 @@ export function TermsOfService() {
         you've created.
       </p>
 
-      <h3>Public projects</h3>
+      <h2>Public projects</h2>
       <p>
         When a project of yours is public, you confirm that you placed the markers yourself on
         the exact performance the project describes and that you're allowed to share them. A
@@ -135,7 +138,7 @@ export function TermsOfService() {
         gallery), and deleting your account removes your projects.
       </p>
 
-      <h3>Moderation</h3>
+      <h2>Moderation</h2>
       <p>
         New and edited public projects sit as pending until a maintainer reviews them, unless you
         are a trusted user (with at least three published public projects), whose new public
@@ -144,18 +147,18 @@ export function TermsOfService() {
         remove projects that break these terms.
       </p>
 
-      <h3>No warranty</h3>
+      <h2>No warranty</h2>
       <p>
         The app is provided as-is, without warranty of any kind. It may have bugs, and the server
         may be unavailable.
       </p>
 
-      <h3>Changes</h3>
+      <h2>Changes</h2>
       <p>
         These terms may be updated as the app changes; the date above shows the latest revision.
       </p>
 
-      <h3>Contact</h3>
+      <h2>Contact</h2>
       <p>
         Questions about these terms? Open an issue on the{' '}
         <a href="https://github.com/terencemui/rehearsal-marks">project's GitHub repository</a>.
