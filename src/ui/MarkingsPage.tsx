@@ -29,6 +29,7 @@ import { requiresExplicitSave } from '../projects/types';
 import { galleryPath } from '../routes';
 import { MarkingsAddControls, MarkersHead, MarkersPanel } from './MarkersPanel';
 import type { DraftFieldKey, MarkingsAddControlsProps, MarkersAuthoring } from './MarkersPanel';
+import { pageTitle, SITE_NAME, useDocumentTitle } from './documentTitle';
 import { NotFoundPage } from './NotFoundPage';
 import { RecordingSurface } from './RecordingSurface';
 import { SaveStatusLine } from './SaveStatusLine';
@@ -109,6 +110,17 @@ export function MarkingsPage({
   const read = useOwnedProject({ id, projectsApi, authState, onNotice });
   const ownedProject = read.kind === 'owned' ? read.project : null;
   const [session, setSession] = useState<MarkingsSession | null>(null);
+  const readyProject =
+    ownedProject !== null && session !== null && session.projectId === ownedProject.id
+      ? ownedProject
+      : null;
+  useDocumentTitle(
+    read.kind === 'missing'
+      ? pageTitle('Not found')
+      : readyProject !== null
+        ? pageTitle(`Markings: ${readyProject.name}`)
+        : SITE_NAME,
+  );
 
   useEffect(() => {
     if (ownedProject === null) {

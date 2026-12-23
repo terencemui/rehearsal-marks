@@ -9,6 +9,7 @@ import type { ProjectsApi } from '../projects/api';
 import { markingsPath } from '../routes';
 import { createProjectFromYouTubeLink } from '../youtube';
 import { CreateProject } from './CreateProject';
+import { pageTitle, useDocumentTitle } from './documentTitle';
 import { ProjectsScreen } from './ProjectsScreen';
 
 export interface WorkspaceScreenProps {
@@ -80,6 +81,7 @@ export function WorkspaceScreen({
   creatingFromLink,
   onCreatingFromLink,
 }: WorkspaceScreenProps) {
+  useDocumentTitle(pageTitle('My Projects'));
   /** The workspace is the routed home page — navigation opens a project. */
   const navigate = useNavigate();
   /** The navbar's workspace-scoped search (T112) — the same `?q=` the gallery reads. */

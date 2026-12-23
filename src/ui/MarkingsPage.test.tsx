@@ -374,7 +374,7 @@ describe('the markings page opens on a project and plays it (T55)', () => {
       await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' }),
     ).toBeInTheDocument();
     // The page is shell chrome: the persistent navbar frames it.
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Rehearsal Marks' })).toBeInTheDocument();
     expect(container.querySelector('.player-ruler')).toBeInTheDocument();
 
     await waitForPlayerSettled();

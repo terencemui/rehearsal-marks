@@ -7,6 +7,7 @@ import type { Autosave } from '../projects/autosave';
 import type { ProjectsApi } from '../projects/api';
 import type { SaveStatus } from '../projects/autosave';
 import { galleryPath, markingsPath } from '../routes';
+import { pageTitle, SITE_NAME, useDocumentTitle } from './documentTitle';
 import { NotFoundPage } from './NotFoundPage';
 import { Player } from './Player';
 import { SaveStatusLine } from './SaveStatusLine';
@@ -73,6 +74,17 @@ export function ProjectPage({
   const read = useOwnedProject({ id, projectsApi, authState, onNotice });
   const ownedProject = read.kind === 'owned' ? read.project : null;
   const [session, setSession] = useState<ProjectSession | null>(null);
+  const readyProject =
+    ownedProject !== null && session !== null && session.projectId === ownedProject.id
+      ? ownedProject
+      : null;
+  useDocumentTitle(
+    read.kind === 'missing'
+      ? pageTitle('Not found')
+      : readyProject !== null
+        ? pageTitle(readyProject.name)
+        : SITE_NAME,
+  );
   // The callback is read from a ref so the session-build effect's deps stay
   // the stable inputs (the loaded project, the api, the seam) — the same
   // mount-only rule the shell applies to its inline controller factories.

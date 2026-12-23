@@ -241,7 +241,7 @@ export function RecordingSurface({
     // (T95): the direction's rules are the shared surface's own now, so both
     // hosts render alike with no class telling them apart.
     <div data-settled={settled || undefined}>
-      <h1 className="player-title">{record.name}</h1>
+      <h1 className="player-title" tabIndex={-1}>{record.name}</h1>
       {loadFailed && (
         <div role="alert" className="player-youtube-error">
           <p>{YOUTUBE_FAILED_EXPLANATION}</p>

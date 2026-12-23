@@ -6,6 +6,7 @@ import { filterGalleryGroups, groupGalleryProjects, sortGalleryGroups } from '..
 import type { GalleryGroup, GallerySort, ProjectsApi } from '../projects';
 import { countLabel } from '../projects/summary';
 import { Thumbnail } from './Thumbnail';
+import { useDocumentTitle, SITE_NAME } from './documentTitle';
 import './gallery.css';
 
 export interface GalleryScreenProps {
@@ -29,7 +30,7 @@ function GalleryFrame({
   return (
     <section className="gallery" role="region" aria-label="Public gallery">
       <div className="gallery-header">
-        <h2>Gallery</h2>
+        <h1 tabIndex={-1}>Gallery</h1>
         {sortControl}
       </div>
       {children}
@@ -67,6 +68,7 @@ function oldestProject(group: GalleryGroup) {
  * then filter, then sort.
  */
 export function GalleryScreen({ api }: GalleryScreenProps) {
+  useDocumentTitle(SITE_NAME);
   const [searchParams] = useSearchParams();
   const query = searchParams.get('q') ?? '';
   /** The gallery's groups; null while the read is in flight. */
@@ -149,7 +151,7 @@ export function GalleryScreen({ api }: GalleryScreenProps) {
                   <Thumbnail videoId={group.videoId} className="gallery-thumb" />
                   <span className="gallery-duration">{formatRulerTime(group.duration)}</span>
                 </span>
-                <h3 className="gallery-card-title">{group.recordingTitle}</h3>
+                <h2 className="gallery-card-title">{group.recordingTitle}</h2>
               </Link>
             </li>
           );

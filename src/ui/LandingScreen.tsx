@@ -1,3 +1,4 @@
+import { pageTitle, useDocumentTitle } from './documentTitle';
 import './landing.css';
 
 export interface LandingScreenProps {
@@ -19,6 +20,7 @@ export interface LandingScreenProps {
  * signed-in act now.
  */
 export function LandingScreen({ onSignIn, notice = null }: LandingScreenProps) {
+  useDocumentTitle(pageTitle('Sign in'));
   return (
     <section className="landing" aria-label="Welcome">
       {notice !== null && (
@@ -26,7 +28,7 @@ export function LandingScreen({ onSignIn, notice = null }: LandingScreenProps) {
           {notice}
         </p>
       )}
-      <h2>Mark your rehearsal, save it, come back to it.</h2>
+      <h1 tabIndex={-1}>Mark your rehearsal, save it, come back to it.</h1>
       <p>
         Rehearsal Marks is a practice tool for musicians: you pin labeled markers to a YouTube
         recording and jump between them as you play.

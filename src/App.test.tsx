@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { MemoryRouter } from 'react-router';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LoadOptions } from './audio';
 import { renderApp, VIDEO_ID, VIDEO_TITLE, YOUTUBE_CANONICAL } from './test/app-fixture';
 import { mockAuth } from './test/auth-fixture';
@@ -971,7 +971,6 @@ describe('App pages and the persistent navbar (T44)', () => {
     const { auth } = renderApp();
     await signIn(user, auth);
 
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
     expect(wordmark()).toBeInTheDocument();
     expect(accountTrigger()).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Gallery' })).not.toBeInTheDocument();
@@ -985,7 +984,7 @@ describe('App pages and the persistent navbar (T44)', () => {
 
     await navigateTo('/privacy');
     expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(wordmark()).toBeInTheDocument();
 
     // The deletion warning is the paragraph this slice moved off "the header";
     // it keeps its promise and no longer names a location that will change.
@@ -996,7 +995,7 @@ describe('App pages and the persistent navbar (T44)', () => {
 
     await navigateTo('/terms');
     expect(await screen.findByRole('heading', { name: 'Terms' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(wordmark()).toBeInTheDocument();
   });
 
   it('sends the retired Help URL to the gallery through the catch-all', async () => {
@@ -1045,7 +1044,7 @@ describe('The navbar wears the direction (T76)', () => {
     // same name the app announces itself by.
     const home = screen.getByRole('link', { name: 'Rehearsal Marks' });
     expect(home).toHaveAttribute('href', '/');
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Rehearsal Marks' })).not.toBeInTheDocument();
 
     // And it goes home from wherever the session is, as a link must.
     await user.click(home);
@@ -1844,7 +1843,7 @@ describe('The gallery wears the player’s direction (T88, T90)', () => {
   it('sets the title, card titles, and prose in the serif', () => {
     // The gallery is the front door and where the search lives, so its content
     // takes the document's face as the player's does.
-    expect(galleryCss).toMatch(/\.gallery h2\s*\{[^}]*var\(--serif\)/);
+    expect(galleryCss).toMatch(/\.gallery h1\s*\{[^}]*var\(--serif\)/);
     expect(galleryCss).toMatch(/\.gallery-card-title\s*\{[^}]*var\(--serif\)/);
     expect(galleryCss).toMatch(/\.gallery-empty\s*\{[^}]*var\(--serif\)/);
     expect(galleryCss).toMatch(/\.gallery-error\s*\{[^}]*var\(--serif\)/);
@@ -1948,7 +1947,7 @@ describe('App route-as-session project page (T45)', () => {
     expect(await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeInTheDocument();
     // The player is shell chrome under the persistent navbar — the wordmark
     // and the signed-out account control frame it.
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(wordmark()).toBeInTheDocument();
     expect(navSignIn()).toBeInTheDocument();
     expect(container.querySelector('.player-ruler')).toBeInTheDocument();
     await waitForPlayerSettled();
@@ -2834,5 +2833,396 @@ describe('Owner-only project pages and non-owner redirect (T124)', () => {
     expect(currentPath()).toBe('/gallery/pub-1');
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(controller.load).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Per-page titles, heading hierarchy, and navigation focus (T136)', () => {
+  const OWNER = { id: 'owner-1', name: 'Clara', email: 'clara@example.com' };
+  const OTHER = { id: 'other-1', name: 'Other', email: 'other@example.com' };
+  const PROJECT_A_ID = '550e8400-e29b-41d4-a716-446655440001';
+  const PROJECT_B_ID = '550e8400-e29b-41d4-a716-446655440002';
+  const MISSING_ID = '550e8400-e29b-41d4-a716-446655440099';
+
+  afterEach(() => {
+    document.title = 'Rehearsal Marks';
+  });
+
+  function singleH1(): HTMLElement {
+    const headings = screen.getAllByRole('heading', { level: 1 });
+    expect(headings).toHaveLength(1);
+    return headings[0];
+  }
+
+  function seedProjectPair(api: FakeProjectsApi) {
+    api.seed(
+      serverProject({
+        id: PROJECT_A_ID,
+        name: 'Alpha Symphony',
+        recordingTitle: 'Alpha Recording',
+        videoId: 'aaaaaaaaaaa',
+        visibility: 'public',
+        publicationStatus: 'published',
+        createdAt: 2_000,
+      }),
+      OWNER.id,
+    );
+    api.seed(
+      serverProject({
+        id: PROJECT_B_ID,
+        name: 'Beta Quartet',
+        recordingTitle: 'Beta Recording',
+        videoId: 'bbbbbbbbbbb',
+        visibility: 'public',
+        publicationStatus: 'published',
+        createdAt: 1_000,
+      }),
+      OWNER.id,
+    );
+  }
+
+  it('sets the expected title and exactly one h1 on every route, including after Back', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { go, navigateTo } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OWNER),
+      initialEntry: '/',
+    });
+
+    // Gallery
+    expect(await screen.findByRole('heading', { level: 1, name: 'Gallery' })).toBeInTheDocument();
+    expect(document.title).toBe('Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Gallery');
+    expect(screen.queryByRole('heading', { name: 'Rehearsal Marks' })).not.toBeInTheDocument();
+
+    // Privacy
+    await navigateTo('/privacy');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Privacy policy' })).toBeInTheDocument();
+    expect(document.title).toBe('Privacy policy · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Privacy policy');
+
+    // Back to Gallery restores the gallery title
+    await go(-1);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Gallery' })).toBeInTheDocument();
+    expect(document.title).toBe('Rehearsal Marks');
+
+    // Terms
+    await navigateTo('/terms');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Terms' })).toBeInTheDocument();
+    expect(document.title).toBe('Terms · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Terms');
+
+    // My Projects (via account menu link)
+    await user.click(accountTrigger(OWNER.name));
+    await user.click(screen.getByRole('link', { name: 'My projects' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'My Projects' })).toBeInTheDocument();
+    expect(document.title).toBe('My Projects · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('My Projects');
+
+    // Practice page
+    await navigateTo(`/projects/${PROJECT_A_ID}`);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Alpha Symphony · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Alpha Symphony');
+
+    // Markings page
+    await navigateTo(`/projects/${PROJECT_A_ID}/markings`);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Markings: Alpha Symphony · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Alpha Symphony');
+
+    // Back to practice page restores its title
+    await go(-1);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Alpha Symphony · Rehearsal Marks');
+
+    // Public view
+    await navigateTo(`/gallery/${PROJECT_B_ID}`);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Beta Quartet' })).toBeInTheDocument();
+    expect(document.title).toBe('Beta Quartet · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Beta Quartet');
+
+    // Not found on owner URL
+    await navigateTo(`/projects/${MISSING_ID}`);
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Not found · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('This project could not be found');
+
+    // Not found on public URL
+    await navigateTo(`/gallery/${MISSING_ID}`);
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Not found · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('This project could not be found');
+  });
+
+  it('titles the signed-out /projects landing as Sign in and resets to the site name while auth restores', async () => {
+    const auth = mockAuth(null, { holdRestore: true });
+    const { navigateTo } = renderApp({ auth, initialEntry: '/privacy' });
+    expect(await screen.findByRole('heading', { level: 1, name: 'Privacy policy' })).toBeInTheDocument();
+    expect(document.title).toBe('Privacy policy · Rehearsal Marks');
+
+    await navigateTo('/projects');
+    expect(document.title).toBe('Rehearsal Marks');
+
+    act(() => auth.backend.resolveRestore(null));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /Mark your rehearsal/ }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Sign in · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent(/Mark your rehearsal/);
+  });
+
+  it('keeps one h1 on the public view error card with the plain site title', async () => {
+    const api = fakeProjectsApi();
+    api.failNext('getPublicProject');
+    renderApp({ api, initialEntry: `/gallery/${PROJECT_A_ID}` });
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Couldn’t open that project' }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Couldn’t open that project');
+  });
+
+  it('never shows project A’s title while project B is loading on /projects/:id', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OWNER),
+      initialEntry: `/projects/${PROJECT_A_ID}`,
+    });
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Alpha Symphony · Rehearsal Marks');
+
+    const realGetProject = api.getProject;
+    type GetProjectResult = Awaited<ReturnType<FakeProjectsApi['getProject']>>;
+    let resolveB!: (result: GetProjectResult) => void;
+    api.getProject = vi.fn((id: string) =>
+      id === PROJECT_B_ID
+        ? new Promise<GetProjectResult>((resolve) => {
+            resolveB = resolve;
+          })
+        : realGetProject(id),
+    );
+
+    await navigateTo(`/projects/${PROJECT_B_ID}`);
+    expect(currentPath()).toBe(`/projects/${PROJECT_B_ID}`);
+    expect(document.title).toBe('Rehearsal Marks');
+
+    resolveB({ kind: 'owned', project: api.get(PROJECT_B_ID)! });
+    expect(await screen.findByRole('heading', { level: 1, name: 'Beta Quartet' })).toBeInTheDocument();
+    expect(document.title).toBe('Beta Quartet · Rehearsal Marks');
+  });
+
+  it('never shows project A’s title or a stale Not found while project B is loading on /gallery/:id', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: `/gallery/${PROJECT_A_ID}`,
+    });
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Alpha Symphony · Rehearsal Marks');
+
+    const realGetPublic = api.getPublicProject;
+    type PublicProjectResult = Awaited<ReturnType<FakeProjectsApi['getPublicProject']>>;
+    let resolveB!: (project: PublicProjectResult) => void;
+    api.getPublicProject = vi.fn((id: string) =>
+      id === PROJECT_B_ID
+        ? new Promise<PublicProjectResult>((resolve) => {
+            resolveB = resolve;
+          })
+        : realGetPublic(id),
+    );
+
+    await navigateTo(`/gallery/${PROJECT_B_ID}`);
+    expect(currentPath()).toBe(`/gallery/${PROJECT_B_ID}`);
+    expect(document.title).toBe('Rehearsal Marks');
+
+    resolveB(await realGetPublic(PROJECT_B_ID));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Beta Quartet' })).toBeInTheDocument();
+    expect(document.title).toBe('Beta Quartet · Rehearsal Marks');
+
+    // Also verify missing A -> loading B never flashes "Not found".
+    await navigateTo(`/gallery/${MISSING_ID}`);
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Not found · Rehearsal Marks');
+
+    await navigateTo(`/gallery/${PROJECT_B_ID}`);
+    expect(currentPath()).toBe(`/gallery/${PROJECT_B_ID}`);
+    expect(document.title).toBe('Rehearsal Marks');
+
+    resolveB(await realGetPublic(PROJECT_B_ID));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Beta Quartet' })).toBeInTheDocument();
+    expect(document.title).toBe('Beta Quartet · Rehearsal Marks');
+  });
+
+  it('does not move focus on first load, moves focus to the new page’s h1 on link navigation, and keeps Space working', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const togglePlay = vi.fn();
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 120 })),
+      togglePlay,
+    });
+    const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus');
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+
+    try {
+      renderApp({ api, controller, initialEntry: '/' });
+
+      const galleryHeading = await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+      expect(galleryHeading).toHaveAttribute('tabindex', '-1');
+      expect(document.activeElement).toBe(document.body);
+
+      // Following a gallery card link moves focus to the project's h1 once loaded.
+      const card = await screen.findByRole('link', { name: /Alpha Recording/ });
+      await user.click(card);
+      const projectHeading = await screen.findByRole('heading', {
+        level: 1,
+        name: 'Alpha Symphony',
+      });
+      await waitFor(() => expect(document.activeElement).toBe(projectHeading));
+      expect(projectHeading).toHaveAttribute('tabindex', '-1');
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+      expect(scrollToSpy).not.toHaveBeenCalled();
+
+      // Space plays right after opening a project with focus on the heading.
+      await waitForPlayerSettled();
+      await user.keyboard(' ');
+      expect(togglePlay).toHaveBeenCalledTimes(1);
+
+      // Clicking the wordmark returns focus to the gallery h1.
+      await user.click(wordmark());
+      const galleryHeadingAfter = await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+      await waitFor(() => expect(document.activeElement).toBe(galleryHeadingAfter));
+    } finally {
+      focusSpy.mockRestore();
+      scrollToSpy.mockRestore();
+    }
+  });
+
+  it('keeps focus in the search field when typing in gallery search and workspace search', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const { navigateTo } = renderApp({ api, auth: mockAuth(OWNER), initialEntry: '/' });
+
+    await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+    const galleryInput = within(screen.getByRole('navigation')).getByRole('searchbox', {
+      name: 'Search the gallery',
+    });
+    await user.type(galleryInput, 'alpha');
+    expect(galleryInput).toHaveFocus();
+
+    await navigateTo('/projects');
+    await screen.findByRole('heading', { level: 1, name: 'My Projects' });
+    const workspaceInput = within(screen.getByRole('navigation')).getByRole('searchbox', {
+      name: 'Search your projects',
+    });
+    await user.type(workspaceInput, 'beta');
+    expect(workspaceInput).toHaveFocus();
+  });
+
+  it('does not move focus when a redirect replaces the address', async () => {
+    const api = fakeProjectsApi(OTHER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { currentPath } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OTHER),
+      initialEntry: `/projects/${PROJECT_A_ID}`,
+    });
+
+    await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' });
+    expect(currentPath()).toBe(`/gallery/${PROJECT_A_ID}`);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('does not move focus after a PUSH that immediately redirects via replace', async () => {
+    const api = fakeProjectsApi(OTHER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OTHER),
+      initialEntry: '/',
+    });
+
+    await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+    await navigateTo(`/projects/${PROJECT_A_ID}`);
+    const heading = await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' });
+    expect(currentPath()).toBe(`/gallery/${PROJECT_A_ID}`);
+    expect(document.activeElement).not.toBe(heading);
+  });
+
+  it('moves focus to the target h1 when following NotFoundPage’s Back to Gallery link', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    renderApp({ api, initialEntry: `/gallery/${MISSING_ID}` });
+
+    await screen.findByRole('heading', { level: 1, name: 'This project could not be found' });
+    await user.click(screen.getByRole('link', { name: 'Back to Gallery' }));
+
+    const galleryHeading = await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+    await waitFor(() => expect(document.activeElement).toBe(galleryHeading));
+  });
+
+  it('leaves focus alone if something on the new page has already taken focus while loading', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    type PublishedList = Awaited<ReturnType<FakeProjectsApi['listPublishedProjects']>>;
+    let resolveList!: (rows: PublishedList) => void;
+    api.listPublishedProjects = vi.fn(
+      () =>
+        new Promise<PublishedList>((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+
+    renderApp({ api, initialEntry: '/privacy' });
+    await screen.findByRole('heading', { level: 1, name: 'Privacy policy' });
+
+    await user.click(wordmark());
+    // While the gallery loads, the user clicks into the navbar search box.
+    const search = within(screen.getByRole('navigation')).getByRole('searchbox', {
+      name: 'Search the gallery',
+    });
+    await user.click(search);
+    expect(search).toHaveFocus();
+
+    resolveList([]);
+    await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+    expect(search).toHaveFocus();
+  });
+
+  it('suppresses the focus outline on script-focused headings and preserves heading sizes', () => {
+    const landingCss = readFileSync('src/ui/landing.css', 'utf8');
+    const legalCss = readFileSync('src/ui/legal.css', 'utf8');
+
+    expect(appCss).toMatch(/\.app-page h1\[tabindex='-1'\]:focus\s*\{[^}]*outline:\s*none/);
+    expect(landingCss).toMatch(/\.landing h1\s*\{[^}]*font-size:\s*1\.5em/);
+    expect(legalCss).toMatch(/\.legal h1\s*\{[^}]*font-size:\s*1\.5em/);
+    expect(legalCss).toMatch(/\.legal h2\s*\{[^}]*font-size:\s*1\.17em/);
   });
 });

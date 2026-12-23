@@ -1,4 +1,5 @@
 import { Link } from 'react-router';
+import { FOCUS_HEADING_STATE } from './useRouteFocus';
 import './not-found.css';
 
 export interface NotFoundPageProps {
@@ -36,7 +37,7 @@ export function NotFoundPage({
 }: NotFoundPageProps) {
   return (
     <section className="not-found">
-      <h2>This project could not be found</h2>
+      <h1 tabIndex={-1}>This project could not be found</h1>
       <p className="not-found-copy">
         {onSignIn !== undefined
           ? 'This project may be private, or it may have been deleted. Sign in to open your own projects.'
@@ -47,12 +48,12 @@ export function NotFoundPage({
           <button type="button" className="not-found-sign-in" onClick={onSignIn}>
             Sign in with Google
           </button>
-          <Link to={backTo} replace className="not-found-back">
+          <Link to={backTo} replace state={FOCUS_HEADING_STATE} className="not-found-back">
             {backLabel}
           </Link>
         </div>
       ) : (
-        <Link to={backTo} replace className="not-found-back">
+        <Link to={backTo} replace state={FOCUS_HEADING_STATE} className="not-found-back">
           {backLabel}
         </Link>
       )}
