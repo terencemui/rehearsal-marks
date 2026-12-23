@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import './unsavedChangesDialog.css';
 
 export interface UnsavedChangesDialogProps {
@@ -44,17 +44,25 @@ export function UnsavedChangesDialog({ onDiscard, onStay, intent = 'leave' }: Un
   /** What had the focus when the question was asked — where Stay returns it. */
   const askedFromRef = useRef(document.activeElement);
 
-  function stay(): void {
+  const stay = useCallback((): void => {
     const askedFrom = askedFromRef.current;
     if (askedFrom instanceof HTMLElement && askedFrom.isConnected) askedFrom.focus();
     onStay();
-  }
+  }, [onStay]);
+
+  const stayRef = useRef(stay);
+  stayRef.current = stay;
 
   useEffect(() => {
     // At the document, not the dialog: the trap has to catch a Tab that has
     // already escaped to the page behind, as well as one leaving the last
     // answer. Nothing else is mounted alongside this.
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        stayRef.current();
+        return;
+      }
       if (event.key !== 'Tab') return;
       const dialog = dialogRef.current;
       if (dialog === null) return;

@@ -917,6 +917,31 @@ function MarkingsSurface({
     [clearNudgePress, commitDraftEntries, controller, forgetMovementTimeError, mutate, releasePin],
   );
 
+  /** Where focus moves after deleting a marker (keyboard) or movement (T132). */
+  const pendingFocusRef = useRef<{
+    kind: 'marker-seek' | 'movement-delete';
+    id: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (pending === null) return;
+    pendingFocusRef.current = null;
+    if (pending.kind === 'marker-seek') {
+      const row = pending.id === null ? null : findRowByData('markerId', pending.id);
+      const target =
+        row?.querySelector<HTMLButtonElement>('.player-marker-title, .player-marker-time') ??
+        document.querySelector<HTMLButtonElement>('.markings-add');
+      target?.focus();
+    } else {
+      const row = pending.id === null ? null : findRowByData('movementId', pending.id);
+      const target =
+        row?.querySelector<HTMLButtonElement>('.markings-delete') ??
+        document.querySelector<HTMLButtonElement>('.markings-add-movement');
+      target?.focus();
+    }
+  }, [labeled, record.movements]);
+
   /**
    * Removes a movement boundary (T59). Nothing is done to the markers: they are
    * never attached to a movement, so they stay exactly where they are and
@@ -926,6 +951,11 @@ function MarkingsSurface({
    */
   const deleteMovement = useCallback(
     (movement: Movement): void => {
+      const at = record.movements.findIndex((m) => m.id === movement.id);
+      const prev = at > 0 ? record.movements[at - 1] : null;
+      const next =
+        at >= 0 && at + 1 < record.movements.length ? record.movements[at + 1] : null;
+      pendingFocusRef.current = { kind: 'movement-delete', id: prev?.id ?? next?.id ?? null };
       // The boundary's complaints go with it, and so does its pin: a correction
       // left aimed at a movement that no longer exists is a correction aimed at
       // nothing, and a caret cannot be in a field that has gone.
@@ -940,7 +970,7 @@ function MarkingsSurface({
         movements: removeMovement(current.movements, movement.id),
       }));
     },
-    [clearRowDrafts, forgetMovementTimeError, mutate],
+    [clearRowDrafts, forgetMovementTimeError, mutate, record.movements],
   );
 
   /**
@@ -1040,7 +1070,13 @@ function MarkingsSurface({
     addDisabled: !session.settled,
     onAlias: setAlias,
     aliasError,
-    onDelete(marker: LabeledMarker): void {
+    onDelete(marker: LabeledMarker, options?: { fromKeyboard?: boolean }): void {
+      if (options?.fromKeyboard) {
+        const at = labeled.findIndex((m) => m.id === marker.id);
+        const next = at >= 0 && at + 1 < labeled.length ? labeled[at + 1] : null;
+        const prev = at > 0 ? labeled[at - 1] : null;
+        pendingFocusRef.current = { kind: 'marker-seek', id: next?.id ?? prev?.id ?? null };
+      }
       // The mark and its complaints go together.
       setAliasError((current) => (current?.markerId === marker.id ? null : current));
       forgetTimeError(marker.id);
@@ -1211,6 +1247,15 @@ function MarkingsSurface({
       </div>
     </>
   );
+}
+
+/** Finds a rendered marker or movement row by its data attribute id. */
+function findRowByData(attr: 'markerId' | 'movementId', id: string): HTMLElement | null {
+  const selector = attr === 'markerId' ? 'li[data-marker-id]' : 'li[data-movement-id]';
+  for (const row of document.querySelectorAll<HTMLElement>(selector)) {
+    if (row.dataset[attr] === id) return row;
+  }
+  return null;
 }
 
 /** Half a second of slack past a recording's measured end, for typed times. */
