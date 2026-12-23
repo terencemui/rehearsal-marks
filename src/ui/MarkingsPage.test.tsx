@@ -3347,6 +3347,53 @@ describe('leaving with unsaved changes (T60)', () => {
     expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
   });
 
+  it('Save, edit, Discard writes only the first save’s content — the discarded edit stays discarded (T121)', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    // Hold the first commit open while the owner makes a second edit and
+    // leaves by choosing Discard.
+    const realSave = vi.mocked(api.saveProject).getMockImplementation();
+    if (realSave === undefined) throw new Error('Expected fakeProjectsApi saveProject implementation.');
+    let landFirstSave: (() => void) | undefined;
+    vi.mocked(api.saveProject).mockImplementationOnce(
+      (id, update) =>
+        new Promise<ServerProject>((resolve) => {
+          landFirstSave = () => resolve(realSave(id, update));
+        }),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+
+    // Edit again while the first save is still in flight, then leave and discard.
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await navigateTo('/privacy');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    await screen.findByRole('heading', { name: 'Privacy policy' });
+    expect(currentPath()).toBe('/privacy');
+
+    // The first save completing must not trigger a second write for the
+    // discarded edit.
+    await act(async () => {
+      landFirstSave?.();
+    });
+    await pastDebounce();
+
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+    expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]);
+  });
+
   it('asks the browser before the tab is closed or reloaded, while work is uncommitted', async () => {
     const user = userEvent.setup();
     const api = fakeProjectsApi();
