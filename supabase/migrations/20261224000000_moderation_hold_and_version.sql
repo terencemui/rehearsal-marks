@@ -13,6 +13,10 @@
 --      `publish` requires that timestamp at full microsecond precision and
 --      checks it inside the same `UPDATE`. `reject` and `unpublish` do not
 --      require it.
+--
+-- Existing rows start without a hold, projects unpublished earlier included.
+-- See "The moderation hold" in docs/maintainer-projects.md for placing one by
+-- hand on those right after applying this file.
 
 -- 1. Project-level hold flag. Excluded from every client insert/update grant
 --    (authenticated has column-level grants only; anon has none). Table-wide

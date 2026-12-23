@@ -171,6 +171,16 @@ is held:
 A hold applies to the project itself; to stop an account publishing, suspend
 it (below).
 
+Only an `unpublish` made since the hold was introduced
+(`20261224000000_moderation_hold_and_version.sql`) places one. Right after
+applying that migration, place it by hand on any project withdrawn earlier that
+should stay withdrawn:
+
+```sql
+update public.projects set moderation_hold = true
+where id = '<row id>' and publication_status in ('pending', 'rejected');
+```
+
 ### Suspending a user
 
 A ban is one row in `banned_users` (the renamed bans table), written only by
