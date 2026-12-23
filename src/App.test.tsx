@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { MemoryRouter } from 'react-router';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { LoadOptions } from './audio';
 import { renderApp, VIDEO_ID, VIDEO_TITLE, YOUTUBE_CANONICAL } from './test/app-fixture';
 import { mockAuth } from './test/auth-fixture';
@@ -1353,7 +1353,7 @@ describe('The gallery search (T87)', () => {
 
     // A recording-title match keeps that recording's one card.
     await user.type(gallerySearch(), 'HONECK');
-    expect(await screen.findByText('1 recording found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 recording found for “HONECK”.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Daniel Harding/ })).not.toBeInTheDocument();
     expect(screen.queryByText('Honeck Tchaikovsky 5')).not.toBeInTheDocument();
@@ -1363,7 +1363,7 @@ describe('The gallery search (T87)', () => {
     // A project-name match still finds the recording, whose card names it.
     await user.clear(gallerySearch());
     await user.type(gallerySearch(), 'first read');
-    expect(await screen.findByText('2 recordings found.')).toBeInTheDocument();
+    expect(await screen.findByText('2 recordings found for “first read”.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Daniel Harding/ })).toBeInTheDocument();
     expect(screen.queryByText('First read')).not.toBeInTheDocument();
@@ -1402,7 +1402,7 @@ describe('The gallery search (T87)', () => {
     await user.keyboard('{Enter}');
     await waitFor(() => expect(currentPath()).toBe('/'));
     expect(currentSearch()).toBe('?q=first+read');
-    expect(await screen.findByText('2 recordings found.')).toBeInTheDocument();
+    expect(await screen.findByText('2 recordings found for “first read”.')).toBeInTheDocument();
     expect(gallerySearch()).toHaveValue('first read');
   });
 
@@ -1432,7 +1432,7 @@ describe('The gallery search (T87)', () => {
 
     await waitFor(() => expect(currentPath()).toBe('/'));
     expect(currentSearch()).toBe('?q=first+read');
-    expect(await screen.findByText('2 recordings found.')).toBeInTheDocument();
+    expect(await screen.findByText('2 recordings found for “first read”.')).toBeInTheDocument();
   });
 
   it('submits the trimmed draft in place on the gallery, so Back still leaves', async () => {
@@ -1481,9 +1481,11 @@ describe('The gallery search (T87)', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('closes the narrow search when its submit is pressed', async () => {
+  it('closes the narrow search when its submit is pressed, returns focus to the trigger, and names the query', async () => {
     const user = userEvent.setup();
-    renderApp({ initialEntry: '/' });
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
 
     const trigger = navButton('Open search');
     await user.click(trigger);
@@ -1493,6 +1495,42 @@ describe('The gallery search (T87)', () => {
     await user.click(navButton('Search'));
 
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '1 recording found for “bruckner”.',
+    );
+  });
+
+  it('closes the narrow search on Enter and returns focus to the trigger', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
+
+    const trigger = navButton('Open search');
+    await user.click(trigger);
+    await user.type(gallerySearch(), 'bruckner{Enter}');
+
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '1 recording found for “bruckner”.',
+    );
+  });
+
+  it('keeps focus in the search field when submitting on a wide navbar', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
+
+    const input = gallerySearch();
+    await user.type(input, 'bruckner{Enter}');
+
+    expect(input).toHaveFocus();
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '1 recording found for “bruckner”.',
+    );
   });
 
   it('closes the narrow search on a click outside the form', async () => {
@@ -1514,7 +1552,9 @@ describe('The gallery search (T87)', () => {
     renderApp({ api, initialEntry: '/?q=nothing like this' });
 
     // Zero is still a result count, and the live region announces it.
-    expect(await screen.findByRole('status')).toHaveTextContent('0 recordings found.');
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '0 recordings found for “nothing like this”.',
+    );
     expect(screen.queryByRole('link', { name: /Manfred Honeck/ })).not.toBeInTheDocument();
   });
 
@@ -1580,7 +1620,7 @@ describe('The workspace search override (T112)', () => {
 
     await user.type(workspaceSearch(), 'bruckner');
 
-    expect(await screen.findByText('1 project found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 project found for “bruckner”.')).toBeInTheDocument();
     expect(screen.getByText('Bruckner 7, first read')).toBeInTheDocument();
     expect(screen.queryByText('Honeck Tchaikovsky 5')).not.toBeInTheDocument();
     expect(currentSearch()).toBe('?q=bruckner');
@@ -1588,7 +1628,7 @@ describe('The workspace search override (T112)', () => {
     // A recording-title match keeps the card too, not only a name match.
     await user.clear(workspaceSearch());
     await user.type(workspaceSearch(), 'Harding');
-    expect(await screen.findByText('1 project found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 project found for “Harding”.')).toBeInTheDocument();
     expect(screen.getByText('Bruckner 7, first read')).toBeInTheDocument();
   });
 
@@ -1597,7 +1637,7 @@ describe('The workspace search override (T112)', () => {
     seedWorkspace(api);
     renderApp({ api, auth: mockAuth(owner), initialEntry: '/projects?q=bruckner' });
 
-    expect(await screen.findByText('1 project found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 project found for “bruckner”.')).toBeInTheDocument();
     expect(screen.getByText('Bruckner 7, first read')).toBeInTheDocument();
     expect(screen.queryByText('Honeck Tchaikovsky 5')).not.toBeInTheDocument();
     expect(workspaceSearch()).toHaveValue('bruckner');
@@ -1636,6 +1676,133 @@ describe('The workspace search override (T112)', () => {
     expect(
       within(screen.getByRole('navigation')).getByRole('searchbox', { name: 'Search the gallery' }),
     ).toBeInTheDocument();
+  });
+});
+
+describe('Gallery scroll restoration (T135)', () => {
+  function stubWindowScroll() {
+    let scrollY = 0;
+    const originalScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      get: () => scrollY,
+    });
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation((...args: unknown[]) => {
+      const first = args[0];
+      scrollY =
+        typeof first === 'number'
+          ? ((args[1] as number | undefined) ?? 0)
+          : ((first as ScrollToOptions | undefined)?.top ?? 0);
+    });
+    onTestFinished(() => {
+      scrollTo.mockRestore();
+      if (originalScrollY) {
+        Object.defineProperty(window, 'scrollY', originalScrollY);
+      } else {
+        delete (window as { scrollY?: number }).scrollY;
+      }
+    });
+    return {
+      getY: () => scrollY,
+      setY: (y: number) => {
+        scrollY = y;
+      },
+      scrollTo,
+    };
+  }
+
+  function seedGallery(api: FakeProjectsApi) {
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'Honeck Tchaikovsky 5',
+        recordingTitle: 'Tschaikowsky: 5. Sinfonie — hr-Sinfonieorchester, Manfred Honeck',
+        videoId: 'aaa',
+        createdAt: 2_000,
+      }),
+    );
+    api.seed(
+      serverProject({
+        id: 'p2',
+        name: 'Bruckner 7',
+        recordingTitle: 'Bruckner: 7. Sinfonie — hr-Sinfonieorchester, Daniel Harding',
+        videoId: 'bbb',
+        createdAt: 1_000,
+      }),
+    );
+  }
+
+  it('starts a card page at the top and restores the gallery scroll position and query on Back and Forward', async () => {
+    const scroll = stubWindowScroll();
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    const { currentPath, currentSearch, go } = renderApp({ api, initialEntry: '/?q=sinfonie' });
+
+    const card = await screen.findByRole('link', { name: /Manfred Honeck/ });
+    scroll.setY(480);
+
+    await user.click(card);
+    await waitFor(() => expect(currentPath()).toBe('/gallery/p1'));
+    expect(scroll.getY()).toBe(0);
+
+    // Move down on the project page so Forward has its own offset to restore.
+    scroll.setY(120);
+
+    // Hold the background refresh open: Back must paint immediately and restore scrollY.
+    let resolveRefresh!: (rows: Awaited<ReturnType<FakeProjectsApi['listPublishedProjects']>>) => void;
+    const realList = api.listPublishedProjects;
+    api.listPublishedProjects = () =>
+      new Promise((resolve) => {
+        resolveRefresh = resolve;
+      });
+
+    await go(-1);
+    expect(currentPath()).toBe('/');
+    expect(currentSearch()).toBe('?q=sinfonie');
+    expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('2 recordings found for “sinfonie”.');
+    expect(scroll.getY()).toBe(480);
+
+    resolveRefresh(await realList());
+    await go(1);
+    expect(currentPath()).toBe('/gallery/p1');
+    expect(scroll.getY()).toBe(120);
+  });
+
+  it('starts the gallery at the top when followed via the wordmark link', async () => {
+    const scroll = stubWindowScroll();
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    const { currentPath } = renderApp({ api, initialEntry: '/gallery/p1' });
+
+    await screen.findByRole('heading', { name: 'Honeck Tchaikovsky 5' });
+    scroll.setY(300);
+
+    await user.click(wordmark());
+    await waitFor(() => expect(currentPath()).toBe('/'));
+    expect(scroll.getY()).toBe(0);
+  });
+
+  it('does not scroll the page while typing in the search field', async () => {
+    const scroll = stubWindowScroll();
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
+
+    await screen.findByRole('link', { name: /Manfred Honeck/ });
+    scroll.setY(420);
+    scroll.scrollTo.mockClear();
+
+    const search = within(screen.getByRole('navigation')).getByRole('searchbox', {
+      name: 'Search the gallery',
+    });
+    await user.type(search, 'honeck');
+
+    expect(scroll.scrollTo).not.toHaveBeenCalled();
+    expect(scroll.getY()).toBe(420);
   });
 });
 

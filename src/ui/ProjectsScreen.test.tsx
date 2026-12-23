@@ -468,7 +468,7 @@ describe('ProjectsScreen search (T112)', () => {
 
   it('filters the grid by a project’s own name or its recording title, and reports the count', () => {
     renderScreen({ projects: [brahms, chopin], query: 'chopin' });
-    expect(screen.getByText('1 project found.')).toBeInTheDocument();
+    expect(screen.getByText('1 project found for “chopin”.')).toBeInTheDocument();
     expect(screen.getAllByRole('listitem')).toHaveLength(1);
     expect(screen.getByText('Chopin Op. 28')).toBeInTheDocument();
     expect(screen.queryByText('Brahms Op. 118 No. 2')).not.toBeInTheDocument();
@@ -476,7 +476,7 @@ describe('ProjectsScreen search (T112)', () => {
 
   it('reports a zero count, distinct from the "no projects at all" empty state, when nothing matches', () => {
     renderScreen({ projects: [brahms, chopin], query: 'nothing like this' });
-    expect(screen.getByText('0 projects found.')).toBeInTheDocument();
+    expect(screen.getByText('0 projects found for “nothing like this”.')).toBeInTheDocument();
     expect(screen.queryByText('No projects yet.')).not.toBeInTheDocument();
     expect(screen.queryByRole('listitem')).not.toBeInTheDocument();
   });
