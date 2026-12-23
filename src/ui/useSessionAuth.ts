@@ -16,13 +16,19 @@ export interface ActiveSessionGuard {
    */
   prepareSignOut(proceed: () => void): void;
   /**
+   * Drops what is left unsaved, once the session really has ended. Not before:
+   * a sign-out can fail, and the owner is then still on the page with their work.
+   */
+  discardAfterSignOut(): void;
+  /**
    * Discards pending drafts and writes without prompting so nothing is written
    * during or after account deletion.
    */
   discardForAccountDelete(): void;
   /**
-   * Clears the leave bypass when a sign-out or account deletion fails without
-   * leaving the signed-in state.
+   * Puts the page back in charge of its work when a sign-out or an account
+   * deletion fails: the exit guards apply again, and edits a failed deletion had
+   * dropped count as unsaved again rather than being shown as if they were safe.
    */
   cancelLeave(): void;
 }
@@ -36,7 +42,7 @@ export interface UseSessionAuthOptions {
   wrongUserRef: RefObject<boolean>;
   /** Whether the surface holds uncommitted field drafts that count as work to lose. */
   hasDraft?: boolean;
-  /** Drops any uncommitted field drafts before leaving on discard or delete. */
+  /** Drops any uncommitted field drafts on sign-out or account deletion. */
   onDiscardDrafts?: () => void;
   /** Registers this session's guard with the app shell while mounted. */
   onRegisterGuard?: (guard: ActiveSessionGuard | null) => void;
@@ -55,8 +61,10 @@ export interface SessionAuthResult {
 /**
  * Tracks session ownership, loss, and return for an open owner-only editing
  * session (T127):
- * - Detects when a different User signs in (`wrongUser`) so nothing is written
- *   and the save line shows the `not-found` wording.
+ * - Detects when a different User signs in (`wrongUser`) so nothing is written,
+ *   the save line shows the `not-found` wording, and the page hides the project,
+ *   which is not theirs to see. It stays mounted: the owner signing back in
+ *   finds the unsaved work where it was.
  * - Detects when the same User returns after a `not-signed-in` error: in `auto`
  *   mode retries `autosave.flush()` automatically; in `manual` mode marks
  *   `sessionRestored` so Save changes becomes available again.
@@ -82,6 +90,8 @@ export function useSessionAuth({
   const mountedRef = useRef(true);
   const leavingRef = useRef(false);
   const awaitingSignInRef = useRef(false);
+  /** Whether edits still on the page were dropped for an account deletion. */
+  const droppedForDeleteRef = useRef(false);
 
   const hasDraftRef = useRef(hasDraft);
   hasDraftRef.current = hasDraft;
@@ -121,7 +131,8 @@ export function useSessionAuth({
       return;
     }
     if (wrongUser) {
-      awaitingSignInRef.current = false;
+      // Still waiting: the owner may yet sign back in over this User.
+      awaitingSignInRef.current = true;
       setSessionRestored(false);
       return;
     }
@@ -144,10 +155,8 @@ export function useSessionAuth({
     pendingSignOutRef.current = null;
     setSignOutPromptOpen(false);
     leavingRef.current = true;
-    onDiscardDraftsRef.current?.();
-    autosave.abandonPendingWrite();
     proceed?.();
-  }, [autosave]);
+  }, []);
 
   useEffect(() => {
     if (onRegisterGuard === undefined) return;
@@ -177,6 +186,12 @@ export function useSessionAuth({
           () => {
             settlingSignOutRef.current = false;
             if (!mountedRef.current) return;
+            // Text can be typed into a field while the write is settling.
+            if (hasDraftRef.current) {
+              pendingSignOutRef.current = proceed;
+              setSignOutPromptOpen(true);
+              return;
+            }
             leavingRef.current = true;
             proceed();
           },
@@ -188,8 +203,14 @@ export function useSessionAuth({
           },
         );
       },
+      discardAfterSignOut() {
+        leavingRef.current = true;
+        onDiscardDraftsRef.current?.();
+        autosave.abandonPendingWrite();
+      },
       discardForAccountDelete() {
         leavingRef.current = true;
+        droppedForDeleteRef.current = true;
         pendingSignOutRef.current = null;
         setSignOutPromptOpen(false);
         onDiscardDraftsRef.current?.();
@@ -197,6 +218,10 @@ export function useSessionAuth({
       },
       cancelLeave() {
         leavingRef.current = false;
+        if (!droppedForDeleteRef.current) return;
+        droppedForDeleteRef.current = false;
+        // Dirties the record only where it differs from what the server holds.
+        autosave.mutate((current) => ({ ...current }));
       },
     };
     onRegisterGuard(guard);

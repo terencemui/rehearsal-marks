@@ -1006,7 +1006,8 @@ function MarkingsSurface({
     // The leave prompt takes the keyboard while it is up (T60, T127): a mark
     // placed or a seek made behind the question would be changing the very work
     // the owner is being asked about.
-    inert: blocker.state === 'blocked' || signOutPromptOpen,
+    // Nor for another User, from whom the project is hidden.
+    inert: blocker.state === 'blocked' || signOutPromptOpen || wrongUser,
     onAddMarker: addAtPlayhead,
     // The correction keys act on the row the playhead is on and on nothing
     // else, so before the first mark they do nothing at all. Which kind of row
@@ -1110,7 +1111,7 @@ function MarkingsSurface({
             void autosave.keepLocalVersion().catch(() => {});
           }}
         />
-        {needsCommit && (
+        {needsCommit && !wrongUser && (
           <button
             type="button"
             className="markings-save"
@@ -1130,80 +1131,84 @@ function MarkingsSurface({
             Save changes
           </button>
         )}
-        {needsCommit && <p className="markings-save-note">{RETURN_TO_REVIEW_NOTE}</p>}
+        {needsCommit && !wrongUser && <p className="markings-save-note">{RETURN_TO_REVIEW_NOTE}</p>}
       </div>
-      <RecordingSurface
-        controller={controller}
-        record={record}
-        videoRef={session.containerRef}
-        settled={session.settled}
-        loadFailed={session.loadFailed}
-        onRetryLoad={session.retryLoad}
-        // The stave (T98): the authoring page hands the shared surface's
-        // timeline slot the same strip the practice surface draws (`Player`)
-        // — the drawing itself is unchanged, and this is the authoring page
-        // handing one over rather than a second one being built.
-        timeline={
-          <Stave
-            markers={labeled}
-            naming={naming}
-            passedId={passedId}
-            movements={record.movements}
-            duration={duration}
-            currentTime={playback.currentTime}
-            onSeek={(time) => controller.seek(time)}
-          />
-        }
-        side={(markersMaxHeight) =>
-          // Empty means empty of everything the column holds (T58): a recording
-          // with its movements laid out and no marks in them yet is a project
-          // being filled, and the panel is what shows the boundaries back.
-          labeled.length === 0 && record.movements.length === 0 ? (
-            <MarkingsEmptyState
-              onAddMarker={addAtPlayhead}
-              onAddMovement={addMovementAtPlayhead}
-              addDisabled={!session.settled}
-              movementAddError={movementAddError}
-            />
-          ) : (
-            // The same panel the practice surface shows: the same rows, the
-            // same derived labels, the same movement grouping — and the rows
-            // jump the recording when clicked. What changes on this page is
-            // only what can be done to them (T56), which the authoring surface
-            // supplies.
-            <MarkersPanel
+      {/* Hidden rather than unmounted while another User is signed in (T127):
+          the project is not theirs to see, and its owner may yet return to it. */}
+      <div hidden={wrongUser}>
+        <RecordingSurface
+          controller={controller}
+          record={record}
+          videoRef={session.containerRef}
+          settled={session.settled}
+          loadFailed={session.loadFailed}
+          onRetryLoad={session.retryLoad}
+          // The stave (T98): the authoring page hands the shared surface's
+          // timeline slot the same strip the practice surface draws (`Player`)
+          // — the drawing itself is unchanged, and this is the authoring page
+          // handing one over rather than a second one being built.
+          timeline={
+            <Stave
               markers={labeled}
-              movements={record.movements}
               naming={naming}
-              duration={duration}
               passedId={passedId}
-              // The row the correction block goes on, and so the row the panel
-              // follows (T64) — resolved here, where the pin is held, so the row
-              // the panel draws the block in is the row this page corrects. The
-              // active row is derived from the playhead rather than picked out by
-              // a click, so it is never stale: a mark placed a moment ago is the
-              // row the playhead has just passed.
-              blockRowId={blockRow}
-              onSeek={(marker) => {
-                // The click says which row it asked for (#220): a mark's row,
-                // even one standing on a boundary.
-                forgetTimeError(marker.id);
-                setChosenId(marker.id);
-                controller.seek(marker.time);
-              }}
-              onSeekMovement={(movement) => {
-                // The click says which row it asked for (#220): the band,
-                // even over a mark standing on it.
-                forgetMovementTimeError(movement.id);
-                setChosenId(movement.id);
-                controller.seek(movement.start);
-              }}
-              maxHeight={markersMaxHeight ?? undefined}
-              authoring={authoring}
+              movements={record.movements}
+              duration={duration}
+              currentTime={playback.currentTime}
+              onSeek={(time) => controller.seek(time)}
             />
-          )
-        }
-      />
+          }
+          side={(markersMaxHeight) =>
+            // Empty means empty of everything the column holds (T58): a recording
+            // with its movements laid out and no marks in them yet is a project
+            // being filled, and the panel is what shows the boundaries back.
+            labeled.length === 0 && record.movements.length === 0 ? (
+              <MarkingsEmptyState
+                onAddMarker={addAtPlayhead}
+                onAddMovement={addMovementAtPlayhead}
+                addDisabled={!session.settled}
+                movementAddError={movementAddError}
+              />
+            ) : (
+              // The same panel the practice surface shows: the same rows, the
+              // same derived labels, the same movement grouping — and the rows
+              // jump the recording when clicked. What changes on this page is
+              // only what can be done to them (T56), which the authoring surface
+              // supplies.
+              <MarkersPanel
+                markers={labeled}
+                movements={record.movements}
+                naming={naming}
+                duration={duration}
+                passedId={passedId}
+                // The row the correction block goes on, and so the row the panel
+                // follows (T64) — resolved here, where the pin is held, so the row
+                // the panel draws the block in is the row this page corrects. The
+                // active row is derived from the playhead rather than picked out by
+                // a click, so it is never stale: a mark placed a moment ago is the
+                // row the playhead has just passed.
+                blockRowId={blockRow}
+                onSeek={(marker) => {
+                  // The click says which row it asked for (#220): a mark's row,
+                  // even one standing on a boundary.
+                  forgetTimeError(marker.id);
+                  setChosenId(marker.id);
+                  controller.seek(marker.time);
+                }}
+                onSeekMovement={(movement) => {
+                  // The click says which row it asked for (#220): the band,
+                  // even over a mark standing on it.
+                  forgetMovementTimeError(movement.id);
+                  setChosenId(movement.id);
+                  controller.seek(movement.start);
+                }}
+                maxHeight={markersMaxHeight ?? undefined}
+                authoring={authoring}
+              />
+            )
+          }
+        />
+      </div>
     </>
   );
 }

@@ -5927,6 +5927,82 @@ describe('MarkingsPage — signing out and session loss (T127)', () => {
     expect(api.get('p1')?.markers).toEqual([marker('m1', 10), marker('m2', 20)]);
   });
 
+  it('hides the project from a different User, and saves the kept work when its owner returns', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByText(/You've been signed out/);
+
+    act(() => {
+      api.setCurrentUser(OTHER.id);
+      auth.backend.setUser(OTHER);
+    });
+    expect(screen.queryByRole('region', { name: 'Markers' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeNull();
+
+    // Straight from the other User back to the owner, with no signed-out gap.
+    act(() => {
+      api.setCurrentUser(OWNER.id);
+      auth.backend.setUser(OWNER);
+    });
+    expect(screen.getByRole('region', { name: 'Markers' })).toBeInTheDocument();
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+  });
+
+  it('keeps the unsaved work when the sign-out it was discarded for fails', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ markers: [marker('m1', 10), marker('m2', 20)] }), OWNER.id);
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    // The failure that leaves the session standing: it could not even be read.
+    vi.mocked(auth.backend.signOut).mockRejectedValueOnce(new Error('storage unavailable'));
+    await user.click(screen.getByRole('button', { name: OWNER.name }));
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    await user.click(screen.getByRole('button', { name: 'Discard and sign out' }));
+
+    expect(await screen.findByText(/Signing out didn't work/)).toBeInTheDocument();
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+  });
+
+  it('counts the edits as unsaved again when the account deletion that dropped them fails', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ markers: [marker('m1', 10), marker('m2', 20)] }), OWNER.id);
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    auth.backend.failNextAccountDelete();
+    await user.click(screen.getByRole('button', { name: OWNER.name }));
+    await user.click(screen.getByRole('button', { name: 'Delete account' }));
+    await user.click(screen.getByRole('button', { name: 'Delete forever' }));
+
+    expect(await screen.findByText(/Deleting your account didn't work/)).toBeInTheDocument();
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+  });
+
   it('disables Save changes in manual mode after banned and not-found save errors', async () => {
     const user = userEvent.setup();
     for (const code of ['banned', 'not-found'] as const) {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
+import { Navigate, Route, Routes, ScrollRestoration, useLocation, useNavigate } from 'react-router';
 import { createAudioController } from './audio';
 import type { AudioController } from './audio';
 import { clearOAuthErrorReturn, createDefaultAuthController, readAuthEnv, SIGN_IN_FAILED } from './auth';
@@ -311,6 +311,7 @@ function WiredApp({
     if (controller === null) return;
     void controller.signOut().then(() => {
       if (controller.getState().kind === 'anonymous') {
+        sessionGuardRef.current?.discardAfterSignOut();
         if (isOwnerProjectPath(pathnameRef.current)) navigate('/projects', { replace: true });
       } else {
         sessionGuardRef.current?.cancelLeave();
@@ -402,6 +403,7 @@ function WiredApp({
 
   return (
     <>
+      <ScrollRestoration />
       <main>
         <Navbar
           railClass={railClass}

@@ -202,14 +202,17 @@ function ProjectSessionView({
         onSignInInNewTab={onSignInInNewTab}
         wrongUser={wrongUser}
       />
-      <Player
-        autosave={session.autosave}
-        controller={session.controller}
-        // The markings page's address (T55): the practice surface's one way
-        // through to where the marks are authored. It navigates — this surface
-        // itself stays playback-only (ADR-0003).
-        markingsHref={markingsPath(session.projectId)}
-      />
+      {/* Not another User's to see (T127); mounted still, for its owner's return. */}
+      <div hidden={wrongUser}>
+        <Player
+          autosave={session.autosave}
+          controller={session.controller}
+          // The markings page's address (T55): the practice surface's one way
+          // through to where the marks are authored. It navigates — this surface
+          // itself stays playback-only (ADR-0003).
+          markingsHref={markingsPath(session.projectId)}
+        />
+      </div>
     </>
   );
 }
