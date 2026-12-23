@@ -29,7 +29,7 @@ function Chevron() {
 }
 
 /** The legal line — Privacy · Terms, the same two links in both auth states. */
-function LegalLine({ onNavigate }: { onNavigate?: () => void }) {
+export function LegalLine({ onNavigate }: { onNavigate?: () => void }) {
   return (
     <span className="user-legal-line">
       <Link to="/privacy" className="user-legal-link" onClick={onNavigate}>
