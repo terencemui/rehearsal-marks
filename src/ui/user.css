@@ -34,6 +34,7 @@
   font-size: 12px;
   line-height: 16px;
   color: var(--ink-2);
+  white-space: nowrap;
 }
 
 /* A legal link is text, not a control: underlined, never boxed. */
@@ -64,6 +65,7 @@
   color: var(--ink);
   cursor: pointer;
   font: 500 13.5px/1 var(--sans);
+  white-space: nowrap;
 }
 
 .user-sign-in:hover,
@@ -231,5 +233,28 @@
 @media (prefers-reduced-motion: reduce) {
   .user-chevron {
     transition: none;
+  }
+}
+
+/* When the rail is too narrow for the wordmark, the search button, the legal
+   links and Sign in on one row, Privacy · Terms leaves the signed-out bar and
+   is shown in the page footer instead (app.css, T134). Signed in, the trigger
+   is capped to the room left beside the full wordmark, the search button and
+   the gaps so a long display name ellipsises rather than pushing the others. */
+@container (max-width: 480px) {
+  .user-signed-out .user-legal-line {
+    display: none;
+  }
+
+  .user-trigger {
+    max-width: min(220px, 40vw, calc(100cqi - 256px));
+  }
+}
+
+/* Once the wordmark shortens to its boxed R (navbar.css, 400px), the signed-in
+   trigger regains the room the words freed. */
+@container (max-width: 400px) {
+  .user-trigger {
+    max-width: min(220px, 40vw, calc(100cqi - 84px));
   }
 }
