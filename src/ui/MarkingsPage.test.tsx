@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { createAudioController, YouTubePlaybackError } from '../audio';
 import type { LoadOptions } from '../audio';
-import { YouTubePlaybackError } from '../audio';
 import { canonicalYouTubeUrl } from '../domain';
 import type { ServerProject } from '../projects/types';
 import { renderApp } from '../test/app-fixture';
@@ -3347,6 +3347,53 @@ describe('leaving with unsaved changes (T60)', () => {
     expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
   });
 
+  it('Save, edit, Discard writes only the first save’s content — the discarded edit stays discarded (T121)', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    // Hold the first commit open while the owner makes a second edit and
+    // leaves by choosing Discard.
+    const realSave = vi.mocked(api.saveProject).getMockImplementation();
+    if (realSave === undefined) throw new Error('Expected fakeProjectsApi saveProject implementation.');
+    let landFirstSave: (() => void) | undefined;
+    vi.mocked(api.saveProject).mockImplementationOnce(
+      (id, update) =>
+        new Promise<ServerProject>((resolve) => {
+          landFirstSave = () => resolve(realSave(id, update));
+        }),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+
+    // Edit again while the first save is still in flight, then leave and discard.
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await navigateTo('/privacy');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    await screen.findByRole('heading', { name: 'Privacy policy' });
+    expect(currentPath()).toBe('/privacy');
+
+    // The first save completing must not trigger a second write for the
+    // discarded edit.
+    await act(async () => {
+      landFirstSave?.();
+    });
+    await pastDebounce();
+
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+    expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]);
+  });
+
   it('asks the browser before the tab is closed or reloaded, while work is uncommitted', async () => {
     const user = userEvent.setup();
     const api = fakeProjectsApi();
@@ -3726,6 +3773,275 @@ describe('the delete control is a trash glyph (T66)', () => {
     expect(markerRows(container)).toHaveLength(3);
     await pastDebounce();
     expect(api.get('p1')?.movements.map((m) => m.name)).toEqual(['II. Adagio']);
+  });
+});
+
+describe('playhead holds its requested position over a lagging YouTube embed (T116)', () => {
+  interface LaggingPlayerEvents {
+    onReady?: () => void;
+    onStateChange?: (payload: number | { data: number }) => void;
+    onError?: (payload: number | { data: number }) => void;
+  }
+
+  class LaggingYouTubePlayer {
+    readonly events: LaggingPlayerEvents;
+    currentTime = 0;
+    duration = 120;
+    playerState = 5; // CUED
+    seekLagMs = 300;
+    private readonly pending: number[] = [];
+
+    constructor(_host: HTMLElement, options: { events: LaggingPlayerEvents }) {
+      this.events = options.events;
+      laggingPlayers.push(this);
+    }
+
+    getCurrentTime = () => this.currentTime;
+    getDuration = () => this.duration;
+    getPlayerState = () => this.playerState;
+    playVideo = () => {
+      this.playerState = 1;
+      this.events.onStateChange?.(1);
+    };
+    pauseVideo = () => {
+      this.playerState = 2;
+      this.events.onStateChange?.(2);
+    };
+    seekTo = (time: number) => {
+      if (this.playerState !== 2) this.playerState = 3;
+      const id = window.setTimeout(() => {
+        this.currentTime = time;
+      }, this.seekLagMs);
+      this.pending.push(id);
+    };
+    setVolume = vi.fn();
+    destroy = () => {
+      for (const id of this.pending) window.clearTimeout(id);
+      this.pending.length = 0;
+    };
+  }
+
+  const laggingPlayers: LaggingYouTubePlayer[] = [];
+
+  async function mountWithRealController(record: ServerProject) {
+    laggingPlayers.length = 0;
+    vi.stubGlobal('YT', { Player: LaggingYouTubePlayer });
+    const api = fakeProjectsApi();
+    api.seed(record);
+    const controller = createAudioController();
+    const view = renderApp({ api, controller, initialEntry: `/projects/${record.id}/markings` });
+    // Flush async getProject -> mount MarkingsSurface -> loadYouTubeSource -> YT.Player.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const player = laggingPlayers.at(-1)!;
+    return { ...view, api, controller, player };
+  }
+
+  async function readyPlayer(player: LaggingYouTubePlayer): Promise<void> {
+    await act(async () => {
+      player.events.onReady?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  it('moves four marks on four ↓ presses 100ms apart (paused and playing) and 10s on two → presses with 300ms lag', async () => {
+    vi.useFakeTimers();
+    try {
+      const record = project({
+        visibility: 'private',
+        duration: 120,
+        markers: [
+          marker('m1', 10),
+          marker('m2', 20),
+          marker('m3', 30),
+          marker('m4', 40),
+          marker('m5', 50),
+        ],
+      });
+
+      // Paused: four ↓ presses 100ms apart move four marks (10 -> 20 -> 30 -> 40).
+      const paused = await mountWithRealController(record);
+      await readyPlayer(paused.player);
+      paused.player.playerState = 2; // PAUSED
+      for (let i = 0; i < 4; i++) {
+        act(() => {
+          fireEvent.keyDown(window, { key: 'ArrowDown' });
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+        });
+      }
+      expect(paused.controller.getCurrentTime()).toBe(40);
+      expect(paused.controller.getPlaybackState().currentTime).toBe(40);
+      paused.unmount();
+
+      // Playing: four ↓ presses 100ms apart move four marks (10 -> 20 -> 30 -> 40).
+      const playing = await mountWithRealController(record);
+      await readyPlayer(playing.player);
+      act(() => {
+        playing.player.playVideo();
+      });
+      for (let i = 0; i < 4; i++) {
+        act(() => {
+          fireEvent.keyDown(window, { key: 'ArrowDown' });
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+        });
+      }
+      expect(playing.controller.getCurrentTime()).toBe(40);
+      expect(playing.controller.getPlaybackState().currentTime).toBe(40);
+      playing.unmount();
+
+      // Cold player: two → presses 100ms apart move 10 seconds, not 5.
+      const cold = await mountWithRealController(record);
+      await readyPlayer(cold.player);
+      cold.player.playerState = 5; // CUED (cold)
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+      });
+      expect(cold.controller.getCurrentTime()).toBe(10);
+      expect(cold.controller.getPlaybackState().currentTime).toBe(10);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('nudges the same mark twice on two ] presses even when a 250ms poll lands inside the 300ms lag', async () => {
+    vi.useFakeTimers();
+    try {
+      const record = project({
+        visibility: 'private',
+        duration: 120,
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      });
+      const { container, controller, player } = await mountWithRealController(record);
+      await readyPlayer(player);
+      player.playerState = 2; // PAUSED
+
+      // Land on mark B at 20s first.
+      act(() => {
+        controller.seek(20);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(player.currentTime).toBe(20);
+
+      // First ]: mark B moves 20.0 -> 20.1; seek(20.1) is now in flight (300ms lag).
+      act(() => {
+        fireEvent.keyDown(window, { key: ']' });
+      });
+      expect(rowTimes(container)).toEqual(['00:10', '00:20.100', '00:30']);
+
+      // A 250ms poll lands while the embed still reports 20.0 — must not drop
+      // the active row back to mark A at 10s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(player.currentTime).toBe(20);
+
+      // Second ]: must nudge mark B again to 20.2, leaving A (10) and C (30) untouched.
+      act(() => {
+        fireEvent.keyDown(window, { key: ']' });
+      });
+      expect(rowTimes(container)).toEqual(['00:10', '00:20.200', '00:30']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the correction block on a mark chosen on a movement boundary through the 300ms lag', async () => {
+    vi.useFakeTimers();
+    try {
+      const record = markOnMovementStart({ duration: 120 });
+      const { container, player } = await mountWithRealController(record);
+      await readyPlayer(player);
+      player.playerState = 2; // PAUSED
+
+      // Click marker A (at 15s, standing on movement I. Allegro's start at 15s).
+      act(() => {
+        fireEvent.click(markerRows(container)[0]);
+      });
+      expect(within(correctingRow(container)!).getByText('A')).toBeInTheDocument();
+      expect(screen.getByRole('group', { name: 'Correct marker A' })).toBeInTheDocument();
+
+      // A 250ms poll lands while the embed still reports 0 — the chosen mark
+      // must keep the correction block instead of handing it back to the boundary.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(player.currentTime).toBe(0);
+      expect(screen.getByRole('group', { name: 'Correct marker A' })).toBeInTheDocument();
+
+      // Once the embed lands at 15s and another poll ticks, marker A still owns it.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(player.currentTime).toBe(15);
+      expect(screen.getByRole('group', { name: 'Correct marker A' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('after a failed load, ↓ walks from the shown playhead, → adds 5s each time, and M marks the shown position', async () => {
+    vi.useFakeTimers();
+    try {
+      const record = project({
+        visibility: 'private',
+        duration: 120,
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      });
+      const { container, controller, player } = await mountWithRealController(record);
+      await act(async () => {
+        player.events.onError?.(101);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Put the shown playhead on 0:20 (embed still reports 0).
+      act(() => {
+        fireEvent.click(markerRows(container)[1]);
+      });
+      expect(controller.getPlaybackState().currentTime).toBe(20);
+      expect(controller.getCurrentTime()).toBe(20);
+
+      // ↓ walks from 20 to 30, not back to 10.
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowDown' });
+      });
+      expect(controller.getPlaybackState().currentTime).toBe(30);
+
+      // → adds five seconds each time: 30 -> 35 -> 40.
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+      });
+      expect(controller.getPlaybackState().currentTime).toBe(35);
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+      });
+      expect(controller.getPlaybackState().currentTime).toBe(40);
+
+      // M places a new mark at the shown position (40s), not 0:00.
+      act(() => {
+        fireEvent.keyDown(window, { key: 'm' });
+      });
+      expect(rowTimes(container)).toEqual(['00:10', '00:20', '00:30', '00:40.000']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
