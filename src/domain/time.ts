@@ -50,11 +50,12 @@ function invalidTime(input: string): DomainError {
 
 /**
  * Renders a marker timestamp the way the spec displays them: `mm:ss.mmm`,
- * or `h:mm:ss.mmm` once the recording reaches an hour (the recording's
- * duration picks the shape, so every timestamp on one project reads alike).
- * Times are rounded to the displayed millisecond — the full float lives in
- * the marker; this is display-only. Negative times clamp to zero rather than
- * rendering a sign.
+ * or `h:mm:ss.mmm` once the recording — or the time itself — reaches an hour.
+ * The recording's duration still sets the shape for shorter times so every
+ * normal timestamp on one project reads alike, while a stray time past an hour
+ * never drops its hours. Times are rounded to the displayed millisecond — the
+ * full float lives in the marker; this is display-only. Negative times clamp
+ * to zero rather than rendering a sign.
  */
 export function formatTime(seconds: number, duration: number): string {
   const totalMs = Math.max(0, Math.round(seconds * 1000));
@@ -67,17 +68,19 @@ export function formatTime(seconds: number, duration: number): string {
   const ss = String(secs).padStart(2, '0');
   const mmm = String(ms).padStart(3, '0');
 
-  return duration >= 3600 ? `${hours}:${mm}:${ss}.${mmm}` : `${mm}:${ss}.${mmm}`;
+  return duration >= 3600 || totalMs >= 3_600_000
+    ? `${hours}:${mm}:${ss}.${mmm}`
+    : `${mm}:${ss}.${mmm}`;
 }
 
 /**
  * Renders a timestamp in whole seconds — `mm:ss`, or `h:mm:ss` once the
- * recording reaches an hour — the display twin of {@link formatTime} for
- * reading from a music stand. The recording's duration picks the shape just
- * as it does for the millisecond formatter, so every timestamp on one project
- * reads alike. Times round to the nearest second; the full float lives in the
- * marker; this is display-only. Negative times clamp to zero rather than
- * rendering a sign.
+ * recording — or the time itself — reaches an hour — the display twin of
+ * {@link formatTime} for reading from a music stand. The recording's duration
+ * still sets the shape for shorter times so every normal timestamp on one
+ * project reads alike, while a stray time past an hour never drops its hours.
+ * Times round to the nearest second; the full float lives in the marker; this
+ * is display-only. Negative times clamp to zero rather than rendering a sign.
  */
 export function formatWholeSeconds(seconds: number, duration: number): string {
   const total = Math.max(0, Math.round(seconds));
@@ -88,5 +91,5 @@ export function formatWholeSeconds(seconds: number, duration: number): string {
   const mm = String(minutes).padStart(2, '0');
   const ss = String(secs).padStart(2, '0');
 
-  return duration >= 3600 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+  return duration >= 3600 || total >= 3600 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
 }

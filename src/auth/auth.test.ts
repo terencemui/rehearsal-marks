@@ -52,10 +52,135 @@ describe('userFromUser', () => {
 });
 
 describe('createAuthController', () => {
-  it('starts anonymous when the backend has no session', () => {
+  it('starts restoring before the backend answers', () => {
+    const backend = fakeBackend({ getSession: vi.fn(() => new Promise<User | null>(() => {})) });
+    const controller = createAuthController(backend);
+
+    expect(controller.getState()).toEqual({ kind: 'restoring' });
+    controller.destroy();
+  });
+
+  it('ends restoring as anonymous as soon as the restore returns null', async () => {
     const controller = createAuthController(fakeBackend());
 
+    await vi.waitFor(() => {
+      expect(controller.getState()).toEqual({ kind: 'anonymous' });
+    });
+  });
+
+  it('ends restoring at the first session event even when restore has not settled', () => {
+    const listeners = new Set<(user: User | null) => void>();
+    const backend = fakeBackend({
+      getSession: vi.fn(() => new Promise<User | null>(() => {})),
+      onAuthStateChange: vi.fn((listener) => {
+        listeners.add(listener);
+        return { unsubscribe: () => listeners.delete(listener) };
+      }),
+    });
+    const controller = createAuthController(backend);
+
+    expect(controller.getState()).toEqual({ kind: 'restoring' });
+    for (const listener of listeners) listener(null);
+
     expect(controller.getState()).toEqual({ kind: 'anonymous' });
+    controller.destroy();
+  });
+
+  it('falls back to anonymous after 10 seconds and still accepts a later session event', () => {
+    vi.useFakeTimers();
+    try {
+      const listeners = new Set<(user: User | null) => void>();
+      const backend = fakeBackend({
+        getSession: vi.fn(() => new Promise<User | null>(() => {})),
+        onAuthStateChange: vi.fn((listener) => {
+          listeners.add(listener);
+          return { unsubscribe: () => listeners.delete(listener) };
+        }),
+      });
+      const controller = createAuthController(backend);
+
+      vi.advanceTimersByTime(9_999);
+      expect(controller.getState()).toEqual({ kind: 'restoring' });
+
+      vi.advanceTimersByTime(1);
+      expect(controller.getState()).toEqual({ kind: 'anonymous' });
+
+      for (const listener of listeners) listener(USER);
+      expect(controller.getState()).toEqual({ kind: 'signed-in', user: USER });
+      controller.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the startup sign-in failure notice across the first no-session event', () => {
+    const listeners = new Set<(user: User | null) => void>();
+    const backend = fakeBackend({
+      getSession: vi.fn(() => new Promise<User | null>(() => {})),
+      onAuthStateChange: vi.fn((listener) => {
+        listeners.add(listener);
+        return { unsubscribe: () => listeners.delete(listener) };
+      }),
+    });
+    const controller = createAuthController(backend, { signInFailed: true });
+
+    expect(controller.getState().kind).toBe('restoring');
+    expect(controller.getState().notice).toMatch(/didn't work/i);
+
+    for (const listener of listeners) listener(null);
+
+    const state = controller.getState();
+    expect(state.kind).toBe('anonymous');
+    expect(state.notice).toMatch(/didn't work/i);
+    controller.destroy();
+  });
+
+  it('restores a signed-in session alongside the startup sign-in failure notice', async () => {
+    const backend = fakeBackend({ getSession: vi.fn(async () => USER) });
+    const controller = createAuthController(backend, { signInFailed: true });
+
+    await vi.waitFor(() => {
+      const state = controller.getState();
+      expect(state.kind).toBe('signed-in');
+      if (state.kind === 'signed-in') {
+        expect(state.user).toEqual(USER);
+        expect(state.notice).toMatch(/didn't work/i);
+      }
+    });
+  });
+
+  it('keeps the startup sign-in failure notice when the restore times out', () => {
+    vi.useFakeTimers();
+    try {
+      const backend = fakeBackend({ getSession: vi.fn(() => new Promise<User | null>(() => {})) });
+      const controller = createAuthController(backend, { signInFailed: true });
+
+      vi.advanceTimersByTime(10_000);
+
+      const state = controller.getState();
+      expect(state.kind).toBe('anonymous');
+      expect(state.notice).toMatch(/didn't work/i);
+      controller.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears the restore timeout on destroy', () => {
+    vi.useFakeTimers();
+    try {
+      const backend = fakeBackend({ getSession: vi.fn(() => new Promise<User | null>(() => {})) });
+      const controller = createAuthController(backend);
+      const listener = vi.fn();
+      controller.subscribe(listener);
+
+      controller.destroy();
+      vi.advanceTimersByTime(10_000);
+
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('restores a signed-in session the backend already holds', async () => {
@@ -276,6 +401,9 @@ describe('createAuthController', () => {
     const deleteAccount = vi.fn(async () => {});
     const backend = fakeBackend({ deleteAccount });
     const controller = createAuthController(backend);
+    await vi.waitFor(() => {
+      expect(controller.getState()).toEqual({ kind: 'anonymous' });
+    });
 
     await controller.deleteAccount();
 

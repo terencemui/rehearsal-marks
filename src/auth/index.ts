@@ -5,11 +5,11 @@
  * shape, which tests fake the way they fake `window.YT`.
  */
 import { createAuthController } from './controller';
-import type { AuthController } from './controller';
-import { createSupabaseAuth, readAuthEnv } from './supabase';
+import type { AuthController, AuthControllerOptions } from './controller';
+import { clearOAuthErrorReturn, createSupabaseAuth, readAuthEnv } from './supabase';
 
-export { createAuthController, userFromUser } from './controller';
-export type { AuthController, AuthState, SupabaseAuth, User } from './controller';
+export { createAuthController, SIGN_IN_FAILED, userFromUser } from './controller';
+export type { AuthController, AuthControllerOptions, AuthState, SupabaseAuth, User } from './controller';
 export { clearOAuthErrorReturn, createSupabaseAuth, isOAuthErrorReturn, readAuthEnv } from './supabase';
 export type { AuthEnv } from './supabase';
 
@@ -19,11 +19,12 @@ export type { AuthEnv } from './supabase';
  * screen before this factory is ever reached, so a null env here is a
  * programming error, not a degradation state.
  */
-export function createDefaultAuthController(): AuthController {
+export function createDefaultAuthController(options: AuthControllerOptions = {}): AuthController {
   const env = readAuthEnv();
   if (env === null) throw new Error('Supabase is not configured, but the app did not gate on it.');
   try {
-    return createAuthController(createSupabaseAuth(env));
+    const signInFailed = Boolean(options.signInFailed) || clearOAuthErrorReturn();
+    return createAuthController(createSupabaseAuth(env), { signInFailed });
   } catch {
     // readAuthEnv covers the known eager-throw cases; anything else the
     // client constructor can raise still means an unconfigured deployment —

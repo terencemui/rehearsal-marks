@@ -28,12 +28,24 @@ import type { LabeledMarker } from './marker';
  */
 export const FRAME_EPSILON = 0.05;
 
+/**
+ * Where a marker can be reached on a recording of `duration` seconds: playback
+ * clamps seeks to the recording's end, so a marker stored past it counts as
+ * sitting at the end — letting ↓ wrap and ↑ walk back instead of stalling.
+ */
+function reachableTime(time: number, duration?: number): number {
+  return duration !== undefined && duration > 0 ? Math.min(time, duration) : time;
+}
+
 /** The next marker after `time` in time order; wraps to the first. */
 export function nextMarker(
   markers: readonly LabeledMarker[],
   time: number,
+  duration?: number,
 ): LabeledMarker | null {
-  const target = markers.find((marker) => marker.time > time + FRAME_EPSILON);
+  const target = markers.find(
+    (marker) => reachableTime(marker.time, duration) > time + FRAME_EPSILON,
+  );
   return target ?? markers[0] ?? null;
 }
 
@@ -41,10 +53,11 @@ export function nextMarker(
 export function previousMarker(
   markers: readonly LabeledMarker[],
   time: number,
+  duration?: number,
 ): LabeledMarker | null {
   for (let i = markers.length - 1; i >= 0; i--) {
     const marker = markers[i];
-    if (marker.time < time - FRAME_EPSILON) return marker;
+    if (reachableTime(marker.time, duration) < time - FRAME_EPSILON) return marker;
   }
   return markers[markers.length - 1] ?? null;
 }
