@@ -3,8 +3,10 @@ import { createMemoryRouter, RouterProvider, useLocation, useNavigate } from 're
 import { act, render } from '@testing-library/react';
 import { onTestFinished, vi } from 'vitest';
 import App from '../App';
+import type { AudioController } from '../audio';
 import { mockAuth } from './auth-fixture';
 import { mockController } from './controller-fixture';
+import type { MockController } from './controller-fixture';
 import { fakeProjectsApi } from './projects-fixture';
 import type { FakeProjectsApi } from './projects-fixture';
 
@@ -27,9 +29,9 @@ export const VIDEO_TITLE = 'Brahms — Intermezzo Op. 118 No. 2';
 
 /** The renderApp knobs — every App seam, named so a test reaches one without
  * skipping the others. */
-export interface RenderAppOptions {
+export interface RenderAppOptions<C extends AudioController = MockController> {
   /** The audio-controller seam, like App's controllerFactory. */
-  controller?: ReturnType<typeof mockController>;
+  controller?: C;
   /** The server-project surface, like App's projectsApiFactory. */
   api?: FakeProjectsApi;
   /** The video-title lookup, so tests never reach the network. */
@@ -55,15 +57,15 @@ export interface RenderAppOptions {
  * URL through the real router. (App's env gate is the one case that still
  * renders by hand, since this helper always stubs a wired env.)
  */
-export function renderApp({
-  controller = mockController(),
+export function renderApp<C extends AudioController = MockController>({
+  controller = mockController() as unknown as C,
   api = fakeProjectsApi(),
   fetchTitle = async () => VIDEO_TITLE,
   auth = mockAuth(),
   // The workspace home is the signed-in entry (T51); the gallery at the front
   // door `/` is the anonymous entry, tested with its own initialEntry.
   initialEntry = '/projects',
-}: RenderAppOptions = {}) {
+}: RenderAppOptions<C> = {}) {
   vi.stubEnv('VITE_SUPABASE_URL', 'https://example.supabase.co');
   vi.stubEnv('VITE_SUPABASE_ANON_KEY', 'anon-key');
   // The stubs are this render's, so their cleanup is this render's too —
