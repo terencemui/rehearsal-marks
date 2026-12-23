@@ -8,62 +8,63 @@ const vercelConfigUrl = resolve(process.cwd(), 'vercel.json');
 const indexHtmlUrl = resolve(process.cwd(), 'index.html');
 const publicDir = resolve(process.cwd(), 'public');
 
-interface VercelRewrite {
-  source: string;
-  destination: string;
-}
-
-interface VercelHeader {
-  key: string;
-  value: string;
-}
-
-interface VercelHeaderRule {
-  source: string;
-  headers: VercelHeader[];
+interface VercelRoute {
+  src?: string;
+  dest?: string;
+  headers?: Record<string, string>;
+  continue?: boolean;
+  handle?: string;
 }
 
 interface VercelConfig {
-  rewrites?: VercelRewrite[];
-  headers?: VercelHeaderRule[];
+  routes: VercelRoute[];
 }
 
-/** Matches a request pathname against a Vercel `source` pattern. */
-function compileVercelSource(source: string): RegExp {
-  return new RegExp(`^${source}$`);
+/**
+ * What Vercel answers for a path, following its phases: the rules before
+ * `filesystem` see every request, the rules after it only see paths with no
+ * file, and the `hit` rules only see paths that found one. `headers` and
+ * `rewrites` cannot say "only when the file exists", which is why the config
+ * uses `routes`: a cached 404 would outlive the deploy that fixes it.
+ */
+function respond(config: VercelConfig, pathname: string, fileExists: boolean) {
+  const headers = new Map<string, string>();
+  let phase = 'start';
+  let servedBy: string | null = fileExists ? pathname : null;
+  for (const route of config.routes) {
+    if (route.handle !== undefined) {
+      phase = route.handle;
+      continue;
+    }
+    if (phase === 'filesystem' && servedBy !== null) continue;
+    if (phase === 'hit' && servedBy === null) continue;
+    if (!new RegExp(`^${route.src}$`).test(pathname)) continue;
+    for (const [key, value] of Object.entries(route.headers ?? {})) {
+      headers.set(key.toLowerCase(), value);
+    }
+    if (route.dest !== undefined) servedBy = route.dest;
+  }
+  return { servedBy, headers };
 }
 
 function readMeta(doc: Document, attr: 'name' | 'property', key: string): string | null {
   return doc.querySelector(`meta[${attr}="${key}"]`)?.getAttribute('content') ?? null;
 }
 
-function headersForPath(config: VercelConfig, pathname: string): Map<string, string> {
-  const result = new Map<string, string>();
-  for (const rule of config.headers ?? []) {
-    if (compileVercelSource(rule.source).test(pathname)) {
-      for (const header of rule.headers) {
-        result.set(header.key.toLowerCase(), header.value);
-      }
-    }
-  }
-  return result;
-}
-
-function rewriteForPath(config: VercelConfig, pathname: string): string | null {
-  for (const rule of config.rewrites ?? []) {
-    if (compileVercelSource(rule.source).test(pathname)) {
-      return rule.destination;
-    }
-  }
-  return null;
-}
-
 describe('vercel.json hosting rules', () => {
   const config = JSON.parse(readFileSync(vercelConfigUrl, 'utf8')) as VercelConfig;
 
-  it('rewrites every app route to index.html', () => {
+  it('uses only the phases these tests model, in order', () => {
+    const phases = config.routes.flatMap((route) => route.handle ?? []);
+    expect(phases).toEqual(['filesystem', 'hit']);
+    // Header rules must not end the match, or the file itself is never served.
+    for (const route of config.routes.filter((r) => r.headers !== undefined)) {
+      expect(route.continue, route.src).toBe(true);
+    }
+  });
+
+  it('serves the app on every app route', () => {
     const appRoutes = [
-      '/',
       '/projects',
       '/projects/550e8400-e29b-41d4-a716-446655440000',
       '/projects/550e8400-e29b-41d4-a716-446655440000/markings',
@@ -74,37 +75,42 @@ describe('vercel.json hosting rules', () => {
       '/assets-guide',
     ];
     for (const route of appRoutes) {
-      expect(rewriteForPath(config, route), route).toBe('/index.html');
+      expect(respond(config, route, false).servedBy, route).toBe('/index.html');
     }
   });
 
-  it('does not rewrite missing files under /assets/ or /favicon.ico to index.html', () => {
-    expect(rewriteForPath(config, '/assets/none.js')).toBeNull();
-    expect(rewriteForPath(config, '/assets/nested/missing.css')).toBeNull();
-    expect(rewriteForPath(config, '/assets/')).toBeNull();
-    expect(rewriteForPath(config, '/favicon.ico')).toBeNull();
+  it('answers a missing /assets/ file or /favicon.ico with a 404, not the app', () => {
+    for (const path of ['/assets/none.js', '/assets/nested/missing.css', '/assets/', '/favicon.ico']) {
+      expect(respond(config, path, false).servedBy, path).toBeNull();
+    }
   });
 
-  it('sets immutable caching on /assets/ while leaving HTML revalidating', () => {
-    expect(headersForPath(config, '/assets/index-abc123.js').get('cache-control')).toBe(
-      'public, max-age=31536000, immutable',
-    );
-    expect(headersForPath(config, '/assets/index-abc123.css').get('cache-control')).toBe(
-      'public, max-age=31536000, immutable',
-    );
-    // HTML routes must not override Vercel's default revalidation header.
-    expect(headersForPath(config, '/').has('cache-control')).toBe(false);
-    expect(headersForPath(config, '/projects/x').has('cache-control')).toBe(false);
-    expect(headersForPath(config, '/index.html').has('cache-control')).toBe(false);
+  it('caches real /assets/ files for good, and never a missing one or the HTML', () => {
+    for (const path of ['/assets/index-abc123.js', '/assets/index-abc123.css']) {
+      expect(respond(config, path, true).headers.get('cache-control'), path).toBe(
+        'public, max-age=31536000, immutable',
+      );
+    }
+    expect(respond(config, '/assets/none.js', false).headers.has('cache-control')).toBe(false);
+    // HTML keeps Vercel's default revalidation header.
+    expect(respond(config, '/index.html', true).headers.has('cache-control')).toBe(false);
+    expect(respond(config, '/projects/x', false).headers.has('cache-control')).toBe(false);
   });
 
   it('sends the required security headers on every response with no wider CSP', () => {
-    const paths = ['/', '/projects/x', '/assets/index-abc123.js', '/robots.txt', '/favicon.svg'];
-    for (const pathname of paths) {
-      const headers = headersForPath(config, pathname);
-      expect(headers.get('content-security-policy'), pathname).toBe("frame-ancestors 'none'");
-      expect(headers.get('x-content-type-options'), pathname).toBe('nosniff');
-      expect(headers.get('referrer-policy'), pathname).toBe('strict-origin-when-cross-origin');
+    const responses: [string, boolean][] = [
+      ['/', true],
+      ['/projects/x', false],
+      ['/assets/index-abc123.js', true],
+      ['/assets/none.js', false],
+      ['/robots.txt', true],
+      ['/favicon.svg', true],
+    ];
+    for (const [path, fileExists] of responses) {
+      const { headers } = respond(config, path, fileExists);
+      expect(headers.get('content-security-policy'), path).toBe("frame-ancestors 'none'");
+      expect(headers.get('x-content-type-options'), path).toBe('nosniff');
+      expect(headers.get('referrer-policy'), path).toBe('strict-origin-when-cross-origin');
     }
   });
 });
