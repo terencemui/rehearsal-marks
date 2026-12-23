@@ -25,6 +25,7 @@ import type { LabeledMarker, Marker, Movement } from '../domain';
 import { createAutosave, createDurationSave, createProjectSave } from '../projects/autosave';
 import type { Autosave } from '../projects/autosave';
 import type { ProjectsApi } from '../projects/api';
+import { ProjectsError } from '../projects/errors';
 import { requiresExplicitSave } from '../projects/types';
 import { galleryPath } from '../routes';
 import { MarkingsAddControls, MarkersHead, MarkersPanel } from './MarkersPanel';
@@ -481,10 +482,13 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     hasDraft || status === 'dirty' || status === 'saving' || status === 'error';
   /**
    * Whether there is a commit for the Save control to make — `hasDraft` or
-   * `uncommitted` less the write already in flight. Save commits any typed text
-   * first, then writes waiting work or retries a refused save.
+   * `uncommitted` less the write already in flight, and excluding a save the
+   * server refused for breaking row limits (`invalid-project`), which retrying
+   * the same payload will not fix until the owner edits the document.
    */
-  const canCommit = hasDraft || status === 'dirty' || status === 'error';
+  const saveError = status === 'error' ? autosave.error() : null;
+  const saveRejected = saveError instanceof ProjectsError && saveError.code === 'invalid-project';
+  const canCommit = hasDraft || status === 'dirty' || (status === 'error' && !saveRejected);
   /**
    * Whether an in-app exit would cost work only the owner can settle (T60) —
    * uncommitted text still sitting in a field in either save mode (T131),

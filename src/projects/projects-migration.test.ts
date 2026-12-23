@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { BANNED_PREFIX } from './errors';
+import { BANNED_PREFIX, PROJECT_ROW_CHECK_CONSTRAINTS } from './errors';
 
 /** The repo-root-relative baseline migration, checked like a consumer would check it. */
 const migrationUrl = resolve(
@@ -31,6 +31,12 @@ const viewsMigrationUrl = resolve(
 const durationMigrationUrl = resolve(
   process.cwd(),
   'supabase/migrations/20261129000000_persist_measured_duration.sql',
+);
+
+/** The T141 row-limits migration — size limits, shape checks, and pre-check query. */
+const rowLimitsMigrationUrl = resolve(
+  process.cwd(),
+  'supabase/migrations/20261223000000_project_row_limits.sql',
 );
 
 /**
@@ -239,6 +245,38 @@ describe('the project naming migration', () => {
   });
 });
 
+describe('the project row limits migration', () => {
+  const migration = readFileSync(rowLimitsMigrationUrl, 'utf8');
+
+  it('pins every constraint name the transport translates, added NOT VALID then validated', () => {
+    for (const name of Object.values(PROJECT_ROW_CHECK_CONSTRAINTS)) {
+      expect(migration).toMatch(new RegExp(`add constraint ${name}[\\s\\S]*?not valid`));
+      expect(migration).toMatch(new RegExp(`validate constraint ${name};`));
+    }
+  });
+
+  it('sets explicit execute grants by role on every new helper function', () => {
+    for (const fn of [
+      'public.project_js_trim(text)',
+      'public.valid_project_markers(jsonb)',
+      'public.valid_project_movements(jsonb)',
+    ]) {
+      const escaped = fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      expect(migration).toMatch(
+        new RegExp(`revoke execute on function ${escaped} from public, anon, authenticated;`),
+      );
+      expect(migration).toMatch(
+        new RegExp(`grant execute on function ${escaped} to authenticated, service_role;`),
+      );
+    }
+  });
+
+  it('is a migration, not a baseline — it never drops or renames', () => {
+    expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
+    expect(migration).not.toMatch(/\brename\s+to\b/i);
+  });
+});
+
 /**
  * The execute-grant migration (T82). On a hosted project Supabase's default
  * privileges grant EXECUTE on new public functions to anon and authenticated,
@@ -360,6 +398,38 @@ describe('the duration-persistence migration', () => {
     expect(migration).toMatch(
       /create or replace trigger projects_set_updated_at[\s\S]*?when \(\s+old\.name is distinct from new\.name\s+or old\.markers is distinct from new\.markers\s+or old\.movements is distinct from new\.movements\s+or old\.visibility is distinct from new\.visibility\s+or old\.naming is distinct from new\.naming\s+or old\.publication_status is distinct from new\.publication_status\s+\)/,
     );
+  });
+
+  it('is a migration, not a baseline — it never drops or renames', () => {
+    expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
+    expect(migration).not.toMatch(/\brename\s+to\b/i);
+  });
+});
+
+describe('the project row limits migration', () => {
+  const migration = readFileSync(rowLimitsMigrationUrl, 'utf8');
+
+  it('pins every constraint name the transport translates, added NOT VALID then validated', () => {
+    for (const name of Object.values(PROJECT_ROW_CHECK_CONSTRAINTS)) {
+      expect(migration).toMatch(new RegExp(`add constraint ${name}[\\s\\S]*?not valid`));
+      expect(migration).toMatch(new RegExp(`validate constraint ${name};`));
+    }
+  });
+
+  it('sets explicit execute grants by role on every new helper function', () => {
+    for (const fn of [
+      'public.project_js_trim(text)',
+      'public.valid_project_markers(jsonb)',
+      'public.valid_project_movements(jsonb)',
+    ]) {
+      const escaped = fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      expect(migration).toMatch(
+        new RegExp(`revoke execute on function ${escaped} from public, anon, authenticated;`),
+      );
+      expect(migration).toMatch(
+        new RegExp(`grant execute on function ${escaped} to authenticated, service_role;`),
+      );
+    }
   });
 
   it('is a migration, not a baseline — it never drops or renames', () => {

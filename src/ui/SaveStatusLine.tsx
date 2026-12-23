@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { Autosave } from '../projects/autosave';
+import { ProjectsError } from '../projects/errors';
 import { MANUAL_STATUS_TEXT, STATUS_TEXT } from './status';
 import './saveStatusLine.css';
 
@@ -13,7 +14,9 @@ export interface SaveStatusLineProps {
  * line is the only way to know a write is in flight, landed, or failed. The
  * one interactive state is a failed save: the autosave parks in `error` until
  * the next mutation, so the line offers Retry — a flush now — instead of
- * waiting for the user to make another edit.
+ * waiting for the user to make another edit. A write the database refused for
+ * breaking row limits or document shape (`invalid-project`) is not cured by
+ * retrying the same payload, so it shows its own message without Retry.
  *
  * Under a manual autosave (T56) the line says the same things about the same
  * states, but a dirty record reads as unsaved work rather than as a write in
@@ -25,6 +28,14 @@ export function SaveStatusLine({ autosave }: SaveStatusLineProps) {
   const text = autosave.mode === 'manual' ? MANUAL_STATUS_TEXT : STATUS_TEXT;
 
   if (status === 'error') {
+    const error = autosave.error();
+    if (error instanceof ProjectsError && error.code === 'invalid-project') {
+      return (
+        <p role="alert" className="save-status save-status-error">
+          {error.message}
+        </p>
+      );
+    }
     return (
       <p role="alert" className="save-status save-status-error">
         Save failed.

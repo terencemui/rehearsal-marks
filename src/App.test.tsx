@@ -533,6 +533,48 @@ describe('App Projects workspace', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Save failed.');
   });
 
+  it('shows the server refusal message instead of "Save failed." when a rename hits invalid-project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(
+      new ProjectsError('Project name must be at most 200 characters.', 'invalid-project'),
+    );
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    const row = screen.getByRole('listitem');
+    await user.click(within(row).getByRole('button', { name: /^More/ }));
+    await user.click(within(row).getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'New Name{enter}');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Project name must be at most 200 characters.',
+    );
+    expect(screen.queryByText('Save failed.')).not.toBeInTheDocument();
+  });
+
+  it('shows the server refusal message without asking to try again when create hits invalid-project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    vi.spyOn(api, 'createProject').mockRejectedValueOnce(
+      new ProjectsError('Recording title must be at most 500 characters.', 'invalid-project'),
+    );
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+
+    await user.click(screen.getByRole('button', { name: '+ New project' }));
+    await user.type(screen.getByLabelText(/paste a YouTube link/i), YOUTUBE_CANONICAL);
+    await user.click(screen.getByRole('button', { name: 'Create from link' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Recording title must be at most 500 characters.');
+    expect(alert).not.toHaveTextContent(/try again/i);
+  });
+
   it('navigates between the gallery and the workspace through the wordmark and the account menu', async () => {
     const user = userEvent.setup();
     const { auth } = renderApp();
