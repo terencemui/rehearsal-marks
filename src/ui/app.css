@@ -58,9 +58,21 @@
    binds first, so the video is then necessarily shorter than the height
    budget too, and the bound holds either way.
 
-   The rail's side padding is deliberately not added back: it sits inside this
-   border box, so it only ever makes the video a little narrower than the
-   budget allows — slack in the one direction that cannot cause a scroll. */
+   The height-derived arm deliberately does not add the rail's side padding
+   back: it sits inside this border box, so on tall windows it only ever makes
+   the video a little narrower than the budget allows — slack in the one
+   direction that cannot cause a scroll.
+
+   The rail also carries a floor (T133): a short window above the stacking
+   breakpoint (a landscape phone or a small laptop) would otherwise squeeze the
+   recording and the public gallery to an unusable strip. The floor reserves
+   `--player-video-min` for the video column wherever the window is wide enough
+   for that plus the side column, the gap and both sides of `--rail-padding`
+   (which `box-sizing: border-box` puts inside `max-width`), and otherwise lets
+   the rail fill whatever width the window allows — never scrolling sideways. A
+   short window then scrolls vertically, which is accepted; tall windows
+   (1440×900 and larger) stay on the height-derived arm and keep their exact
+   layout. */
 :root {
   /* The rail's fluid side padding, shared with the navbar's narrow search
      panel so its field lines up with the page. */
@@ -68,8 +80,10 @@
 }
 
 .page-rail {
-  max-width: calc(
-    (100vh - var(--player-chrome)) * 16 / 9 + var(--player-side-column) + var(--player-gap)
+  max-width: max(
+    (100vh - var(--player-chrome)) * 16 / 9 + var(--player-side-column) + var(--player-gap),
+    var(--player-video-min) + var(--player-side-column) + var(--player-gap) + 2 *
+      var(--rail-padding)
   );
   margin: 0 auto;
   padding-inline: var(--rail-padding);
@@ -89,6 +103,11 @@
 :root {
   --player-side-column: clamp(280px, 26vw, 26rem);
   --player-gap: 32px;
+  /* The rail floor's minimum video column width (T133): on short windows above
+     the stacking breakpoint the height-derived cap yields to this floor so the
+     recording's controls stay usable and the public gallery keeps a usable
+     frame. */
+  --player-video-min: 560px;
   /* Everything above and below the recording's own box on a player page: the
      body's 8px default margin, the navbar and its rule (57px), the page's 24px
      top and 32px bottom padding, the project page's save line (~28px), the
