@@ -74,8 +74,10 @@ export interface PublicProject extends PublicProjectSummary {
  */
 export interface ProjectsApi {
   /**
-   * The signed-in user's own projects, newest first — the workspace list.
-   * Requires a session: ownership is the list's scope.
+   * The signed-in User's own projects, newest first — the workspace list.
+   * Requires a session and filters to rows owned by that User; a row the
+   * client cannot parse is skipped with a warning rather than emptying the
+   * rest of the list.
    */
   listMyProjects(): Promise<ProjectSummary[]>;
   /**
@@ -98,7 +100,11 @@ export interface ProjectsApi {
    * project to the queue, and the save indicator surfaces that (T52).
    */
   saveProject(id: string, update: ProjectUpdate): Promise<ServerProject>;
-  /** The visibility toggle; making a private project public re-enters review. */
+  /**
+   * The visibility toggle; making a private project public re-enters review.
+   * Rejects with `not-found` when no row owned by the signed-in User matches
+   * `id`.
+   */
   setVisibility(id: string, visibility: ProjectVisibility): Promise<void>;
   /**
    * How the project names its marks (T72). Its own operation, beside the
@@ -108,10 +114,14 @@ export interface ProjectsApi {
    * The review trigger is row-level, not column-aware, so setting this on a
    * published public project returns it to review and off the public gallery —
    * the same rule a rename already obeys (ADR-0006, T56). The row's badge is
-   * where that consequence surfaces.
+   * where that consequence surfaces. Rejects with `not-found` when no row
+   * owned by the signed-in User matches `id`.
    */
   setNaming(id: string, naming: Naming): Promise<void>;
-  /** Deletes the signed-in user's own project. */
+  /**
+   * Deletes the signed-in User's own project. Rejects with `not-found` when
+   * no row owned by the signed-in User matches `id`.
+   */
   deleteProject(id: string): Promise<void>;
   /** Every published public project, newest first — the gallery's source. */
   listPublishedProjects(): Promise<PublicProjectSummary[]>;

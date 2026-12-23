@@ -428,6 +428,32 @@ describe('ProjectsScreen empty state', () => {
     expect(screen.getByText('No projects yet.')).toBeInTheDocument();
     expect(screen.queryByText(/found\./)).not.toBeInTheDocument();
   });
+
+  it('does not show the empty line before the first list read completes', () => {
+    renderScreen({ projects: null });
+    expect(screen.queryByText('No projects yet.')).not.toBeInTheDocument();
+    expect(screen.queryByRole('list')).not.toBeInTheDocument();
+  });
+
+  it('shows only the error when the first list read fails', () => {
+    renderScreen({
+      projects: null,
+      notice: 'Something went wrong reading the project list. Please reload.',
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('Something went wrong reading the project list.');
+    expect(screen.queryByText('No projects yet.')).not.toBeInTheDocument();
+    expect(screen.queryByRole('list')).not.toBeInTheDocument();
+  });
+
+  it('keeps the last loaded list visible when a notice reports a failed re-read', () => {
+    renderScreen({
+      projects: [summary()],
+      notice: 'Something went wrong reading the project list. Please reload.',
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('Something went wrong reading the project list.');
+    expect(screen.getByText('Brahms Op. 118 No. 2')).toBeInTheDocument();
+    expect(screen.queryByText('No projects yet.')).not.toBeInTheDocument();
+  });
 });
 
 describe('ProjectsScreen search (T112)', () => {
