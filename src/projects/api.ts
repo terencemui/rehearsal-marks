@@ -24,8 +24,14 @@ import {
   readProjectsConfig,
 } from './read';
 import type { Marker, Movement, Naming } from '../domain';
-import type { ProjectSummary, ProjectUpdate, ProjectValues, ServerProject } from './types';
-import type { ProjectVisibility } from './types';
+import type {
+  ProjectRead,
+  ProjectSummary,
+  ProjectUpdate,
+  ProjectValues,
+  ProjectVisibility,
+  ServerProject,
+} from './types';
 
 /** A published public project as the read surface returns it — the gallery's entry. */
 export interface PublicProjectSummary {
@@ -81,12 +87,13 @@ export interface ProjectsApi {
    */
   listMyProjects(): Promise<ProjectSummary[]>;
   /**
-   * One project by id, or null when none is visible to the current session.
-   * An anonymous session reads published public projects only; a signed-in
-   * owner additionally reads their own in every status and visibility (the
-   * RLS scope). Returns null for a missing row — the page's "not found".
+   * One project by id, with ownership determined from the projects client's
+   * own session (T124): `owned` when the current session owns the row,
+   * `not-owned` when a published public row exists for someone else (or
+   * without a session), and `missing` when no row is visible or `id` is not a
+   * UUID.
    */
-  getProject(id: string): Promise<ServerProject | null>;
+  getProject(id: string): Promise<ProjectRead>;
   /**
    * Creates a project; the server owns ownership, status (pending), and the
    * stamps. Returns the created row so the pipeline can open it.

@@ -32,9 +32,11 @@
 .app-nav-inner {
   display: grid;
   /* The middle track takes whatever the wordmark and the account control
-     leave; the field itself is centred on the rail, not on this track, since
-     the ends are not equally wide (T94). */
-  grid-template-columns: auto minmax(0, 1fr) auto;
+     leave, never collapsing narrower than the 32px search button so the
+     trigger cannot spill over the wordmark (T134). The wide field itself is
+     centred on the rail, not on this track, since the ends are not equally
+     wide (T94). */
+  grid-template-columns: auto minmax(32px, 1fr) auto;
   grid-template-areas: 'name search auth';
   align-items: center;
   gap: 8px;
@@ -72,11 +74,13 @@
    announce itself by turning blue — and is `inline-flex`, so it is exactly as
    wide as the wordmark and the click stops at the box. */
 .app-name-link {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 9px;
   color: var(--ink);
   text-decoration: none;
+  white-space: nowrap;
 }
 
 /* The mark in the wordmark (T76). A rehearsal mark in a score is a letter in a
@@ -243,5 +247,22 @@
     padding: 12px var(--rail-padding);
     background: var(--paper);
     border-bottom: 1px solid var(--rule);
+  }
+}
+
+/* On the narrowest rails the full wordmark leaves too little room beside the
+   search button and the account control, so only the boxed R is drawn (T134).
+   The words are visually hidden rather than removed with `display: none` so
+   the link's accessible name stays "Rehearsal Marks". */
+@container (max-width: 400px) {
+  .app-name-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }

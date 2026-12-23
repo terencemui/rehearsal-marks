@@ -29,6 +29,26 @@ export const PUBLICATION_STATUSES: readonly PublicationStatus[] = [
   'rejected',
 ];
 
+/** The schema's key shape — the id a `projects` row can carry. */
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Whether `id` has the UUID shape the `projects` table keys on. */
+export function isUuid(id: string): boolean {
+  return UUID_PATTERN.test(id);
+}
+
+/**
+ * The outcome of reading a single project for an owner surface (T124):
+ * - `owned` — the current session owns the row; open it for the owner.
+ * - `not-owned` — a published public row exists for this id, owned by someone
+ *   else (or read without a session); redirect to `/gallery/:id`.
+ * - `missing` — no row is visible to the current session, or the id is not a UUID.
+ */
+export type ProjectRead =
+  | { kind: 'owned'; project: ServerProject }
+  | { kind: 'not-owned' }
+  | { kind: 'missing' };
+
 /**
  * A server project as the app reads it: the row's content, identity, review
  * state, and stamps. `playerMode` is deliberately absent — the first-open
@@ -86,16 +106,17 @@ export interface ProjectValues {
 }
 
 /**
- * The fields the markings autosave writes — the project's own substance, plus
- * `duration`. The update grant covers more than this, but the settings on it
- * each have an operation of their own: `visibility` (and, since T72, `naming`)
- * are project decisions written through `setVisibility` / `setNaming`, never
- * smuggled in on a markings save (ADR-0007's save split). Ownership and review
- * status are never client-settable at all; `duration` is the one exception to
- * "recording identity is fixed at creation" — the client may only correct the
- * bare-creation placeholder to the embed's measured length, never set an
- * arbitrary value, and the review trigger does not treat that correction as
- * content (see the duration-persistence migration).
+ * The fields a project save writes — the project's own substance (name,
+ * markers, movements). The update grant covers more than this, but the
+ * settings on it each have an operation of their own: `visibility` (and, since
+ * T72, `naming`) are project decisions written through `setVisibility` /
+ * `setNaming`, never smuggled in on a markings save (ADR-0007's save split).
+ * Ownership and review status are never client-settable at all. `duration` is
+ * the one exception to "recording identity is fixed at creation", and it is
+ * always written on its own as `{ duration }` (never alongside content) by a
+ * best-effort correction when the embed's measured length differs slightly from
+ * the stored one or fills a bare project's 0 (see T122 and the
+ * duration-persistence migration).
  */
 export interface ProjectUpdate {
   name?: string;

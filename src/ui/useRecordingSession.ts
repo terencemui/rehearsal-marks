@@ -59,12 +59,11 @@ export interface RecordingSession {
  * embed loads into, runs the load once per session (again on a retry), and
  * stamps the measured duration into the record's in-memory copy — the ruler's
  * fallback length when the video is private, removed, or region-blocked. That
- * stamp now persists (the duration-persistence migration), but only as a
- * correction: the server-side trigger exemption keeps it from demoting a
- * published project through review or reordering the list by itself, and the
- * save wire still skips the write entirely when the measured duration matches
- * what the record already holds. A read-only session (T50) makes no mutation
- * at all.
+ * stamp never counts as an unsaved change (T122): the autosave applies it
+ * outside the content save path and, when the stored length is 0 or within 2
+ * seconds of the measured one, sends a standalone best-effort duration-only
+ * correction that leaves review status and the save line untouched. A
+ * read-only session (T50) makes no mutation or write at all.
  *
  * Teardown is the session's too: on unmount the pending write settles, the
  * autosave is disposed, and the controller is destroyed. In the app a route
@@ -138,11 +137,15 @@ export function useRecordingSession({
         setLoadFailed(result.error !== undefined);
         // No decode supplies a duration; a bare project's 0 is a placeholder.
         // The media element's metadata is the recording's true duration —
-        // kept in memory so the timeline and the list render honestly. The
-        // epsilon keeps media-element measurement noise from dirtying the
-        // record for a change no one made.
-        if (!readOnly && result.duration > 0 && Math.abs(result.duration - storedDuration) > 0.001) {
-          update((current) => ({ ...current, duration: result.duration }));
+        // applied in memory outside the content-save path so it never dirties
+        // the record, and corrected on the server on its own when within the
+        // autosave's duration-correction rule (T122).
+        if (!readOnly && result.duration > 0) {
+          const previous = autosave.get();
+          const next = autosave.stampDuration(result.duration);
+          if (next !== previous) {
+            setRecord(next);
+          }
         }
       })
       .catch(() => {
@@ -156,7 +159,7 @@ export function useRecordingSession({
     };
     // The URL is fixed for the life of a session; `loadAttempt` is the failure
     // card's retry, the one deliberate re-run of the whole load.
-  }, [autosave, controller, loadAttempt, readOnly, update, youtubeUrl]);
+  }, [autosave, controller, loadAttempt, readOnly, youtubeUrl]);
 
   useEffect(() => {
     // Teardown: write anything still pending, then release. The route that

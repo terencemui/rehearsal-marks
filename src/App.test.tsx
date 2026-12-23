@@ -32,6 +32,10 @@ const userCss = readFileSync('src/ui/user.css', 'utf8');
 // the direction facts are read off its stylesheet text too.
 const galleryCss = readFileSync('src/ui/gallery.css', 'utf8');
 
+// The shell stylesheet owns the body margin reset, `--player-chrome`, and the
+// narrow signed-out footer's container rule (T134).
+const appCss = readFileSync('src/ui/app.css', 'utf8');
+
 /**
  * A stylesheet's rules, with the prose taken out. Every reader below is
  * looking for what a rule *declares*, and a comment that happens to spell
@@ -233,20 +237,32 @@ describe('App create from a YouTube link', () => {
     expect(screen.getByRole('button', { name: 'Add movement' })).toBeInTheDocument();
     expect(screen.getByText(/Nothing marked yet/)).toBeInTheDocument();
 
-    // The created row is bare: the client wrote name, recording title, video
+    // The created row is bare: the client inserted name, recording title, video
     // ID, an empty timeline, and a zero duration — the server owns the rest.
+    expect(api.createProject).toHaveBeenCalledWith({
+      name: VIDEO_TITLE,
+      recordingTitle: VIDEO_TITLE,
+      videoId: VIDEO_ID,
+      duration: 0,
+      markers: [],
+      movements: [],
+    });
     const [created] = await api.listMyProjects();
+    await waitForPlayerSettled();
+    // On landing, the embed's measured length fills the placeholder on its own.
+    await waitFor(() =>
+      expect(api.saveProject).toHaveBeenCalledWith(created.id, { duration: 372 }),
+    );
     expect(api.get(created.id)).toEqual(
       expect.objectContaining({
         name: VIDEO_TITLE,
         recordingTitle: VIDEO_TITLE,
         videoId: VIDEO_ID,
-        duration: 0,
+        duration: 372,
         markers: [],
         movements: [],
       }),
     );
-    await waitForPlayerSettled();
 
     // The recording is playable where it landed, not merely drawn: the
     // playback keys answer on this page too.
@@ -545,7 +561,8 @@ describe('App Projects workspace', () => {
     });
     vi.mocked(api.getProject).mockImplementation(async (id) => {
       await pendingGet;
-      return api.get(id) ?? null;
+      const project = api.get(id);
+      return project ? { kind: 'owned', project } : { kind: 'missing' };
     });
     const { auth } = renderApp({ api, controller });
     await signIn(user, auth);
@@ -1393,7 +1410,7 @@ describe('The gallery search (T87)', () => {
     // centred together rather than sitting off-centre between the ends'
     // unequal widths. The in-track, shrinkable field is the fallback.
     expect(navbarCss).toMatch(
-      /\.app-nav-inner\s*\{[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\) auto/,
+      /\.app-nav-inner\s*\{[^}]*grid-template-columns:\s*auto minmax\(32px, 1fr\) auto/,
     );
     expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*grid-template-areas:\s*'name search auth'/);
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*grid-area:\s*search/);
@@ -1617,6 +1634,109 @@ describe('The gallery search (T87)', () => {
     await navigateTo('/terms');
     expect(gallerySearch()).toHaveValue('');
     expect(currentSearch()).toBe('');
+  });
+});
+
+describe('The navbar fits on a phone (T134)', () => {
+  it('clears the default body margin and adjusts the player chrome budget to match', () => {
+    expect(appCss).toMatch(/body\s*\{[^}]*margin:\s*0/);
+    expect(appCss).toMatch(/--player-chrome:\s*339px;/);
+  });
+
+  it('keeps the wordmark, Sign in, and legal line from wrapping and reserves the button track', () => {
+    expect(navbarCss).toMatch(
+      /\.app-nav-inner\s*\{[^}]*grid-template-columns:\s*auto minmax\(32px, 1fr\) auto/,
+    );
+    expect(navbarCss).toMatch(/\.app-name-link\s*\{[^}]*white-space:\s*nowrap/);
+    expect(userCss).toMatch(/\.user-sign-in,[\s\S]*?\{[^}]*white-space:\s*nowrap/);
+    expect(userCss).toMatch(/\.user-legal-line\s*\{[^}]*white-space:\s*nowrap/);
+  });
+
+  it('moves Privacy · Terms from the signed-out bar into a page footer by container width', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject({ id: 'p1', name: 'Brahms Op. 118 No. 2', duration: 372 }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { auth, navigateTo } = renderApp({ api, controller, initialEntry: '/' });
+    await screen.findByRole('heading', { name: 'Gallery' });
+
+    // Signed out: the footer carries Privacy and Terms on every route, framed
+    // in the same rail container as the navbar so both switch at the same width.
+    const expectFooterLinks = (): void => {
+      const footer = screen.getByRole('contentinfo');
+      expect(footer.querySelector('.app-footer-inner')).toHaveClass('page-rail');
+      expect(within(footer).getByRole('link', { name: 'Privacy' })).toHaveAttribute(
+        'href',
+        '/privacy',
+      );
+      expect(within(footer).getByRole('link', { name: 'Terms' })).toHaveAttribute('href', '/terms');
+    };
+
+    expectFooterLinks();
+    await navigateTo('/projects');
+    expectFooterLinks();
+    await navigateTo('/gallery/p1');
+    await waitForPlayerSettled();
+    expectFooterLinks();
+    await navigateTo('/projects/p1');
+    await waitForPlayerSettled();
+    expectFooterLinks();
+    await navigateTo('/terms');
+    expectFooterLinks();
+
+    // Clicking the footer link navigates to the Privacy policy.
+    await user.click(within(screen.getByRole('contentinfo')).getByRole('link', { name: 'Privacy' }));
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+
+    // Both stylesheets switch at the same 480px rail container query.
+    expect(userCss).toMatch(
+      /@container \(max-width: 480px\)\s*\{[\s\S]*?\.user-signed-out \.user-legal-line\s*\{[^}]*display:\s*none/,
+    );
+    expect(appCss).toMatch(/\.app-footer-inner\s*\{[^}]*container-type:\s*inline-size/);
+    expect(appCss).toMatch(/\.app-footer-legal\s*\{[^}]*display:\s*none/);
+    expect(appCss).toMatch(
+      /@container \(max-width: 480px\)\s*\{[\s\S]*?\.app-footer-legal\s*\{[^}]*display:\s*flex/,
+    );
+
+    // Signed in: Privacy and Terms live in the account menu, so the page footer
+    // is absent.
+    await signIn(user, auth);
+    expect(screen.queryByRole('contentinfo')).not.toBeInTheDocument();
+  });
+
+  it('draws no footer while the session is still being restored', async () => {
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ auth, initialEntry: '/' });
+    await screen.findByRole('heading', { name: 'Gallery' });
+    expect(screen.queryByRole('contentinfo')).not.toBeInTheDocument();
+
+    act(() => auth.backend.resolveRestore(null));
+    expect(await screen.findByRole('contentinfo')).toBeInTheDocument();
+  });
+
+  it('shortens the wordmark to its boxed R via container query while keeping its accessible name', () => {
+    renderApp();
+    const home = wordmark();
+    const text = home.querySelector('.app-name-text');
+    expect(text).toHaveTextContent('Rehearsal Marks');
+
+    // Visually hidden inside the 400px container query — never `display: none`
+    // or `visibility: hidden`, which would remove the name from the link.
+    const compactBlock =
+      rulesOf(navbarCss).match(/@container \(max-width: 400px\)\s*\{([\s\S]*?\})\s*\}/)?.[1] ?? '';
+    expect(compactBlock).toMatch(/\.app-name-text\s*\{[^}]*position:\s*absolute/);
+    expect(compactBlock).toMatch(/\.app-name-text\s*\{[^}]*overflow:\s*hidden/);
+    expect(compactBlock).toMatch(/\.app-name-text\s*\{[^}]*clip-path:\s*inset\(50%\)/);
+    expect(compactBlock).not.toMatch(/display:\s*none|visibility:\s*hidden/);
+  });
+
+  it('caps the signed-in trigger by rail width below 480px so long names ellipsis', () => {
+    expect(userCss).toMatch(
+      /@container \(max-width: 480px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 256px\)\)/,
+    );
+    expect(userCss).toMatch(
+      /@container \(max-width: 400px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 84px\)\)/,
+    );
   });
 });
 
@@ -1933,12 +2053,10 @@ describe('App route-as-session project page (T45)', () => {
     await waitForPlayerSettled();
   });
 
-  it('browser Back returns to the Projects list, flushing the load\'s duration correction', async () => {
-    // Into the player: the load's measured duration differs from the stored
-    // one, so the correction now reaches the server — the duration-
-    // persistence migration's trigger exemption keeps it from demoting the
-    // project through review on its own — while name and markers stay
-    // unchanged.
+  it('browser Back returns to the Projects list without sending a duration more than 2 seconds away', async () => {
+    // A large mismatch (372 stored vs 500 measured) means the stored length
+    // describes something else: keep the measured value for the session and
+    // send nothing.
     const user = userEvent.setup();
     const api = fakeProjectsApi();
     api.seed(serverProject({ id: 'p1', name: 'Brahms Op. 118 No. 2', duration: 372 }));
@@ -1951,18 +2069,37 @@ describe('App route-as-session project page (T45)', () => {
     await user.click(await screen.findByRole('button', { name: /^Brahms/ }));
     await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
     await waitForPlayerSettled();
+    expect(screen.getByRole('slider', { name: 'Recording timeline' })).toHaveAttribute('aria-valuemax', '500');
 
-    // Back is the exit: the page tears down, flushing its pending autosave,
-    // then the workspace re-reads the list.
     await go(-1);
     await waitForWorkspaceRow('Brahms Op. 118 No. 2');
 
-    // The duration correction reached the server; name and markers untouched.
-    expect(api.get('p1')).toEqual(expect.objectContaining({ duration: 500 }));
-    expect(api.saveProject).toHaveBeenCalledWith(
-      'p1',
-      expect.objectContaining({ duration: 500 }),
-    );
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(api.get('p1')).toEqual(expect.objectContaining({ duration: 372 }));
+  });
+
+  it('corrects a close measured duration on load with a duration-only write on the project page', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject({ id: 'p1', name: 'Brahms Op. 118 No. 2', duration: 372 }));
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372.741 })),
+    });
+    const { auth, go } = renderApp({ api, controller });
+    await signIn(user, auth);
+
+    await user.click(await screen.findByRole('button', { name: /^Brahms/ }));
+    await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
+    await waitForPlayerSettled();
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenCalledWith('p1', { duration: 372.741 });
+    expect(api.get('p1')?.duration).toBe(372.741);
+    expect(api.get('p1')?.publicationStatus).toBe('published');
+
+    await go(-1);
+    await waitForWorkspaceRow('Brahms Op. 118 No. 2');
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
   });
 
   it('navigating from one project page to another closes the first and opens the second', async () => {
@@ -2063,7 +2200,8 @@ describe('App route-as-session project page (T45)', () => {
       // Only the revisit of the real project is held open — the first read
       // (the missing id) and any other reads run straight through.
       if (id === 'p1' && reads > 1) await pendingGet;
-      return api.get(id) ?? null;
+      const project = api.get(id);
+      return project ? { kind: 'owned', project } : { kind: 'missing' };
     });
     const controller = mockController({
       load: vi.fn(async () => ({ duration: 372 })),
@@ -2592,6 +2730,37 @@ describe('Workspace action queue, error reasons, and notice clearing (T128)', ()
     expect(api.get('project-1')?.visibility).toBe('private');
   });
 
+  it('creates a project asked for while a card action is still running, once that action ends', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const naming = deferred();
+    const realSetNaming = vi.mocked(api.setNaming).getMockImplementation()!;
+    vi.mocked(api.setNaming).mockImplementation(async (id, value) => {
+      await naming.promise;
+      return realSetNaming(id, value);
+    });
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Naming for Brahms Op. 118 No. 2' }),
+      'measures',
+    );
+
+    await pasteLink(user, YOUTUBE_CANONICAL);
+    expect(api.createProject).not.toHaveBeenCalled();
+
+    await act(async () => {
+      naming.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(api.createProject).toHaveBeenCalledTimes(1));
+    expect(api.get('project-1')?.naming).toBe('measures');
+    await waitForPlayerSettled();
+  });
+
   it('skips a queued rename if the project was deleted by the earlier action', async () => {
     const user = userEvent.setup();
     const api = fakeProjectsApi();
@@ -2797,5 +2966,242 @@ describe('Workspace action queue, error reasons, and notice clearing (T128)', ()
     await openCardMore(user, 'Brahms Op. 118 No. 2');
     await user.click(screen.getByRole('button', { name: 'Make private' }));
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+  });
+});
+
+describe('Owner-only project pages and non-owner redirect (T124)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+  const OTHER_USER = { id: 'u2', name: 'Ben Violinist', email: 'ben@example.com' };
+
+  it('replaces /projects/:id with /gallery/:id for a signed-out visitor on a published project', async () => {
+    const api = fakeProjectsApi(null);
+    api.seed(
+      serverProject({
+        id: 'pub-1',
+        name: 'Brahms Op. 118 No. 2',
+        duration: 0,
+        visibility: 'public',
+        publicationStatus: 'published',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo, go } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(null),
+      initialEntry: '/',
+    });
+    expect(await screen.findByRole('heading', { name: 'Gallery' })).toBeInTheDocument();
+
+    await navigateTo('/projects/pub-1');
+
+    expect(await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(currentPath()).toBe('/gallery/pub-1');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /markings/i })).not.toBeInTheDocument();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    // Only PublicProjectView built a session — ProjectPage never opened one.
+    expect(controller.load).toHaveBeenCalledTimes(1);
+
+    // The owner URL was replaced in history, so Back returns to the gallery.
+    await go(-1);
+    expect(currentPath()).toBe('/');
+  });
+
+  it('replaces /projects/:id with /gallery/:id for another signed-in User on a published project', async () => {
+    const api = fakeProjectsApi(OTHER_USER.id);
+    api.seed(
+      serverProject({
+        id: 'pub-1',
+        name: 'Brahms Op. 118 No. 2',
+        duration: 0,
+        visibility: 'public',
+        publicationStatus: 'published',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo, go } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OTHER_USER),
+      initialEntry: '/',
+    });
+    expect(await screen.findByRole('heading', { name: 'Gallery' })).toBeInTheDocument();
+
+    await navigateTo('/projects/pub-1');
+
+    expect(await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(currentPath()).toBe('/gallery/pub-1');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /markings/i })).not.toBeInTheDocument();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(controller.load).toHaveBeenCalledTimes(1);
+
+    await go(-1);
+    expect(currentPath()).toBe('/');
+  });
+
+  it.each([
+    { visibility: 'private' as const, publicationStatus: 'pending' as const },
+    { visibility: 'public' as const, publicationStatus: 'pending' as const },
+    { visibility: 'public' as const, publicationStatus: 'published' as const },
+    { visibility: 'public' as const, publicationStatus: 'rejected' as const },
+  ])(
+    'opens /projects/:id for its owner when $visibility / $publicationStatus',
+    async ({ visibility, publicationStatus }) => {
+      const api = fakeProjectsApi(OWNER.id);
+      api.seed(
+        serverProject({
+          id: 'own-1',
+          name: 'My Score',
+          visibility,
+          publicationStatus,
+        }),
+        OWNER.id,
+      );
+      const controller = mockController({ load: vi.fn(async () => ({ duration: 123.456 })) });
+      const { currentPath } = renderApp({
+        api,
+        controller,
+        auth: mockAuth(OWNER),
+        initialEntry: '/projects/own-1',
+      });
+
+      expect(await screen.findByRole('heading', { name: 'My Score' })).toBeInTheDocument();
+      await waitForPlayerSettled();
+      expect(currentPath()).toBe('/projects/own-1');
+      expect(screen.getByRole('link', { name: /markings/i })).toHaveAttribute(
+        'href',
+        '/projects/own-1/markings',
+      );
+    },
+  );
+
+  it('offers sign-in for a signed-out visitor at a private project, hides both messages while restoring, and opens once the owner signs in', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(null);
+    api.seed(
+      serverProject({
+        id: 'priv-1',
+        name: 'Private Score',
+        visibility: 'private',
+        publicationStatus: 'pending',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 123.456 })) });
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ api, controller, auth, initialEntry: '/projects/priv-1' });
+
+    // Wait for the missing read to settle while auth is still restoring:
+    // neither not-found wording is painted until restore finishes.
+    await waitFor(() => expect(api.getProject).toHaveBeenCalledWith('priv-1'));
+    expect(
+      screen.queryByRole('heading', { name: 'This project could not be found' }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Sign in with Google' })).not.toBeInTheDocument();
+
+    // Restore finishes anonymous: the not-found page says it may be private and
+    // offers Sign in with Google.
+    act(() => auth.backend.resolveRestore(null));
+    expect(
+      await screen.findByRole('heading', { name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/may be private/i)).toBeInTheDocument();
+    const signInButton = screen.getByRole('button', { name: 'Sign in with Google' });
+    await user.click(signInButton);
+    expect(auth.backend.signInWithGoogle).toHaveBeenCalledTimes(1);
+
+    // Signing in as the owner triggers a re-read and opens the project.
+    api.setCurrentUser(OWNER.id);
+    act(() => auth.backend.setUser(OWNER));
+    expect(await screen.findByRole('heading', { name: 'Private Score' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+  });
+
+  it('uses the signed-in not-found wording without Sign in with Google when signed in as another User', async () => {
+    const api = fakeProjectsApi(OTHER_USER.id);
+    api.seed(
+      serverProject({
+        id: 'priv-1',
+        name: 'Private Score',
+        visibility: 'private',
+        publicationStatus: 'pending',
+      }),
+      OWNER.id,
+    );
+    renderApp({ api, auth: mockAuth(OTHER_USER), initialEntry: '/projects/priv-1' });
+
+    expect(
+      await screen.findByRole('heading', { name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('It may have been deleted, or the link may be out of date.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Sign in with Google' })).not.toBeInTheDocument();
+  });
+
+  it('shows the not-found page for /projects/not-a-uuid', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    renderApp({ api, auth: mockAuth(OWNER), initialEntry: '/projects/not-a-uuid' });
+
+    expect(
+      await screen.findByRole('heading', { name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps an open project page in place when the session ends', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({ id: 'own-1', name: 'My Score', visibility: 'private' }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 123.456 })) });
+    const auth = mockAuth(OWNER);
+    renderApp({ api, controller, auth, initialEntry: '/projects/own-1' });
+
+    expect(await screen.findByRole('heading', { name: 'My Score' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(api.getProject).toHaveBeenCalledTimes(1);
+
+    // Session ends while the owner is on the page: nothing tears down or re-reads.
+    api.setCurrentUser(null);
+    act(() => auth.backend.setUser(null));
+
+    expect(screen.getByRole('heading', { name: 'My Score' })).toBeInTheDocument();
+    expect(controller.destroy).not.toHaveBeenCalled();
+    expect(api.getProject).toHaveBeenCalledTimes(1);
+  });
+
+  it('decides ownership from the projects client’s session even when the shell’s auth state is stale', async () => {
+    // The shell still believes OWNER is signed in, while the projects client
+    // holds another User's session: the non-owner redirect still wins.
+    const api = fakeProjectsApi(OTHER_USER.id);
+    api.seed(
+      serverProject({
+        id: 'pub-1',
+        name: 'Brahms Op. 118 No. 2',
+        visibility: 'public',
+        publicationStatus: 'published',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 123.456 })) });
+    const { currentPath } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OWNER),
+      initialEntry: '/projects/pub-1',
+    });
+
+    expect(await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(currentPath()).toBe('/gallery/pub-1');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(controller.load).toHaveBeenCalledTimes(1);
   });
 });

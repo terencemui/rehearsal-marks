@@ -56,7 +56,7 @@ export interface WorkspaceScreenProps {
    * hasn't already moved on (the shell bumps it on every navigation).
    */
   getNavigateToken: () => number;
-  /** The serialization lock shared with the workspace's pipelines. */
+  /** Held while a link create runs, so a second submit cannot start another. */
   workingRef: { current: boolean };
   /** The FIFO queue shared across workspace mutation calls (rename, visibility, naming, delete). */
   mutationQueueRef: { current: MutationQueueState };
@@ -124,6 +124,9 @@ export function WorkspaceScreen({
     onCreatingFromLink(true);
     const token = getNavigateToken();
     try {
+      // Actions already made on the cards finish first; the cards are inert
+      // from here on, so none can join behind this one.
+      await mutationQueueRef.current.tail;
       const outcome = await createProjectFromYouTubeLink(url, {
         fetchTitle,
         create: (values) => projectsApi.createProject(values),
@@ -186,7 +189,6 @@ export function WorkspaceScreen({
       queue.sawError = false;
       queue.lastOutcome = null;
     }
-    workingRef.current = true;
     onStatus('saving');
 
     queue.tail = queue.tail.then(async () => {
@@ -213,12 +215,12 @@ export function WorkspaceScreen({
       } finally {
         queue.pending -= 1;
         if (queue.pending === 0) {
-          workingRef.current = false;
           if (queue.sawError) {
             onStatus('error');
           } else if (queue.sawReview) {
             onStatus('saved-review');
-          } else if (queue.lastOutcome === 'notice') {
+          } else if (queue.lastOutcome === 'notice' || queue.lastOutcome === null) {
+            // A notice says it, or every action was skipped and nothing was saved.
             onStatus('idle');
           } else {
             onStatus('saved');

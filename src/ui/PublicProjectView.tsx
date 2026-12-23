@@ -178,6 +178,7 @@ function readOnlyAutosave(record: ServerProject): Autosave {
     mode: 'manual',
     get: () => record,
     mutate: () => record,
+    stampDuration: () => record,
     status: () => 'idle',
     subscribe: () => () => {},
     error: () => null,

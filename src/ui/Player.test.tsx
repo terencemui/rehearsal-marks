@@ -2,10 +2,11 @@ import { readFileSync } from 'node:fs';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createAudioController } from '../audio';
 import type { LoadOptions, LoadResult } from '../audio';
 import { YouTubePlaybackError } from '../audio/errors';
 import { canonicalYouTubeUrl } from '../domain';
-import { createAutosave, createProjectSave } from '../projects/autosave';
+import { createAutosave, createDurationSave, createProjectSave } from '../projects/autosave';
 import type { Autosave } from '../projects/autosave';
 import type { ServerProject } from '../projects/types';
 import { fakeProjectsApi } from '../test/projects-fixture';
@@ -147,27 +148,25 @@ describe('Player', () => {
     await waitForPlayerSettled();
   });
 
-  it('persists the media duration learned from the load — correcting a bare project\'s placeholder', async () => {
-    // The duration stamp is the player's one in-session mutation. It now
-    // persists as a correction (the duration-persistence migration's grant
-    // and trigger exemption keep it from demoting a published project
-    // through review on its own).
+  it('persists the media duration learned from the load — correcting a bare project\'s placeholder on its own', async () => {
+    // A bare project's 0 is corrected by a standalone duration-only write
+    // without dirtying the autosave (T122).
     const api = fakeProjectsApi();
     const record = serverProject({ duration: 0 });
-    const autosave = createAutosave(record, { save: createProjectSave(api, record) });
+    const autosave = createAutosave(record, {
+      save: createProjectSave(api, record),
+      correctDuration: createDurationSave(api, record.id),
+    });
     const controller = mockController({ load: vi.fn(async () => ({ duration: 42 })) });
 
     const { unmount } = render(<Player autosave={autosave} controller={controller} />);
     await waitForPlayerSettled();
     expect(autosave.get().duration).toBe(42);
+    expect(autosave.status()).toBe('idle');
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledWith(record.id, { duration: 42 }));
     unmount();
 
-    await waitFor(() =>
-      expect(api.saveProject).toHaveBeenCalledWith(
-        record.id,
-        expect.objectContaining({ duration: 42 }),
-      ),
-    );
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
     expect(controller.destroy).toHaveBeenCalled();
   });
 
@@ -2166,6 +2165,41 @@ describe('Player — the timeline strip and markers (T38)', () => {
     expect(list.style.maxHeight).toBe('320px');
   });
 
+  it('floors the side-by-side list so a wrapped headline never squeezes it away', async () => {
+    const { container } = await renderLoadedPlayer();
+    const list = container.querySelector('.player-marker-list') as HTMLElement;
+    const videoColumn = container.querySelector('.player-video-column') as HTMLElement;
+
+    // A wrapped alias in the 48px readout pushes the list's top down toward the
+    // video's bottom — leaving 32px of room (400 − 360 − 8). The shared floor
+    // keeps the list at 120px instead of squeezing it down, letting the side
+    // column run below the video rather than losing the markers.
+    let listTop = 360;
+    Object.defineProperty(videoColumn, 'getBoundingClientRect', {
+      value: () => boxRect({ top: 0, bottom: 400, height: 400 }),
+    });
+    Object.defineProperty(list, 'getBoundingClientRect', {
+      value: () => boxRect({ top: listTop, bottom: listTop + 120, height: 120 }),
+    });
+    act(() => fireResizeObservers());
+
+    expect(list.style.maxHeight).toBe('120px');
+
+    // Even closer — 4px above the video's bottom, where the 8px breath would
+    // make the gap negative (previously collapsed to 0px).
+    listTop = 396;
+    act(() => fireResizeObservers());
+
+    expect(list.style.maxHeight).toBe('120px');
+
+    // Once the headline returns to a single line, the list goes back to
+    // fitting inside the video's bottom (400 − 200 − 8 = 192px).
+    listTop = 200;
+    act(() => fireResizeObservers());
+
+    expect(list.style.maxHeight).toBe('192px');
+  });
+
   it('caps the list to the viewport when stacked below the video, so the panel fits on screen', async () => {
     const { container } = await renderLoadedPlayer();
     const list = container.querySelector('.player-marker-list') as HTMLElement;
@@ -2286,6 +2320,26 @@ describe('Player — the timeline strip and markers (T38)', () => {
     expect(appCss).toMatch(
       /@media \(max-width: 920px\) \{\s*\.page-rail\s*\{\s*max-width:\s*none;/,
     );
+  });
+
+  it('floors the page rail so a short window keeps a usable video column (T133)', () => {
+    // jsdom computes no layout, so the rail floor is a CSS fact — pin the
+    // minimum video width, the `max(...)` floor on `.page-rail` (paying for
+    // both sides of `--rail-padding` because `box-sizing: border-box` sits
+    // inside `max-width`), and the absence of any `min-width` that would force
+    // horizontal scrolling on narrower windows.
+    expect(appCss).toMatch(/--player-video-min:\s*560px;/);
+    const rail = appCss.match(/\.page-rail\s*\{[^}]*100vh[^}]*\}/)?.[0] ?? '';
+    const maxWidth = rail.match(/max-width:\s*max\(([\s\S]*?)\);/)?.[1] ?? '';
+    expect(maxWidth).not.toBe('');
+    const [heightDerived = '', floor = ''] = maxWidth.split(',');
+    expect(heightDerived).toContain('100vh');
+    expect(heightDerived).toContain('var(--player-chrome)');
+    expect(floor).toContain('var(--player-video-min)');
+    expect(floor).toContain('var(--player-side-column)');
+    expect(floor).toContain('var(--player-gap)');
+    expect(floor).toMatch(/2\s*\*\s*var\(--rail-padding\)/);
+    expect(rail).not.toContain('min-width:');
   });
 });
 
@@ -2695,27 +2749,27 @@ describe('Player — YouTube projects', () => {
     expect(wheel.defaultPrevented).toBe(false);
   });
 
-  it('persists the embed-reported duration, correcting the ruler\'s timeline on the server too', async () => {
-    // The embed's duration corrects the ruler's timeline, and now persists as
-    // a correction too (the duration-persistence migration's trigger
-    // exemption keeps it from demoting a published public project on its
-    // own).
+  it('persists the embed-reported duration as a duration-only write, leaving autosave idle', async () => {
+    // The embed's duration corrects the ruler's timeline in memory and sends a
+    // standalone duration-only correction without counting as an unsaved change (T122).
     const api = fakeProjectsApi();
     const record = serverProject({ duration: 0 });
-    const autosave = createAutosave(record, { save: createProjectSave(api, record) });
+    const autosave = createAutosave(record, {
+      save: createProjectSave(api, record),
+      correctDuration: createDurationSave(api, record.id),
+    });
     const controller = mockController({ load: vi.fn(async () => ({ duration: 372.5 })) });
 
     const { unmount } = render(<Player autosave={autosave} controller={controller} />);
     await waitForPlayerSettled();
 
     expect(autosave.get().duration).toBe(372.5);
-    unmount();
+    expect(autosave.status()).toBe('idle');
     await waitFor(() =>
-      expect(api.saveProject).toHaveBeenCalledWith(
-        record.id,
-        expect.objectContaining({ duration: 372.5 }),
-      ),
+      expect(api.saveProject).toHaveBeenCalledWith(record.id, { duration: 372.5 }),
     );
+    unmount();
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
   });
 
   describe('the practice split view (T27)', () => {
@@ -2763,5 +2817,163 @@ describe('Player — YouTube projects', () => {
       expect(strip.querySelector('.player-marker-row')).toBeNull();
       expect(sideColumn.querySelectorAll('.player-marker-row')).toHaveLength(2);
     });
+  });
+});
+
+describe('Player — YouTube load recovery (T117)', () => {
+  interface MinimalPlayerOptions {
+    events: {
+      onReady?: () => void;
+      onError?: (payload: number | { data: number }) => void;
+    };
+  }
+
+  const built: StubYouTubePlayer[] = [];
+
+  class StubYouTubePlayer {
+    readonly options: MinimalPlayerOptions;
+    readonly iframe: HTMLIFrameElement;
+    duration = 200;
+    destroy = vi.fn(() => {
+      this.iframe.remove();
+    });
+
+    constructor(host: HTMLElement, options: MinimalPlayerOptions) {
+      this.options = options;
+      this.iframe = document.createElement('iframe');
+      host.appendChild(this.iframe);
+      built.push(this);
+    }
+
+    getCurrentTime = () => 0;
+    getDuration = () => this.duration;
+    getPlayerState = () => 5;
+    playVideo = () => {};
+    pauseVideo = () => {};
+    seekTo = () => {};
+    setVolume = () => {};
+  }
+
+  afterEach(() => {
+    built.length = 0;
+    document
+      .querySelectorAll(
+        'script[src="https://www.youtube.com/iframe_api"], script[src*="www-widgetapi"]',
+      )
+      .forEach((tag) => tag.remove());
+    delete window.onYouTubeIframeAPIReady;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('recovers through Retry after a partial API load leaves a stub behind', async () => {
+    vi.useFakeTimers();
+    vi.unstubAllGlobals();
+
+    const controller = createAudioController();
+    const record = serverProject({ duration: 200 });
+    const { autosave } = testAutosave(record);
+    const { container, unmount } = render(<Player autosave={autosave} controller={controller} />);
+
+    // iframe_api ran and left a loading stub + www-widgetapi tag, then stalled.
+    vi.stubGlobal('YT', { loading: 1, loaded: 0 });
+    const widgetScript = document.createElement('script');
+    widgetScript.src =
+      'https://www.youtube.com/s/player/abc123/www-widgetapi.vflset/www-widgetapi.js';
+    document.head.appendChild(widgetScript);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/couldn’t be played/i);
+    expect(window.YT).toBeUndefined();
+    expect(document.querySelector('script[src*="www-widgetapi"]')).toBeNull();
+
+    // Unblock the script and press Retry: the card clears and a real player loads.
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(
+      document.querySelector('script[src="https://www.youtube.com/iframe_api"]'),
+    ).not.toBeNull();
+
+    vi.stubGlobal('YT', { Player: StubYouTubePlayer });
+    await act(async () => {
+      window.onYouTubeIframeAPIReady?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(built).toHaveLength(1);
+    await act(async () => {
+      built[0].options.events.onReady?.();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(container.querySelector('[data-settled]')).not.toBeNull();
+    unmount();
+  });
+
+  it('shows the failure card with no unhandled rejection when YT.Player throws', async () => {
+    vi.stubGlobal('YT', {
+      Player: class ThrowingPlayer {
+        constructor() {
+          throw new Error('constructor boom');
+        }
+      },
+    });
+
+    const controller = createAudioController();
+    const record = serverProject({ duration: 200 });
+    const { autosave } = testAutosave(record);
+    const { unmount } = render(<Player autosave={autosave} controller={controller} />);
+
+    const card = await screen.findByRole('alert');
+    expect(card).toHaveTextContent(/couldn’t be played/i);
+    expect(within(card).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    unmount();
+  });
+
+  it('shows the failure card 30s after construction when no event fires, and Retry builds a new player', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('YT', { Player: StubYouTubePlayer });
+
+    const controller = createAudioController();
+    const record = serverProject({ duration: 200 });
+    const { autosave } = testAutosave(record);
+    const { container, unmount } = render(<Player autosave={autosave} controller={controller} />);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(built).toHaveLength(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29_999);
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/couldn’t be played/i);
+    expect(built[0].destroy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(built).toHaveLength(2);
+
+    await act(async () => {
+      built[1].options.events.onReady?.();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(container.querySelector('[data-settled]')).not.toBeNull();
+    unmount();
   });
 });
