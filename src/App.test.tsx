@@ -86,6 +86,11 @@ function navSignIn(): HTMLElement {
   return within(screen.getByRole('navigation')).getByRole('button', { name: 'Sign in' });
 }
 
+/** Waits for auth restore to settle and returns the navbar's Sign in button. */
+async function findNavSignIn(): Promise<HTMLElement> {
+  return within(screen.getByRole('navigation')).findByRole('button', { name: 'Sign in' });
+}
+
 /** A button in the navbar, by its accessible name. */
 function navButton(name: string): HTMLElement {
   return within(screen.getByRole('navigation')).getByRole('button', { name });
@@ -115,7 +120,7 @@ async function signIn(
   user: ReturnType<typeof userEvent.setup>,
   backend: MockAuthBackend,
 ): Promise<void> {
-  await user.click(navSignIn());
+  await user.click(await findNavSignIn());
   act(() => backend.setUser({ id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' }));
   await screen.findByRole('button', { name: 'Ava Cellist' });
 }
@@ -631,8 +636,8 @@ describe('App user sign-in', () => {
 
     // The anonymous home is the landing (T51), at the workspace URL /projects:
     // what the app is, and that creating and saving needs sign-in. No create
-    // surface, no workspace.
-    expect(screen.getByRole('heading', { name: /Mark your rehearsal/ })).toBeInTheDocument();
+    // surface, no workspace. (Auth starts restoring and settles to anonymous.)
+    expect(await screen.findByRole('heading', { name: /Mark your rehearsal/ })).toBeInTheDocument();
     expect(screen.getByText(/creating and saving projects requires signing in/i)).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Create project' })).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Projects' })).not.toBeInTheDocument();
@@ -649,7 +654,7 @@ describe('App user sign-in', () => {
     const user = userEvent.setup();
     const { auth } = renderApp();
 
-    await user.click(navSignIn());
+    await user.click(await findNavSignIn());
 
     expect(auth.signInWithGoogle).toHaveBeenCalledOnce();
     // The redirect round-trip lands the session through the backend's events.
@@ -683,7 +688,7 @@ describe('App user sign-in', () => {
     const { auth } = renderApp();
 
     auth.failNextSignIn();
-    await user.click(navSignIn());
+    await user.click(await findNavSignIn());
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/didn't work/i);
     // The app never blocked on the failure: the sign-in control is still live.
@@ -1262,7 +1267,7 @@ describe('The account control (T86)', () => {
     const { auth } = renderApp();
 
     auth.failNextSignIn();
-    await user.click(navSignIn());
+    await user.click(await findNavSignIn());
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/didn't work/i);
@@ -2351,5 +2356,108 @@ describe('App — the stave is every recording surface’s strip (T79, T98)', ()
     await waitForPlayerSettled();
     expect(container.querySelectorAll('.player-stave-line')).toHaveLength(5);
     expect(container.querySelector('.player-timeline-bar')).toBeNull();
+  });
+});
+
+describe('Sign-in restore, list loading, and OAuth error return (T123)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+
+  it('paints neither the landing nor the workspace nor account controls while restoring /projects', async () => {
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ auth, initialEntry: '/projects' });
+
+    expect(screen.queryByRole('button', { name: 'Sign in with Google' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'My Projects' })).not.toBeInTheDocument();
+    expect(within(screen.getByRole('navigation')).queryByRole('button', { name: 'Sign in' })).not.toBeInTheDocument();
+    expect(within(screen.getByRole('navigation')).queryByRole('button', { name: OWNER.name })).not.toBeInTheDocument();
+
+    // Reaches the landing as soon as the restore answers with no session.
+    act(() => auth.backend.resolveRestore(null));
+    expect(await screen.findByRole('button', { name: 'Sign in with Google' })).toBeInTheDocument();
+    expect(navSignIn()).toBeInTheDocument();
+  });
+
+  it('renders public pages normally while auth is restoring', async () => {
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ auth, initialEntry: '/' });
+
+    expect(await screen.findByText('No public projects yet.')).toBeInTheDocument();
+    expect(within(screen.getByRole('navigation')).queryByRole('button', { name: 'Sign in' })).not.toBeInTheDocument();
+  });
+
+  it('never renders "No projects yet." while the first project list read is pending', async () => {
+    const api = fakeProjectsApi();
+    vi.mocked(api.listMyProjects).mockImplementation(() => new Promise(() => {}));
+    const auth = mockAuth(OWNER);
+    renderApp({ api, auth, initialEntry: '/projects' });
+
+    expect(await screen.findByRole('heading', { name: 'My Projects' })).toBeInTheDocument();
+    expect(screen.queryByText('No projects yet.')).not.toBeInTheDocument();
+  });
+
+  it('renders only the error when the first project list read fails', async () => {
+    const api = fakeProjectsApi();
+    api.failNext('listMyProjects');
+    const auth = mockAuth(OWNER);
+    renderApp({ api, auth, initialEntry: '/projects' });
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Something went wrong reading the project list.',
+    );
+    expect(screen.queryByText('No projects yet.')).not.toBeInTheDocument();
+  });
+
+  it('keeps the last loaded list on screen when a re-read fails', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const auth = mockAuth(OWNER);
+    renderApp({ api, auth, initialEntry: '/projects' });
+
+    expect(await screen.findByText('Brahms Op. 118 No. 2')).toBeInTheDocument();
+
+    // Open and leave a page to trigger refreshProjects(), which fails.
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
+    api.failNext('listMyProjects');
+    await user.click(wordmark());
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('link', { name: 'My projects' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Something went wrong reading the project list.',
+    );
+    expect(screen.getByText('Brahms Op. 118 No. 2')).toBeInTheDocument();
+  });
+
+  it('strips an OAuth error return, shows the notice, and survives the first no-session event', async () => {
+    window.history.replaceState(null, '', '/projects#error=access_denied&error_description=denied');
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ auth, initialEntry: '/projects' });
+
+    expect(window.location.pathname).toBe('/projects');
+    expect(window.location.hash).toBe('');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/didn't work/i);
+
+    // First "no session" event arrives — the notice stays visible.
+    act(() => auth.backend.resolveRestore(null));
+    expect(await screen.findByRole('button', { name: 'Sign in with Google' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/didn't work/i);
+
+    // A subsequent successful sign-in clears the stale startup notice.
+    act(() => auth.backend.setUser(OWNER));
+    expect(await screen.findByRole('button', { name: OWNER.name })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps the User signed in and shows the notice when a stored session exists after an OAuth error return', async () => {
+    window.history.replaceState(null, '', '/projects#error=access_denied&error_description=denied');
+    const auth = mockAuth(OWNER);
+    renderApp({ auth, initialEntry: '/projects' });
+
+    expect(window.location.pathname).toBe('/projects');
+    expect(window.location.hash).toBe('');
+    expect(await screen.findByRole('button', { name: OWNER.name })).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/didn't work/i);
   });
 });

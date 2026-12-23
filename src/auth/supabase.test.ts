@@ -1,5 +1,25 @@
-import { describe, expect, it } from 'vitest';
-import { clearOAuthErrorReturn, isOAuthErrorReturn, readAuthEnv } from './supabase';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { signInWithOAuth, getSession, createClient } = vi.hoisted(() => {
+  const signInWithOAuth = vi.fn(async () => ({ error: null }));
+  const getSession = vi.fn(async () => ({ data: { session: null }, error: null }));
+  const createClient = vi.fn(() => ({
+    auth: {
+      getSession,
+      onAuthStateChange: vi.fn(() => ({ data: { subscription: { unsubscribe: vi.fn() } } })),
+      signInWithOAuth,
+      signOut: vi.fn(async () => ({ error: null })),
+    },
+    rpc: vi.fn(async () => ({ error: null })),
+  }));
+  return { signInWithOAuth, getSession, createClient };
+});
+
+vi.mock('@supabase/supabase-js', () => ({
+  createClient,
+}));
+
+import { clearOAuthErrorReturn, createSupabaseAuth, isOAuthErrorReturn, readAuthEnv } from './supabase';
 
 /**
  * The adapter's pure helpers — the pieces of the real supabase-js wiring that
@@ -75,5 +95,102 @@ describe('clearOAuthErrorReturn', () => {
     clearOAuthErrorReturn();
 
     expect(window.location.hash).toBe('#notes');
+  });
+
+  it('strips the copy GoTrue writes into the query, keeping the page’s own query', () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/gallery/abc?error=access_denied&error_code=x&error_description=denied&x=1#error=access_denied&error_description=denied&sb=',
+    );
+
+    expect(clearOAuthErrorReturn()).toBe(true);
+
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      '/gallery/abc?x=1',
+    );
+  });
+
+  it('keeps an unrelated fragment when only the query carries the error', () => {
+    window.history.replaceState(null, '', '/projects?error=access_denied#notes');
+
+    expect(clearOAuthErrorReturn()).toBe(true);
+
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      '/projects#notes',
+    );
+  });
+
+  it('returns true only when an OAuth error return was cleared', () => {
+    window.history.replaceState(null, '', '/projects#error=access_denied&error_description=denied');
+    expect(clearOAuthErrorReturn()).toBe(true);
+    expect(window.location.pathname).toBe('/projects');
+    expect(window.location.hash).toBe('');
+
+    window.history.replaceState(null, '', '/projects#notes');
+    expect(clearOAuthErrorReturn()).toBe(false);
+    expect(window.location.hash).toBe('#notes');
+  });
+});
+
+describe('createSupabaseAuth', () => {
+  beforeEach(() => {
+    createClient.mockClear();
+    signInWithOAuth.mockClear();
+    getSession.mockClear();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('clears an OAuth error return before constructing the Supabase client', () => {
+    let hashWhenClientCreated = 'not-called';
+    createClient.mockImplementationOnce(() => {
+      hashWhenClientCreated = window.location.hash;
+      return {
+        auth: {
+          getSession,
+          onAuthStateChange: vi.fn(() => ({ data: { subscription: { unsubscribe: vi.fn() } } })),
+          signInWithOAuth,
+          signOut: vi.fn(async () => ({ error: null })),
+        },
+        rpc: vi.fn(async () => ({ error: null })),
+      };
+    });
+    window.history.replaceState(null, '', '/projects#error=access_denied&error_description=denied');
+
+    createSupabaseAuth(GOOD_AUTH_ENV);
+
+    expect(hashWhenClientCreated).toBe('');
+    expect(window.location.pathname).toBe('/projects');
+    expect(window.location.hash).toBe('');
+  });
+
+  it('does not carry a failed return into the next sign-in’s redirectTo', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/gallery/abc?x=1&error=access_denied&error_description=denied#error=access_denied',
+    );
+    const auth = createSupabaseAuth(GOOD_AUTH_ENV);
+
+    await auth.signInWithGoogle();
+
+    expect(signInWithOAuth).toHaveBeenCalledWith({
+      provider: 'google',
+      options: { redirectTo: `${window.location.origin}/gallery/abc?x=1` },
+    });
+  });
+
+  it('passes redirectTo with the current origin, path, and query without the fragment', async () => {
+    window.history.replaceState(null, '', '/gallery/abc?x=1#section-2');
+    const auth = createSupabaseAuth(GOOD_AUTH_ENV);
+
+    await auth.signInWithGoogle();
+
+    expect(signInWithOAuth).toHaveBeenCalledWith({
+      provider: 'google',
+      options: {
+        redirectTo: `${window.location.origin}/gallery/abc?x=1`,
+      },
+    });
   });
 });

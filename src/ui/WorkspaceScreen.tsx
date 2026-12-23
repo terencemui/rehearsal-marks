@@ -16,9 +16,10 @@ export interface WorkspaceScreenProps {
   projectsApi: ProjectsApi;
   /**
    * The workspace's rows, newest first — owned by the shell so the list
-   * survives this screen's unmounts (tab switches, player visits).
+   * survives this screen's unmounts (tab switches, player visits). Null until
+   * the first read succeeds.
    */
-  projects: ProjectSummary[];
+  projects: ProjectSummary[] | null;
   /** The save-state line for list mutations (rename, delete, visibility) — lifted for the same reason. */
   status: SaveStatus;
   /** A transient failure the user must see — lifted for the same reason. */
@@ -145,7 +146,7 @@ export function WorkspaceScreen({
     if (workingRef.current) return;
     workingRef.current = true;
     try {
-      const current = projects.find((project) => project.id === id);
+      const current = projects?.find((project) => project.id === id);
       if (current === undefined) {
         // A stale row (another tab deleted it) — quietly re-sync the list.
         await refreshProjects();

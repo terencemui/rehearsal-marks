@@ -72,8 +72,8 @@ function visibilityView(project: ProjectSummary) {
 }
 
 export interface ProjectsScreenProps {
-  /** The workspace's cards, newest first — the caller owns the list. */
-  projects: ProjectSummary[];
+  /** The workspace's cards, newest first — null before the first read succeeds. */
+  projects: ProjectSummary[] | null;
   /** The save-state line for list mutations (rename, delete, visibility). */
   status: SaveStatus;
   /** True while any workspace pipeline (link create) runs — cards are inert then. */
@@ -152,7 +152,7 @@ export function ProjectsScreen({
    * survive their own input's removal without firing a second time.
    */
   const renameEditRef = useRef<{ committed: boolean; cancelled: boolean } | null>(null);
-  const matching = filterProjects(projects, query);
+  const matching = projects === null ? [] : filterProjects(projects, query);
 
   function beginRename(id: string): void {
     renameEditRef.current = { committed: false, cancelled: false };
@@ -210,7 +210,7 @@ export function ProjectsScreen({
           {notice}
         </p>
       )}
-      {projects.length === 0 ? (
+      {projects === null ? null : projects.length === 0 ? (
         <p className="workspace-empty" role="status">
           No projects yet.
         </p>
