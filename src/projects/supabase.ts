@@ -14,7 +14,7 @@
  * live in `read.ts`.
  */
 
-import { createClient } from '@supabase/supabase-js';
+import { createClient, isAuthRetryableFetchError } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { PROJECT_ROW_CHECK_CONSTRAINTS, ProjectsError } from './errors';
 import { PROJECT_NAME_MAX_LENGTH, RECORDING_TITLE_MAX_LENGTH } from './summary';
@@ -143,7 +143,7 @@ export function createSupabaseProjectsApi(
     async getProject(id): Promise<ProjectRead> {
       if (!isUuid(id)) return { kind: 'missing' };
       const { data: sessionData, error: sessionError } = await client.auth.getSession();
-      if (sessionError) throw postgrestErrorToProjectsError(sessionError, { operation: 'read' });
+      if (sessionError) throw sessionErrorToProjectsError(sessionError);
       const userId = sessionData.session?.user.id ?? null;
 
       if (userId === null) {
@@ -268,11 +268,23 @@ function projectValuesToRow(values: ProjectValues): Record<string, unknown> {
  */
 async function requireSession(client: SupabaseClient): Promise<{ id: string }> {
   const { data, error } = await client.auth.getSession();
-  if (error) throw postgrestErrorToProjectsError(error, { operation: 'read' });
+  if (error) throw sessionErrorToProjectsError(error);
   if (data.session === null) {
     throw new ProjectsError('You need to sign in to do that.', 'not-signed-in');
   }
   return { id: data.session.user.id };
+}
+
+/**
+ * Why the stored session could not be used (T127). supabase-js reports a session
+ * the server will no longer renew — expired, revoked, signed out elsewhere — as
+ * an error, not as an absent one; only an unreachable server is worth a retry.
+ */
+function sessionErrorToProjectsError(error: unknown): ProjectsError {
+  if (isAuthRetryableFetchError(error)) {
+    return postgrestErrorToProjectsError(error, { operation: 'read' });
+  }
+  return new ProjectsError('Your session expired. Sign in again to do that.', 'not-signed-in');
 }
 
 export interface PostgrestErrorContext {

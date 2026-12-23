@@ -134,6 +134,31 @@ export function createSupabaseAuth(env: AuthEnv): SupabaseAuth {
       });
       if (error) throw error;
     },
+    async signInWithGoogleInNewTab() {
+      // Open synchronously inside the click handler before any await, or
+      // browsers block the tab. Never pass `noopener` in the features string
+      // (that returns null per spec so we could not navigate it afterwards).
+      const popup = window.open('about:blank', '_blank');
+      if (popup === null) return 'popup-blocked';
+      try {
+        // Return the new tab to the site root rather than reopening the same
+        // editing URL in a second tab; the session reaches the first tab
+        // through shared storage.
+        const redirectTo = window.location.origin + '/';
+        const { data, error } = await client.auth.signInWithOAuth({
+          provider: 'google',
+          options: { redirectTo, skipBrowserRedirect: true },
+        });
+        if (error) throw error;
+        if (!data?.url) throw new Error('No sign-in URL returned.');
+        popup.opener = null;
+        popup.location.replace(data.url);
+        return 'opened';
+      } catch (error) {
+        popup.close();
+        throw error;
+      }
+    },
     async signOut() {
       const { error } = await client.auth.signOut();
       if (error) throw error;
