@@ -173,7 +173,7 @@ export interface MarkersAuthoring {
   onDraftChange(key: DraftFieldKey, value: string, storedValue: string): void;
   /**
    * Marks the start of a pointer press on a nudge button for row `id`, so the
-   * blur caused by clicking it does not release the pin before `click` runs.
+   * blur it causes neither releases the pin nor commits before `click` runs.
    */
   onNudgeStart(id: string): void;
   /** Whether a pointer press is currently active on a nudge button for row `id`. */
@@ -979,7 +979,7 @@ function MovementHeader({
             authoring.onDraftChange(nameKey, event.currentTarget.value, movement.name)
           }
           onBlur={(event) => {
-            if (authoring.navBlocked) return;
+            if (authoring.navBlocked || authoring.isPressingNudge(movement.id)) return;
             const field = event.currentTarget;
             // Nothing typed is nothing to commit — and re-committing the stored
             // name would only re-validate text already accepted.
@@ -999,7 +999,7 @@ function MovementHeader({
             storedValue={exactTime}
             seed={movement.start}
             label={`Time for movement ${movement.name}`}
-            navBlocked={authoring.navBlocked}
+            keepsDraft={() => authoring.navBlocked || authoring.isPressingNudge(movement.id)}
             onChange={(value) => authoring.onDraftChange(timeKey, value, exactTime)}
             onCommit={(text) => authoring.onMovementTime(movement, text)}
             // The pin names the row the caret is in, and this row is the
@@ -1136,8 +1136,11 @@ interface TimeFieldProps {
   seed: number;
   /** The field's own name, on the field it names. */
   label: string;
-  /** Whether the leave prompt is open — blurs must not commit or unpin then. */
-  navBlocked: boolean;
+  /**
+   * Whether a blur leaves the text uncommitted — while the leave prompt is open,
+   * and during a press on this row's nudge buttons, which commit it themselves.
+   */
+  keepsDraft(): boolean;
   /** Reports uncommitted text changes to the page's draft map. */
   onChange(value: string): void;
   /** Commits typed text; returns the honest time to put back in the field. */
@@ -1185,7 +1188,7 @@ function TimeField({
   storedValue,
   seed,
   label,
-  navBlocked,
+  keepsDraft,
   onChange,
   onCommit,
   onPin,
@@ -1205,7 +1208,7 @@ function TimeField({
       onFocus={onPin}
       onChange={(event) => onChange(event.currentTarget.value)}
       onBlur={(event) => {
-        if (navBlocked) return;
+        if (keepsDraft()) return;
         const field = event.currentTarget;
         // The caret leaving is the row's business, not this field's (T69): the
         // row is the only thing that can tell a step from this field to the
@@ -1594,7 +1597,7 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
                 authoring.onDraftChange(aliasKey, event.currentTarget.value, storedAlias)
               }
               onBlur={(event) => {
-                if (authoring.navBlocked) return;
+                if (authoring.navBlocked || authoring.isPressingNudge(marker.id)) return;
                 const field = event.currentTarget;
                 // Nothing typed is nothing to commit — and re-committing the
                 // stored alias would only re-validate text already accepted.
@@ -1634,7 +1637,7 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
               storedValue={exactTime}
               seed={marker.time}
               label={`Time for marker ${identity}`}
-              navBlocked={authoring.navBlocked}
+              keepsDraft={() => authoring.navBlocked || authoring.isPressingNudge(marker.id)}
               onChange={(value) => authoring.onDraftChange(timeKey, value, exactTime)}
               onCommit={(text) => authoring.onTime(marker, text)}
               onPin={() => authoring.onPin(marker.id)}

@@ -328,13 +328,14 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
   }, []);
 
   /**
-   * Pointer press tracking for nudge buttons (T131): in Chrome and Firefox,
-   * mouse-down on a nudge button blurs the active field before `click` runs.
-   * Keeping the pin alive until the press finishes lets the click land on the
-   * row it belonged to, and preserves any refusal produced by that blur.
+   * Pointer press tracking for nudge buttons (T131): mouse-down on a nudge
+   * button blurs the active field before `click` runs. Until the press finishes
+   * that blur neither releases the pin nor commits the field: a commit may add
+   * a refusal above the button or re-sort the row, and a button that moves out
+   * from under the pointer never gets its click. The nudge commits the text
+   * itself, and a press that ends elsewhere commits it then.
    */
   const pressingNudgeIdRef = useRef<string | null>(null);
-  const nudgePreservesErrorRef = useRef<string | null>(null);
   const rowBlurredDuringPressRef = useRef(false);
   const cancelNudgeTimerRef = useRef<number | undefined>(undefined);
   const cleanupPressListenersRef = useRef<(() => void) | null>(null);
@@ -345,45 +346,10 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     cleanupPressListenersRef.current?.();
     cleanupPressListenersRef.current = null;
     pressingNudgeIdRef.current = null;
-    nudgePreservesErrorRef.current = null;
     rowBlurredDuringPressRef.current = false;
   }, []);
 
   useEffect(() => clearNudgePress, [clearNudgePress]);
-
-  const startNudgePress = useCallback(
-    (id: string): void => {
-      if (pressingNudgeIdRef.current === id) return;
-      clearNudgePress();
-      pressingNudgeIdRef.current = id;
-      const finish = (): void => {
-        cleanupPressListenersRef.current?.();
-        cleanupPressListenersRef.current = null;
-        // Defer past click: if the pointer released on the button, click runs
-        // the nudge and clears the press; if it dragged off, release the pin.
-        cancelNudgeTimerRef.current = window.setTimeout(() => {
-          cancelNudgeTimerRef.current = undefined;
-          if (pressingNudgeIdRef.current !== id) return;
-          const shouldRelease = rowBlurredDuringPressRef.current;
-          pressingNudgeIdRef.current = null;
-          nudgePreservesErrorRef.current = null;
-          rowBlurredDuringPressRef.current = false;
-          if (shouldRelease) {
-            setPinnedId((current) => (current === id ? null : current));
-          }
-        }, 0);
-      };
-      window.addEventListener('mouseup', finish);
-      window.addEventListener('pointerup', finish);
-      window.addEventListener('pointercancel', finish);
-      cleanupPressListenersRef.current = () => {
-        window.removeEventListener('mouseup', finish);
-        window.removeEventListener('pointerup', finish);
-        window.removeEventListener('pointercancel', finish);
-      };
-    },
-    [clearNudgePress],
-  );
 
   const isPressingNudge = useCallback((id: string): boolean => {
     if (pressingNudgeIdRef.current !== id) return false;
@@ -657,10 +623,9 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
    * they hear — and the playhead landing back on the written start is what keeps
    * the block on this row as the caret leaves it. A refusal seeks nothing,
    * because the boundary did not move to seek to.
-   */
-  /**
-   * Re-time a movement to a typed time and report whether the domain refused
-   * it, so a nudge committing a draft knows whether to preserve the refusal.
+   *
+   * It also reports whether the domain refused, so a nudge committing a draft
+   * knows whether to preserve the refusal.
    */
   const applyMovementTime = useCallback(
     (movement: Movement, text: string): { value: string; refused: boolean } => {
@@ -677,9 +642,6 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         shown = formatTime(written, duration);
       } catch (error) {
         setMovementTimeError({ movementId: movement.id, message: errorMessage(error) });
-        if (pressingNudgeIdRef.current === movement.id) {
-          nudgePreservesErrorRef.current = movement.id;
-        }
         // The refused text is not where the boundary is; the field goes back to
         // the exact start the movement does hold.
         return { value: formatTime(movement.start, duration), refused: true };
@@ -714,9 +676,6 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         }));
       } catch (error) {
         setTimeError({ markerId: marker.id, message: errorMessage(error) });
-        if (pressingNudgeIdRef.current === marker.id) {
-          nudgePreservesErrorRef.current = marker.id;
-        }
         // The refused text is not what the mark holds; the field goes back to
         // the exact time it does hold.
         return { value: formatTime(marker.time, duration), refused: true };
@@ -783,6 +742,39 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     [applyMovementTime, applyTime, autosave, clearDraftKey, setAlias, setMovementName],
   );
 
+  /** Follows a press on one of row `id`'s nudge buttons until it ends. */
+  const startNudgePress = useCallback(
+    (id: string): void => {
+      if (pressingNudgeIdRef.current === id) return;
+      clearNudgePress();
+      pressingNudgeIdRef.current = id;
+      const finish = (): void => {
+        cleanupPressListenersRef.current?.();
+        cleanupPressListenersRef.current = null;
+        // Defer past click: if the pointer released on the button, click runs
+        // the nudge and clears the press; if it dragged off, the row is left
+        // the way an ordinary blur leaves it.
+        cancelNudgeTimerRef.current = window.setTimeout(() => {
+          if (pressingNudgeIdRef.current !== id) return;
+          const blurred = rowBlurredDuringPressRef.current;
+          clearNudgePress();
+          if (!blurred) return;
+          commitDraftEntries((key) => key.endsWith(`:${id}`));
+          setPinnedId((current) => (current === id ? null : current));
+        }, 0);
+      };
+      window.addEventListener('mouseup', finish);
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+      cleanupPressListenersRef.current = () => {
+        window.removeEventListener('mouseup', finish);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+      };
+    },
+    [clearNudgePress, commitDraftEntries],
+  );
+
   /**
    * Moves a boundary by `delta` seconds — the one correction the block's own
    * controls make, and the movement twin of a mark's nudge. Unlike a mark's it
@@ -801,8 +793,6 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       const refused = commitDraftEntries(
         (key) => key === `movement-name:${movement.id}` || key === `movement-time:${movement.id}`,
       );
-      const keepError =
-        refused.has(movement.id) || nudgePreservesErrorRef.current === movement.id;
       clearNudgePress();
       try {
         const next = mutate((current) => {
@@ -817,7 +807,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
             movements: moveMovement(current.movements, movement.id, nudgedTime(held.start, delta)),
           };
         });
-        if (!keepError) forgetMovementTimeError(movement.id);
+        if (!refused.has(movement.id)) forgetMovementTimeError(movement.id);
         // The seek reads the boundary off the record that was just written
         // rather than off the arithmetic above, so what the recording moves to
         // is what the boundary is. A boundary that had already gone moved
@@ -881,7 +871,6 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       const refused = commitDraftEntries(
         (key) => key === `marker-alias:${marker.id}` || key === `marker-time:${marker.id}`,
       );
-      const keepError = refused.has(marker.id) || nudgePreservesErrorRef.current === marker.id;
       clearNudgePress();
       const next = mutate((current) => {
         // The mark's time is read from the record being written, not from the
@@ -907,7 +896,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       // A nudge re-seeds the field with the time the mark now holds, so a time
       // refused earlier is cleared unless this very gesture just refused typed
       // text on the way into the nudge (T131).
-      if (!keepError) forgetTimeError(marker.id);
+      if (!refused.has(marker.id)) forgetTimeError(marker.id);
     },
     [clearNudgePress, commitDraftEntries, controller, forgetTimeError, mutate, releasePin],
   );
@@ -1007,6 +996,11 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
             type="button"
             className="markings-save"
             disabled={!canCommit}
+            // The press leaves the caret where it is: a blur would commit the
+            // field on mouse-down, the status line beside this button would
+            // change, and the button could move out from under the pointer.
+            // The click commits the text itself (T131).
+            onMouseDown={(event) => event.preventDefault()}
             // A failed flush rejects; the status line is that failure's own
             // surface, and an unhandled rejection would drown it.
             onClick={() => {

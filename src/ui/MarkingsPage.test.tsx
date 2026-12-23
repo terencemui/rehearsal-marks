@@ -4513,6 +4513,59 @@ describe('a correction made while the recording plays is applied or explained (T
     expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([10, 20]);
   });
 
+  it('leaves the row as it was until the press on a nudge ends, so the button cannot move from under it', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    await user.clear(timeField(container));
+    await user.type(timeField(container), '5:');
+
+    // Mouse-down blurs the field. A refusal drawn now would push the button
+    // down, and a browser gives no click to a button that has moved away.
+    await user.pointer({ keys: '[MouseLeft>]', target: nudgeControl('+0.5s') });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(timeField(container)).toHaveValue('5:');
+
+    // Released elsewhere, the text is settled the way any blur settles it.
+    await user.pointer({ keys: '[/MouseLeft]', target: document.body });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/invalid time "5:"/i);
+    expect(timeField(container)).toHaveValue('00:10.000');
+  });
+
+  it('keeps the caret in the field while Save changes is pressed, and on Stay', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, go, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/privacy',
+    });
+    await navigateTo('/projects/p1/markings');
+    await waitForPlayerSettled();
+    await user.click(markerRows(container)[0]);
+    await user.type(aliasField(container), 'Recap');
+
+    await go(-1);
+    await user.click(screen.getByRole('button', { name: 'Stay' }));
+    expect(aliasField(container)).toHaveFocus();
+
+    // A blur on mouse-down would commit early and move the button.
+    await user.pointer({
+      keys: '[MouseLeft>]',
+      target: screen.getByRole('button', { name: 'Save changes' }),
+    });
+    expect(aliasField(container)).toHaveFocus();
+    await user.pointer({ keys: '[/MouseLeft]' });
+    await waitFor(() => expect(api.get('p1')?.markers[0].aliases).toEqual(['Recap']));
+  });
+
   it('does not nudge when pointer drags off the button and releases elsewhere', async () => {
     const user = userEvent.setup();
     const api = fakeProjectsApi();
