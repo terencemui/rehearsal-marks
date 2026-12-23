@@ -6161,3 +6161,98 @@ describe('MarkingsPage — signing out and session loss (T127)', () => {
     expect(auth.backend.deleteAccount).toHaveBeenCalledOnce();
   });
 });
+
+describe('keyboard playback fixes (T119, #290)', () => {
+  it('walks ↑ past the current mark while playing with 0.4s between presses, and lands on it beyond 1.5s', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 40,
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 40 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    act(() => controller.emitPlayback({ currentTime: 35, duration: 40, playing: true }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(30);
+
+    act(() => controller.emitPlayback({ currentTime: 30.4 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(20);
+
+    act(() => controller.emitPlayback({ currentTime: 20.4 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(10);
+
+    act(() => controller.emitPlayback({ currentTime: 10.4 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(30);
+
+    act(() => controller.emitPlayback({ currentTime: 32 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(30);
+  });
+
+  it('prevents default on repeats of Space and arrows without running their action again', async () => {
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 40,
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 40 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ currentTime: 15, duration: 40 }));
+
+    expect(fireEvent.keyDown(document.body, { key: ' ' })).toBe(false);
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+
+    for (const key of [' ', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']) {
+      expect(fireEvent.keyDown(document.body, { key, repeat: true })).toBe(false);
+    }
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+    expect(controller.seek).not.toHaveBeenCalled();
+  });
+
+  it('leaves repeats alone in a text field, on a focused button, with modifiers, and when there are no marks', async () => {
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 40,
+        movements: [{ id: 'mv1', name: 'I. Allegro', start: 0 }],
+        markers: [],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 40 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ currentTime: 15, duration: 40 }));
+
+    const nameInput = movementNameFields(container)[0];
+    nameInput.focus();
+    expect(fireEvent.keyDown(nameInput, { key: ' ', repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(nameInput, { key: 'ArrowDown', repeat: true })).toBe(true);
+
+    const addButton = screen.getByRole('button', { name: 'Add marker' });
+    addButton.focus();
+    expect(fireEvent.keyDown(addButton, { key: ' ', repeat: true })).toBe(true);
+
+    document.body.focus();
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowUp', repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowDown', repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true, repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowLeft', altKey: true, repeat: true })).toBe(true);
+
+    expect(controller.togglePlay).not.toHaveBeenCalled();
+    expect(controller.seek).not.toHaveBeenCalled();
+  });
+});

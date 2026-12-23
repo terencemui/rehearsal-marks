@@ -94,9 +94,6 @@ export function usePlayerKeys({
 }: PlayerKeysOptions): void {
   const keyDownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keyDownRef.current = (event: KeyboardEvent) => {
-    // One action per press: holding a key repeats the event at the OS repeat
-    // rate, which would storm seeks and marker jumps.
-    if (event.repeat) return;
     const target = event.target;
     // Shortcuts are suppressed while focus is in a text input. Space gets one
     // extra exception: a focused button owns it through native activation —
@@ -132,6 +129,10 @@ export function usePlayerKeys({
     // true on the failure path too.
     if (!settled) return;
 
+    // One action per press: each handled branch prevents default before
+    // dropping `event.repeat`, so a held key neither storms actions nor lets
+    // the browser scroll the page.
+
     // The correction keys, on the one surface that corrects (T57, T64): `[`
     // nudges the row the playhead is on a tenth of a second earlier and `]` the
     // same later, either by a whole second with Shift. A shifted bracket
@@ -144,6 +145,7 @@ export function usePlayerKeys({
         event.key === '[' || event.key === '{' ? -1 : event.key === ']' || event.key === '}' ? 1 : 0;
       if (direction !== 0) {
         event.preventDefault();
+        if (event.repeat) return;
         onNudge(direction * (event.shiftKey ? NUDGE_COARSE_STEP_SECONDS : NUDGE_STEP_SECONDS));
         return;
       }
@@ -156,6 +158,7 @@ export function usePlayerKeys({
         return;
       }
       event.preventDefault();
+      if (event.repeat) return;
       controller.togglePlay();
       return;
     }
@@ -172,6 +175,7 @@ export function usePlayerKeys({
     // jumps. It is a playhead gesture, so it waits for the recording like the
     // rest of the keys above it.
     if (plain && onAddMarker !== undefined && event.key.toLowerCase() === 'm') {
+      if (event.repeat) return;
       onAddMarker();
       return;
     }
@@ -180,6 +184,7 @@ export function usePlayerKeys({
       // Plain arrows seek ∓5s from the live playhead — the store's value can
       // trail the audible position by a timeupdate interval.
       event.preventDefault();
+      if (event.repeat) return;
       controller.seek(controller.getCurrentTime() + (event.key === 'ArrowLeft' ? -5 : 5));
       return;
     }
@@ -196,9 +201,10 @@ export function usePlayerKeys({
       const target =
         event.key === 'ArrowDown'
           ? nextMarker(markers, anchor, duration)
-          : previousMarker(markers, anchor, duration);
+          : previousMarker(markers, anchor, duration, controller.getPlaybackState().playing);
       if (target === null) return;
       event.preventDefault();
+      if (event.repeat) return;
       controller.seek(target.time);
       onReachMarker?.(target);
       return;

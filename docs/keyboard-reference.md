@@ -24,7 +24,12 @@ exist only on the page where a marker may be changed.
 
 Markers are labeled A, B, C… by time order, restarting at A within each
 movement. Jumping never selects a marker and never interrupts playback. Labels
-continue past `Z` (`AA`, `AB`, …), and the arrow keys reach every marker.
+continue past `Z` (`AA`, `AB`, …), and the arrow keys reach every marker. While
+playing, pressing `↑` within 1.5 seconds after a marker steps back to the marker
+before it (skipping markers that share its instant as a group and wrapping from
+the first to the last); beyond 1.5 seconds it returns to the marker just passed.
+While paused, `↑` jumps to the last marker more than 50ms before the playhead.
+Holding a handled playback key does not repeat its action or scroll the page.
 
 ## The Markings page
 
