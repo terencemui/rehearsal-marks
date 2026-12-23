@@ -51,6 +51,14 @@ class FakeYouTubePlayer {
   currentTime = 0;
   duration = 0;
   playerState = -1;
+  /**
+   * Optional delay (ms) before `seekTo` updates `currentTime`, modeling the
+   * IFrame API's asynchronous postMessage round trip. Zero applies inline so
+   * existing tests without fake timers stay unchanged; `Infinity` models an
+   * embed that never reaches the requested time.
+   */
+  seekLagMs = 0;
+  private pendingSeeks: number[] = [];
 
   constructor(host: HTMLElement, options: FakePlayerOptions) {
     this.options = options;
@@ -72,15 +80,24 @@ class FakeYouTubePlayer {
     this.dispatch('onStateChange', PAUSED);
   });
   seekTo = vi.fn((time: number) => {
-    this.currentTime = time;
     // A seek starts the embed fetching — and from any state but PAUSED the API
     // plays the recording, which is the behaviour every cold-jump test below
     // turns on. The state moves here; the PLAYING event arrives later, as it
     // does in the browser, so the tests fire it.
     if (this.playerState !== PAUSED) this.playerState = BUFFERING;
+    if (this.seekLagMs === 0) {
+      this.currentTime = time;
+    } else if (Number.isFinite(this.seekLagMs)) {
+      const id = window.setTimeout(() => {
+        this.currentTime = time;
+      }, this.seekLagMs);
+      this.pendingSeeks.push(id);
+    }
   });
   setVolume = vi.fn();
   destroy = vi.fn(() => {
+    for (const id of this.pendingSeeks) window.clearTimeout(id);
+    this.pendingSeeks.length = 0;
     this.iframe.remove();
   });
 
@@ -624,5 +641,376 @@ describe('AudioController YouTube playback', () => {
     player.dispatch('onReady');
 
     expect(await pending).toEqual({ duration: 42 });
+  });
+
+  describe('playhead hold during seek lag (T116)', () => {
+    it('holds the requested time across getCurrentTime and polls until the embed catches up', async () => {
+      vi.useFakeTimers();
+      const container = document.createElement('div');
+      const { controller, player } = await loadReady(container, 120);
+      player.playerState = PAUSED;
+      player.seekLagMs = 300;
+
+      controller.seek(20);
+      expect(controller.getCurrentTime()).toBe(20);
+      expect(controller.getPlaybackState().currentTime).toBe(20);
+
+      // A 250ms poll lands while the embed still reports 0 — neither
+      // getCurrentTime nor the store may snap back to the stale reading.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(player.currentTime).toBe(0);
+      expect(controller.getCurrentTime()).toBe(20);
+      expect(controller.getPlaybackState().currentTime).toBe(20);
+
+      // Once the embed lands at 20, its clock is trusted again — a later seek
+      // made in the embed's own controls comes straight through.
+      await vi.advanceTimersByTimeAsync(50);
+      expect(player.currentTime).toBe(20);
+      expect(controller.getCurrentTime()).toBe(20);
+
+      player.currentTime = 55;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(controller.getCurrentTime()).toBe(55);
+      expect(controller.getPlaybackState().currentTime).toBe(55);
+    });
+
+    it('does not release the hold on a 0.1s nudge when the embed still reports the old time', async () => {
+      vi.useFakeTimers();
+      const container = document.createElement('div');
+      const { controller, player } = await loadReady(container, 120);
+      player.playerState = PAUSED;
+      player.currentTime = 20;
+      player.seekLagMs = 300;
+
+      // Forward 0.1s nudge: the old reading (20.0) is already close to 20.1,
+      // but nearness alone must not release the hold.
+      controller.seek(20.1);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(player.currentTime).toBe(20);
+      expect(controller.getCurrentTime()).toBe(20.1);
+      expect(controller.getPlaybackState().currentTime).toBe(20.1);
+
+      // Wait for landing, then verify the same for a backward 0.1s nudge.
+      await vi.advanceTimersByTimeAsync(50);
+      expect(controller.getCurrentTime()).toBe(20.1);
+
+      controller.seek(20.0);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(player.currentTime).toBe(20.1);
+      expect(controller.getCurrentTime()).toBe(20.0);
+      expect(controller.getPlaybackState().currentTime).toBe(20.0);
+    });
+
+    it('replaces the active hold on a second seek and ignores an intermediate landing', async () => {
+      vi.useFakeTimers();
+      const container = document.createElement('div');
+      const { controller, player } = await loadReady(container, 120);
+      player.playerState = PAUSED;
+      player.currentTime = 20;
+      player.seekLagMs = 300;
+
+      controller.seek(20.1);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(controller.getCurrentTime()).toBe(20.1);
+
+      // Second nudge lands during the first seek's lag.
+      controller.seek(20.2);
+      expect(controller.getCurrentTime()).toBe(20.2);
+
+      // At t=300ms the first seek's reply (20.1) lands, while the second seek
+      // (20.2) is still in flight — 20.1 must not release the hold for 20.2.
+      await vi.advanceTimersByTimeAsync(50);
+      expect(player.currentTime).toBe(20.1);
+      expect(controller.getCurrentTime()).toBe(20.2);
+      expect(controller.getPlaybackState().currentTime).toBe(20.2);
+
+      // At t=550ms the second seek lands at 20.2 and releases the hold.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(player.currentTime).toBe(20.2);
+      expect(controller.getCurrentTime()).toBe(20.2);
+    });
+
+    it('releases the hold while playing once the embed lands and advances forward', async () => {
+      vi.useFakeTimers();
+      const container = document.createElement('div');
+      const { controller, player } = await loadReady(container, 120);
+      player.playVideo();
+      player.seekLagMs = 150;
+
+      controller.seek(30);
+      // While the seek is still in flight, stale forward playback from 0 does
+      // not release the hold.
+      player.currentTime = 0.1;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(controller.getCurrentTime()).toBe(30);
+
+      // Seek lands at t=150ms, playback resumes and advances to 30.15 by t=250ms.
+      await vi.advanceTimersByTimeAsync(50);
+      player.playerState = PLAYING;
+      player.currentTime = 30.15;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(controller.getCurrentTime()).toBe(30.15);
+      expect(controller.getPlaybackState().currentTime).toBe(30.15);
+    });
+
+    it('does not release a backward 0.1s nudge while playing on stale forward playback', async () => {
+      vi.useFakeTimers();
+      const container = document.createElement('div');
+      const { controller, player } = await loadReady(container, 120);
+      player.playVideo();
+      player.currentTime = 20;
+      player.seekLagMs = 300;
+
+      controller.seek(19.9);
+      player.playerState = PLAYING;
+      // Stale playback keeps advancing past 20.0 while the seek is in flight.
+      player.currentTime = 20.1;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(controller.getCurrentTime()).toBe(19.9);
+      expect(controller.getPlaybackState().currentTime).toBe(19.9);
+
+      // Once the seek lands at 19.9, the hold releases.
+      await vi.advanceTimersByTimeAsync(50);
+      expect(controller.getCurrentTime()).toBe(19.9);
+    });
+
+    it('trusts the embed clock again after the ~1s deadline if the target is never reached', async () => {
+      vi.useFakeTimers();
+      const container = document.createElement('div');
+      const { controller, player } = await loadReady(container, 120);
+      player.playerState = PAUSED;
+      player.currentTime = 5;
+      player.seekLagMs = Infinity;
+
+      controller.seek(40);
+      await vi.advanceTimersByTimeAsync(750);
+      expect(controller.getCurrentTime()).toBe(40);
+      expect(controller.getPlaybackState().currentTime).toBe(40);
+
+      // Past the one-second deadline, the embed's own reading wins again.
+      player.currentTime = 12;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(controller.getCurrentTime()).toBe(12);
+      expect(controller.getPlaybackState().currentTime).toBe(12);
+    });
+  });
+
+  describe('before-ready seeks and player method guards (T116)', () => {
+    it('remembers a seek before ready without calling any player method, shows it at once, and applies it paused on ready', async () => {
+      vi.useFakeTimers();
+      const container = document.createElement('div');
+      const { controller, pending, player } = await loadYouTube(container, CANONICAL_URL, 120);
+      player.playerState = CUED;
+      player.seekLagMs = 300;
+
+      // Two seeks arrive before onReady — the last one wins, shows immediately,
+      // and touches no method on the unready player.
+      controller.seek(15);
+      controller.seek(30);
+      expect(controller.getPlaybackState().currentTime).toBe(30);
+      expect(controller.getCurrentTime()).toBe(30);
+      expect(player.seekTo).not.toHaveBeenCalled();
+      expect(player.getPlayerState).not.toHaveBeenCalled();
+      expect(player.getCurrentTime).not.toHaveBeenCalled();
+      expect(player.playVideo).not.toHaveBeenCalled();
+      expect(player.pauseVideo).not.toHaveBeenCalled();
+      expect(player.setVolume).not.toHaveBeenCalled();
+
+      // Once ready, the remembered seek is applied (not reset to 0) and held
+      // through the embed's lag.
+      player.duration = 120;
+      player.dispatch('onReady');
+      await pending;
+
+      expect(player.seekTo).toHaveBeenCalledTimes(1);
+      expect(player.seekTo).toHaveBeenCalledWith(30, true);
+      expect(controller.getPlaybackState().currentTime).toBe(30);
+      expect(controller.getCurrentTime()).toBe(30);
+
+      // A poll during lag still holds 30.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(controller.getPlaybackState().currentTime).toBe(30);
+
+      // The cold jump still owes its pause — when the embed starts playing it
+      // is paused at 30 rather than left running.
+      player.pauseVideo.mockImplementation(() => {});
+      player.dispatch('onStateChange', PLAYING);
+      expect(player.pauseVideo).toHaveBeenCalledTimes(1);
+      expect(controller.getPlaybackState().playing).toBe(false);
+    });
+
+    it('clamps a pre-ready seek to the measured duration on ready', async () => {
+      const container = document.createElement('div');
+      const { controller, pending, player } = await loadYouTube(container);
+      player.playerState = CUED;
+
+      controller.seek(999);
+      expect(controller.getPlaybackState().currentTime).toBe(999);
+
+      player.duration = 42;
+      player.dispatch('onReady');
+      await pending;
+
+      expect(player.seekTo).toHaveBeenCalledWith(42, true);
+      expect(controller.getPlaybackState().currentTime).toBe(42);
+    });
+
+    it('calls no player method from seek, togglePlay, setVolume, or getCurrentTime before ready', async () => {
+      const container = document.createElement('div');
+      const { controller, pending, player } = await loadYouTube(container);
+
+      controller.seek(12);
+      controller.togglePlay();
+      controller.setVolume(0.3);
+      expect(controller.getCurrentTime()).toBe(12);
+
+      expect(player.seekTo).not.toHaveBeenCalled();
+      expect(player.getPlayerState).not.toHaveBeenCalled();
+      expect(player.playVideo).not.toHaveBeenCalled();
+      expect(player.pauseVideo).not.toHaveBeenCalled();
+      expect(player.setVolume).not.toHaveBeenCalled();
+      expect(player.getCurrentTime).not.toHaveBeenCalled();
+
+      // The volume set before ready is applied once the player settles.
+      player.duration = 60;
+      player.dispatch('onReady');
+      await pending;
+
+      expect(player.setVolume).toHaveBeenCalledWith(30);
+    });
+
+    it('does not throw if the pre-ready player object has no negotiated methods yet', async () => {
+      // Mirrors the real YouTube IFrame API before onReady: the constructor
+      // returns an object whose playback methods are attached only when the
+      // embed finishes its handshake and fires onReady.
+      const seekTo = vi.fn();
+      const setVolume = vi.fn();
+      let fireReady: (() => void) | undefined;
+      vi.stubGlobal('YT', {
+        Player: class BarePreReadyPlayer {
+          constructor(_host: HTMLElement, options: FakePlayerOptions) {
+            fireReady = () => {
+              Object.assign(this, {
+                getCurrentTime: vi.fn(() => 0),
+                getDuration: vi.fn(() => 100),
+                getPlayerState: vi.fn(() => CUED),
+                playVideo: vi.fn(),
+                pauseVideo: vi.fn(),
+                seekTo,
+                setVolume,
+              });
+              options.events.onReady?.();
+            };
+          }
+          destroy = vi.fn();
+        },
+      });
+
+      const container = document.createElement('div');
+      const controller = createAudioController();
+      created.push(controller);
+      const pending = controller.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container,
+        duration: 100,
+      });
+      await flush();
+
+      expect(() => controller.seek(25)).not.toThrow();
+      expect(() => controller.togglePlay()).not.toThrow();
+      expect(() => controller.setVolume(0.5)).not.toThrow();
+      expect(controller.getCurrentTime()).toBe(25);
+      expect(controller.getPlaybackState().currentTime).toBe(25);
+
+      fireReady?.();
+      await pending;
+
+      expect(seekTo).toHaveBeenCalledWith(25, true);
+      expect(setVolume).toHaveBeenCalledWith(50);
+    });
+  });
+
+  describe('failed-load playhead behaviour (T116)', () => {
+    it('uses the stored playhead after onError and lets seeks move it without calling player methods', async () => {
+      const container = document.createElement('div');
+      const { controller, pending, player } = await loadYouTube(container, CANONICAL_URL, 120);
+
+      player.dispatch('onError', 101);
+      await pending;
+
+      // The dead embed reports 0; the controller must ignore it and track the
+      // stored playhead as seeks arrive.
+      controller.seek(20);
+      expect(controller.getPlaybackState().currentTime).toBe(20);
+      expect(controller.getCurrentTime()).toBe(20);
+
+      // Stepping +5s twice from getCurrentTime() advances 20 -> 25 -> 30.
+      controller.seek(controller.getCurrentTime() + 5);
+      expect(controller.getCurrentTime()).toBe(25);
+      controller.seek(controller.getCurrentTime() + 5);
+      expect(controller.getCurrentTime()).toBe(30);
+
+      // Seeks clamp to the known duration; transport calls touch no dead method.
+      controller.seek(500);
+      expect(controller.getCurrentTime()).toBe(120);
+      controller.togglePlay();
+      controller.setVolume(0.5);
+
+      expect(player.getCurrentTime).not.toHaveBeenCalled();
+      expect(player.seekTo).not.toHaveBeenCalled();
+      expect(player.getPlayerState).not.toHaveBeenCalled();
+      expect(player.playVideo).not.toHaveBeenCalled();
+      expect(player.pauseVideo).not.toHaveBeenCalled();
+      expect(player.setVolume).not.toHaveBeenCalled();
+    });
+
+    it('keeps a seek requested before onError, clamped to the known duration', async () => {
+      const container = document.createElement('div');
+      const { controller, pending, player } = await loadYouTube(container, CANONICAL_URL, 120);
+
+      controller.seek(35);
+      player.dispatch('onError', 150);
+      await pending;
+
+      expect(controller.getPlaybackState().currentTime).toBe(35);
+      expect(controller.getCurrentTime()).toBe(35);
+
+      // A pre-failure seek beyond the known duration clamps to it.
+      const container2 = document.createElement('div');
+      const second = await loadYouTube(container2, CANONICAL_URL, 120);
+      second.controller.seek(500);
+      second.player.dispatch('onError', 150);
+      await second.pending;
+
+      expect(second.controller.getPlaybackState().currentTime).toBe(120);
+      expect(second.controller.getCurrentTime()).toBe(120);
+    });
+
+    it('keeps a pre-failure seek clamped to known duration on metadata timeout and API timeout', async () => {
+      vi.useFakeTimers();
+
+      // Metadata timeout path: onReady fires with duration 0 and never updates.
+      const container1 = document.createElement('div');
+      const meta = await loadYouTube(container1, CANONICAL_URL, 90);
+      meta.controller.seek(45);
+      meta.player.dispatch('onReady');
+      await vi.advanceTimersByTimeAsync(10_100);
+      await meta.pending;
+
+      expect(meta.controller.getPlaybackState().currentTime).toBe(45);
+      expect(meta.controller.getCurrentTime()).toBe(45);
+
+      // API script timeout path: script never arrives.
+      vi.unstubAllGlobals();
+      const container2 = document.createElement('div');
+      const api = await loadYouTube(container2, CANONICAL_URL, 90);
+      api.controller.seek(150);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await api.pending;
+
+      expect(api.controller.getPlaybackState().currentTime).toBe(90);
+      expect(api.controller.getCurrentTime()).toBe(90);
+    });
   });
 });

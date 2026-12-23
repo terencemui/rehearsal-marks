@@ -7,18 +7,34 @@ import type { ProjectVisibility, PublicationStatus } from '../projects/types';
 import type { Naming } from '../projects';
 
 /**
+ * The fake's default owner and initial current User — matches `App.test.tsx`'s
+ * default signed-in User so existing tests that call `fakeProjectsApi()` and
+ * `api.seed(project)` without naming an owner keep working unchanged.
+ */
+export const DEFAULT_OWNER = 'u1';
+
+/**
  * Test double for the ProjectsApi seam — the in-memory counterpart of the
  * composed PostgREST adapters, faked the way `mockAuth` fakes `SupabaseAuth`.
  * Every operation is a `vi.fn` so tests can assert calls or override behavior;
  * `failNext` makes the named operation reject once with the transport's
  * fetch-failed error, exercising the UI's failure paths without a network.
- * The same seeded store backs both halves: `seed` inserts a full server
- * project, and the anonymous reads (the gallery, the peek, the read-only
- * view) filter it the way RLS would — published public rows only.
+ *
+ * Each seeded project has an owner (`DEFAULT_OWNER` unless specified), and the
+ * fake holds a current User (`DEFAULT_OWNER` by default, `null` for anonymous):
+ * - `listMyProjects` returns only the current User's own projects.
+ * - `getProject` follows the RLS read policy: the current User's own rows in
+ *   every status and visibility, plus any owner's published public rows.
+ * - Writes (`saveProject`, `setVisibility`, `setNaming`, `deleteProject`)
+ *   refuse missing rows and another User's rows with `not-found`.
+ * - The anonymous reads (the gallery, the peek, the read-only view) read
+ *   published public rows across all owners.
  */
 export interface FakeProjectsApi extends ProjectsApi {
-  /** Inserts a project into the fake store, as a seed or a server create. */
-  seed(project: ServerProject): void;
+  /** Inserts a project into the fake store, owned by `ownerId` (default `DEFAULT_OWNER`). */
+  seed(project: ServerProject, ownerId?: string): void;
+  /** Sets the current session User (`null` for anonymous). */
+  setCurrentUser(userId: string | null): void;
   /** The current stored project, for asserting post-operation state. */
   get(id: string): ServerProject | undefined;
   /** A project's recorded views — 0 for one never viewed or never stored. */
@@ -27,10 +43,32 @@ export interface FakeProjectsApi extends ProjectsApi {
   failNext(method: keyof ProjectsApi): void;
 }
 
-export function fakeProjectsApi(): FakeProjectsApi {
+export function fakeProjectsApi(initialUser: string | null = DEFAULT_OWNER): FakeProjectsApi {
   const projects = new Map<string, ServerProject>();
+  const owners = new Map<string, string>();
   const views = new Map<string, number>();
   const failing = new Set<keyof ProjectsApi>();
+  let currentUser: string | null = initialUser;
+
+  function requireSignedIn(): string {
+    if (currentUser === null) {
+      throw new ProjectsError('You need to sign in to do that.', 'not-signed-in');
+    }
+    return currentUser;
+  }
+
+  function isPublishedPublic(project: ServerProject): boolean {
+    return project.visibility === 'public' && project.publicationStatus === 'published';
+  }
+
+  function requireOwnedProject(id: string): ServerProject {
+    const userId = requireSignedIn();
+    const project = projects.get(id);
+    if (project === undefined || owners.get(id) !== userId) {
+      throw new ProjectsError('This project was not found.', 'not-found');
+    }
+    return project;
+  }
 
   function throwIfFailing(method: keyof ProjectsApi): void {
     if (failing.has(method)) {
@@ -49,7 +87,7 @@ export function fakeProjectsApi(): FakeProjectsApi {
   /** The published public rows, newest first — the anonymous reads' RLS-filtered view. */
   function publishedRows(): ServerProject[] {
     return [...projects.values()]
-      .filter((p) => p.visibility === 'public' && p.publicationStatus === 'published')
+      .filter(isPublishedPublic)
       .sort((a, b) => b.createdAt - a.createdAt);
   }
 
@@ -96,16 +134,21 @@ export function fakeProjectsApi(): FakeProjectsApi {
   const api: ProjectsApi = {
     listMyProjects: vi.fn(async (): Promise<ProjectSummary[]> => {
       throwIfFailing('listMyProjects');
-      return newestFirst([...projects.values()]);
+      const userId = requireSignedIn();
+      return newestFirst([...projects.values()].filter((p) => owners.get(p.id) === userId));
     }),
 
     getProject: vi.fn(async (id: string): Promise<ServerProject | null> => {
       throwIfFailing('getProject');
-      return projects.get(id) ?? null;
+      const project = projects.get(id);
+      if (project === undefined) return null;
+      if (owners.get(id) === currentUser || isPublishedPublic(project)) return project;
+      return null;
     }),
 
     createProject: vi.fn(async (values: ProjectValues): Promise<ServerProject> => {
       throwIfFailing('createProject');
+      const userId = requireSignedIn();
       const project: ServerProject = {
         id: `project-${crypto.randomUUID()}`,
         name: values.name,
@@ -123,15 +166,13 @@ export function fakeProjectsApi(): FakeProjectsApi {
         updatedAt: Date.now(),
       };
       projects.set(project.id, project);
+      owners.set(project.id, userId);
       return project;
     }),
 
     saveProject: vi.fn(async (id: string, update: ProjectUpdate): Promise<ServerProject> => {
       throwIfFailing('saveProject');
-      const project = projects.get(id);
-      if (project === undefined) {
-        throw new ProjectsError('This project was not found.', 'not-found');
-      }
+      const project = requireOwnedProject(id);
       // A duration correction is not content — mirrors the migration's
       // `content_changed` guard, which is what keeps it from moving a
       // project through the queue or bumping updated_at by itself.
@@ -158,10 +199,7 @@ export function fakeProjectsApi(): FakeProjectsApi {
 
     setVisibility: vi.fn(async (id: string, visibility: ProjectVisibility): Promise<void> => {
       throwIfFailing('setVisibility');
-      const project = projects.get(id);
-      if (project === undefined) {
-        throw new ProjectsError('This project was not found.', 'not-found');
-      }
+      const project = requireOwnedProject(id);
       // Making a private project public re-enters review, like the trigger.
       const publicationStatus =
         visibility === 'public' && project.visibility === 'private'
@@ -172,10 +210,7 @@ export function fakeProjectsApi(): FakeProjectsApi {
 
     setNaming: vi.fn(async (id: string, naming: Naming): Promise<void> => {
       throwIfFailing('setNaming');
-      const project = projects.get(id);
-      if (project === undefined) {
-        throw new ProjectsError('This project was not found.', 'not-found');
-      }
+      const project = requireOwnedProject(id);
       // See afterWrite: a naming change demotes exactly as a rename does, and
       // the row's badge is where that surfaces.
       projects.set(id, {
@@ -188,8 +223,11 @@ export function fakeProjectsApi(): FakeProjectsApi {
 
     deleteProject: vi.fn(async (id: string): Promise<void> => {
       throwIfFailing('deleteProject');
-      // Deleting an absent row is a silent success, exactly like PostgREST.
+      // Deleting an absent or non-owned row rejects with `not-found`, matching
+      // the adapter's `.select('id')` check.
+      requireOwnedProject(id);
       projects.delete(id);
+      owners.delete(id);
     }),
 
     listPublishedProjects: vi.fn(async (): Promise<PublicProjectSummary[]> => {
@@ -226,8 +264,12 @@ export function fakeProjectsApi(): FakeProjectsApi {
 
   return {
     ...api,
-    seed(project) {
+    seed(project, ownerId = DEFAULT_OWNER) {
       projects.set(project.id, project);
+      owners.set(project.id, ownerId);
+    },
+    setCurrentUser(userId) {
+      currentUser = userId;
     },
     get(id) {
       return projects.get(id);
