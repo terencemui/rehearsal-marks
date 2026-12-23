@@ -1,41 +1,49 @@
 /* The not-found page (T47): a missing record reads as an empty surface, framed
-   like the workspace's empty state, with the way back offered in the page
-   itself. The heading and link follow the shell's type and accent tokens. */
+   in the shell's rules and type, with the way back offered in the page itself. */
 
 .not-found {
   max-width: 480px;
   margin: 0 auto;
-  border: 1px dashed #ddd;
-  border-radius: 6px;
+  border: 1px solid var(--rule);
+  border-radius: 0;
   padding: 24px;
   text-align: center;
 }
 
 .not-found h2 {
   margin: 0 0 8px;
-  font: 700 20px/1.2 system-ui, sans-serif;
-  color: #0f172a;
+  font: 600 20px/1.2 var(--serif);
+  color: var(--ink);
 }
 
 .not-found-copy {
   margin: 0 0 16px;
-  font-size: 14px;
-  color: #555;
+  font: 400 14px/1.5 var(--sans);
+  color: var(--ink-2);
 }
 
 .not-found-back {
-  display: inline-block;
-  border: 1px solid #ddd;
-  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  height: 32px;
+  border: 1px solid var(--ink);
+  border-radius: 0;
   background: none;
-  padding: 6px 12px;
-  font: 600 14px/20px system-ui, sans-serif;
-  color: #0f766e;
+  padding: 0 12px;
+  font: 600 14px/1 var(--sans);
+  color: var(--ink);
   text-decoration: none;
   cursor: pointer;
 }
 
-.not-found-back:hover {
-  background: #0f766e;
-  color: #fff;
+.not-found-back:hover,
+.not-found-back:focus-visible {
+  border-color: var(--pencil);
+  color: var(--pencil);
+}
+
+.not-found-back:focus-visible {
+  outline: 2px solid var(--pencil);
+  outline-offset: 1px;
 }

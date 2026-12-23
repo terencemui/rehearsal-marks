@@ -42,6 +42,13 @@
   --sans: 'Public Sans', system-ui, -apple-system, sans-serif;
 }
 
+/* Default body face from the existing chrome token, so secondary pages never
+   fall back to the browser's serif default. Pages that opt into `--serif`
+   keep declaring it explicitly. */
+body {
+  font-family: var(--sans);
+}
+
 /* The page's frame: a maximum width, centred, with fluid side padding,
    applied to the navbar's contents and to the page beneath it, so the two are
    always the same width.
