@@ -42,10 +42,13 @@
   --sans: 'Public Sans', system-ui, -apple-system, sans-serif;
 }
 
+/* No default body margin (T134): on narrow phones the browser's 8px margin
+   steals 16px from the navbar rail and pushes the page sideways. */
 /* Default body face from the existing chrome token, so secondary pages never
    fall back to the browser's serif default. Pages that opt into `--serif`
    keep declaring it explicitly. */
 body {
+  margin: 0;
   font-family: var(--sans);
 }
 
@@ -65,9 +68,21 @@ body {
    binds first, so the video is then necessarily shorter than the height
    budget too, and the bound holds either way.
 
-   The rail's side padding is deliberately not added back: it sits inside this
-   border box, so it only ever makes the video a little narrower than the
-   budget allows — slack in the one direction that cannot cause a scroll. */
+   The height-derived arm deliberately does not add the rail's side padding
+   back: it sits inside this border box, so on tall windows it only ever makes
+   the video a little narrower than the budget allows — slack in the one
+   direction that cannot cause a scroll.
+
+   The rail also carries a floor (T133): a short window above the stacking
+   breakpoint (a landscape phone or a small laptop) would otherwise squeeze the
+   recording and the public gallery to an unusable strip. The floor reserves
+   `--player-video-min` for the video column wherever the window is wide enough
+   for that plus the side column, the gap and both sides of `--rail-padding`
+   (which `box-sizing: border-box` puts inside `max-width`), and otherwise lets
+   the rail fill whatever width the window allows — never scrolling sideways. A
+   short window then scrolls vertically, which is accepted; tall windows
+   (1440×900 and larger) stay on the height-derived arm and keep their exact
+   layout. */
 :root {
   /* The rail's fluid side padding, shared with the navbar's narrow search
      panel so its field lines up with the page. */
@@ -75,8 +90,10 @@ body {
 }
 
 .page-rail {
-  max-width: calc(
-    (100vh - var(--player-chrome)) * 16 / 9 + var(--player-side-column) + var(--player-gap)
+  max-width: max(
+    (100vh - var(--player-chrome)) * 16 / 9 + var(--player-side-column) + var(--player-gap),
+    var(--player-video-min) + var(--player-side-column) + var(--player-gap) + 2 *
+      var(--rail-padding)
   );
   margin: 0 auto;
   padding-inline: var(--rail-padding);
@@ -96,14 +113,20 @@ body {
 :root {
   --player-side-column: clamp(280px, 26vw, 26rem);
   --player-gap: 32px;
+  /* The rail floor's minimum video column width (T133): on short windows above
+     the stacking breakpoint the height-derived cap yields to this floor so the
+     recording's controls stay usable and the public gallery keeps a usable
+     frame. */
+  --player-video-min: 560px;
   /* Everything above and below the recording's own box on a player page: the
-     body's 8px default margin, the navbar and its rule (57px), the page's 24px
-     top and 32px bottom padding, the project page's save line (~28px), the
-     title band (~52px), and the timeline stack below the video — the embed's
-     margin and the strip itself (~179px). The project page is now the taller
-     of the two stacks: the public view's back link above the player (~50px)
-     went with T75, which left it the shorter of the two and this budget paying
-     for ~22px no page needs.
+     navbar and its rule (57px), the page's 24px top and 32px bottom padding,
+     the project page's save line (~28px), the title band (~52px), and the
+     timeline stack below the video — the embed's margin and the strip itself
+     (~179px). The browser's default 8px body margin is cleared above (T134),
+     removing 16px vertically from this budget (355px -> 339px). The project
+     page is now the taller of the two stacks: the public view's back link
+     above the player (~50px) went with T75, which left it the shorter of the
+     two and this budget paying for ~22px no page needs.
 
      The strip's own part of that last item is the stave (T79), which both
      pages draw now (T98): 139px, against the plain bar's 58px this budget no
@@ -113,7 +136,7 @@ body {
      It is a hand-summed estimate, and its failure direction is chosen: too
      small and the public page scrolls by a few pixels, too large and the
      recording is only slightly narrower than it could be. Bias it upward. */
-  --player-chrome: 355px;
+  --player-chrome: 339px;
 }
 
 /* The same breakpoint the split itself stacks at (player.css) — the two values
@@ -122,5 +145,26 @@ body {
 @media (max-width: 920px) {
   .page-rail {
     max-width: none;
+  }
+}
+
+/* Signed-out legal links leave the navbar when the rail is too narrow for them
+   (user.css, 480px) and reappear here so Privacy and Terms stay reachable on
+   every route at every width (T134). Decided by the rail's inline size,
+   matching `.app-nav-inner`. */
+.app-footer-inner {
+  container-type: inline-size;
+}
+
+.app-footer-legal {
+  display: none;
+}
+
+@container (max-width: 480px) {
+  .app-footer-legal {
+    display: flex;
+    padding-block: 16px;
+    border-top: 1px solid var(--rule);
+    font-family: var(--sans);
   }
 }

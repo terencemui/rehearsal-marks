@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Navigate, useParams } from 'react-router';
 import type { AudioController } from '../audio';
+import type { AuthState } from '../auth';
 import {
   activeRowId,
   addMarker,
@@ -20,21 +21,23 @@ import {
   renameMovement,
   setAliases,
 } from '../domain';
-import type { LabeledMarker, Movement } from '../domain';
-import { createAutosave, createProjectSave } from '../projects/autosave';
+import type { LabeledMarker, Marker, Movement } from '../domain';
+import { createAutosave, createDurationSave, createProjectSave } from '../projects/autosave';
 import type { Autosave } from '../projects/autosave';
 import type { ProjectsApi } from '../projects/api';
 import { requiresExplicitSave } from '../projects/types';
+import { galleryPath } from '../routes';
 import { MarkingsAddControls, MarkersHead, MarkersPanel } from './MarkersPanel';
-import type { MarkingsAddControlsProps, MarkersAuthoring } from './MarkersPanel';
+import type { DraftFieldKey, MarkingsAddControlsProps, MarkersAuthoring } from './MarkersPanel';
 import { NotFoundPage } from './NotFoundPage';
 import { RecordingSurface } from './RecordingSurface';
 import { SaveStatusLine } from './SaveStatusLine';
 import { Stave } from './Stave';
 import { UnsavedChangesDialog } from './UnsavedChangesDialog';
 import { useLabeledPlayback } from './useLabeledPlayback';
+import { useOwnedProject } from './useOwnedProject';
 import { usePlayerKeys } from './playerKeys';
-import { useRecordingSession } from './useRecordingSession';
+import { tearDownProjectSession, useRecordingSession } from './useRecordingSession';
 import { useNavigationBlocker, useTabCloseGuard } from './exitGuards';
 import { useShiftHeld } from './useShiftHeld';
 import './markings.css';
@@ -43,8 +46,17 @@ import './markings.css';
 interface MarkingsSession {
   /** The project id this session was built for — keys the surface by project. */
   projectId: string;
+  /** The project name as loaded, used when a final exit write fails (T125). */
+  projectName: string;
   autosave: Autosave;
   controller: AudioController;
+}
+
+/** The outcome reported to the shell when a loaded markings session ends (T125). */
+export interface MarkingsExit {
+  projectId: string;
+  projectName: string;
+  failed: boolean;
 }
 
 export interface MarkingsPageProps {
@@ -52,8 +64,16 @@ export interface MarkingsPageProps {
   projectsApi: ProjectsApi;
   /** Test seam: the audio controller each page session runs on. */
   controllerFactory: () => AudioController;
+  /** The shell's exit channel: called after a session's final write settles (T125). */
+  onExit: (exit: MarkingsExit) => void;
+  /** Called when a content save for this project succeeds on the server (T125). */
+  onSaved: (projectId: string) => void;
   /** The workspace's failure channel — a page whose record cannot be read must be heard. */
   onNotice: (notice: string | null) => void;
+  /** The shell's session state — decides the missing-project sign-in prompt and re-read. */
+  authState: AuthState;
+  /** Starts Google sign-in from the signed-out not-found page. */
+  onSignIn: () => void;
 }
 
 /**
@@ -81,111 +101,101 @@ export interface MarkingsPageProps {
  * returns it to review and takes it off the public gallery — a consequence the
  * page names before the Save control, not after it.
  *
- * A project id that names no row shows the not-found page (T47) instead of a
- * blank or broken surface, with the way back to the Projects list in the page
- * itself; a read that fails (a transient server error, not a missing row)
- * keeps landing on the workspace home with the failure on the workspace's
- * notice line, since "not found" would misdescribe a store that was merely
- * unreachable.
+ * Ownership comes from the projects client's own session (T124): anyone other
+ * than the owner opening a published project's markings URL replaces the
+ * address with `/gallery/:id` without opening an editing session or sending a
+ * write. A project id that names no visible row shows the not-found page (T47)
+ * — offering sign-in when the visitor is signed out (T124) — instead of a
+ * blank or broken surface; a read that fails (a transient server error, not a
+ * missing row) keeps landing on the workspace home with the failure on the
+ * workspace's notice line, since "not found" would misdescribe a store that
+ * was merely unreachable.
  */
-export function MarkingsPage({ projectsApi, controllerFactory, onNotice }: MarkingsPageProps) {
+export function MarkingsPage({
+  projectsApi,
+  controllerFactory,
+  onExit,
+  onSaved,
+  onNotice,
+  authState,
+  onSignIn,
+}: MarkingsPageProps) {
   const { id } = useParams();
+  const read = useOwnedProject({ id, projectsApi, authState, onNotice });
+  const ownedProject = read.kind === 'owned' ? read.project : null;
   const [session, setSession] = useState<MarkingsSession | null>(null);
-  /**
-   * The id whose record turned out missing — null until one does. Holding the
-   * id, not a boolean, is deliberate: the flag must be compared against the
-   * routed id (`missingId === id`), so a stale value from a previous id can
-   * never paint the not-found page on a live project's URL mid-navigation.
-   */
-  const [missingId, setMissingId] = useState<string | null>(null);
-  const [readFailed, setReadFailed] = useState(false);
-  // The notice callback is read from a ref so the session-build effect's deps
-  // stay the stable inputs (the id, the api, the seam) — the same mount-only
-  // rule the shell applies to its inline controller factories.
-  const onNoticeRef = useRef(onNotice);
-  onNoticeRef.current = onNotice;
-  /**
-   * The routed id as of the latest render. A read's resolution is compared
-   * against this, not just the effect's `cancelled` flag: the cleanup that
-   * flips `cancelled` runs in React's deferred passive-effect flush, so a
-   * slow read for the previous id can resolve in the microtask window
-   * between the commit of the new id and that flush — and must not build its
-   * session under the new URL.
-   */
-  const idRef = useRef(id);
-  idRef.current = id;
+  const onExitRef = useRef(onExit);
+  onExitRef.current = onExit;
+  const onSavedRef = useRef(onSaved);
+  onSavedRef.current = onSaved;
 
   useEffect(() => {
-    if (id === undefined) return;
-    let cancelled = false;
-    let built: MarkingsSession | null = null;
-    // A new id is a fresh page: drop the old session, then read the record.
-    setSession(null);
-    setMissingId(null);
-    setReadFailed(false);
-    void projectsApi
-      .getProject(id)
-      .then((project) => {
-        // The read belongs to this id still? A stale read must never mount its
-        // session (or its not-found) under a URL it no longer names.
-        if (cancelled || idRef.current !== id) return;
-        if (project === null) {
-          // A row that no longer exists — the not-found page.
-          setMissingId(id);
-          return;
-        }
-        built = {
-          projectId: id,
-          autosave: createAutosave(project, {
-            // The same wire the project page saves through: a write reaches the
-            // server only when a persisted field has actually changed, so a
-            // visit that edits nothing — including a reopened video whose
-            // measured duration matches the record — sends nothing.
-            save: createProjectSave(projectsApi, project),
-            // The save-mode rule (T56, ADR-0007), decided once from the project
-            // as the server returned it: a published or rejected public project
-            // is one a write disturbs, so it waits for a deliberate commit;
-            // everything else — private, or public and still in the queue —
-            // writes itself as the student works. The mode is fixed for the
-            // session: the client never learns the review state a save left the
-            // server holding (a demotion is the server's fact, surfaced on the
-            // status line), and re-deciding mid-session would swap the save
-            // model out from under work already in progress.
-            mode: requiresExplicitSave(project) ? 'manual' : 'auto',
-          }),
-          controller: controllerFactory(),
-        };
-        setSession(built);
-      })
-      .catch(() => {
-        if (cancelled || idRef.current !== id) return;
-        onNoticeRef.current("Couldn't open that project. Try again.");
-        setReadFailed(true);
-      });
-    return () => {
-      cancelled = true;
-      // The surface's own session teardown runs first (child cleanups), so
-      // releasing here is the safety net beneath it.
-      built?.controller.destroy();
-      built?.autosave.dispose();
+    if (ownedProject === null) {
+      setSession(null);
+      return;
+    }
+    const built: MarkingsSession = {
+      projectId: ownedProject.id,
+      projectName: ownedProject.name,
+      autosave: createAutosave(ownedProject, {
+        // Content saves never carry `duration`; the measured length is sent
+        // separately as a best-effort duration-only correction (T122).
+        // Wrapping the api here reports only actual content writes that
+        // succeeded — never skipped no-ops or duration corrections (T125).
+        save: createProjectSave(
+          {
+            async saveProject(projectId, update) {
+              const saved = await projectsApi.saveProject(projectId, update);
+              onSavedRef.current(projectId);
+              return saved;
+            },
+          },
+          ownedProject,
+        ),
+        correctDuration: createDurationSave(projectsApi, ownedProject.id),
+        // The save-mode rule (T56, ADR-0007), decided once from the project
+        // as the server returned it: a published or rejected public project
+        // is one a write disturbs, so it waits for a deliberate commit;
+        // everything else — private, or public and still in the queue —
+        // writes itself as the student works. The mode is fixed for the
+        // session: the client never learns the review state a save left the
+        // server holding (a demotion is the server's fact, surfaced on the
+        // status line), and re-deciding mid-session would swap the save
+        // model out from under work already in progress.
+        mode: requiresExplicitSave(ownedProject) ? 'manual' : 'auto',
+      }),
+      controller: controllerFactory(),
     };
-    // The session is rebuilt only when the routed id, the api, or the seam
-    // changes — never on the shell's incidental re-renders.
-  }, [id, projectsApi, controllerFactory]);
+    setSession(built);
+    return () => {
+      tearDownProjectSession({
+        autosave: built.autosave,
+        controller: built.controller,
+        onSettled(failed) {
+          onExitRef.current({
+            projectId: built.projectId,
+            projectName: built.projectName,
+            failed,
+          });
+        },
+      });
+    };
+    // The session is rebuilt only when the loaded owned project, the api, or
+    // the seam changes — never on the shell's incidental re-renders or a later
+    // sign-out.
+  }, [ownedProject, projectsApi, controllerFactory]);
 
-  // A record that no longer exists is its own surface: the not-found page,
-  // with the way back in the page itself. The silent bounce to the workspace
-  // is left for the impossible no-id case and for a read failure — a transient
-  // server error is not "not found", so the notice says what went wrong and
-  // the workspace home is the honest landing.
-  if (missingId === id) {
-    return <NotFoundPage />;
+  if (read.kind === 'not-owned') {
+    return <Navigate to={galleryPath(read.id)} replace />;
   }
-  if (id === undefined || readFailed) {
+  if (read.kind === 'missing') {
+    return <NotFoundPage onSignIn={read.showSignIn ? onSignIn : undefined} />;
+  }
+  if (read.kind === 'failed') {
     return <Navigate to="/projects" replace />;
   }
-  if (session === null) {
-    // The record read is in flight — the page paints nothing until it lands.
+  if (ownedProject === null || session === null || session.projectId !== ownedProject.id) {
+    // The record read or session setup is in flight — paint nothing until ready.
     return null;
   }
 
@@ -270,6 +280,93 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     movementId: string;
     message: string;
   } | null>(null);
+  /**
+   * Uncommitted text for any row field whose value differs from its stored
+   * value (T131). Mirrored in a ref so synchronous sequences (blur into nudge,
+   * Save, or Discard) always see the latest text without stale closures.
+   */
+  const [drafts, setDrafts] = useState<Readonly<Record<string, string>>>({});
+  const draftsRef = useRef<Record<string, string>>({});
+  const hasDraft = Object.keys(drafts).length > 0;
+
+  const setDraftEntry = useCallback(
+    (key: DraftFieldKey, value: string, storedValue: string): void => {
+      const next = { ...draftsRef.current };
+      if (value === storedValue) {
+        if (!(key in next)) return;
+        delete next[key];
+      } else {
+        if (next[key] === value) return;
+        next[key] = value;
+      }
+      draftsRef.current = next;
+      setDrafts(next);
+    },
+    [],
+  );
+
+  const clearDraftKey = useCallback((key: DraftFieldKey): void => {
+    if (!(key in draftsRef.current)) return;
+    const next = { ...draftsRef.current };
+    delete next[key];
+    draftsRef.current = next;
+    setDrafts(next);
+  }, []);
+
+  const clearDrafts = useCallback((): void => {
+    if (Object.keys(draftsRef.current).length === 0) return;
+    draftsRef.current = {};
+    setDrafts({});
+  }, []);
+
+  const clearRowDrafts = useCallback((kind: 'marker' | 'movement', id: string): void => {
+    const keys: DraftFieldKey[] =
+      kind === 'marker'
+        ? [`marker-alias:${id}`, `marker-time:${id}`]
+        : [`movement-name:${id}`, `movement-time:${id}`];
+    const next = { ...draftsRef.current };
+    let changed = false;
+    for (const key of keys) {
+      if (key in next) {
+        delete next[key];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    draftsRef.current = next;
+    setDrafts(next);
+  }, []);
+
+  /**
+   * Pointer press tracking for nudge buttons (T131): mouse-down on a nudge
+   * button blurs the active field before `click` runs. Until the press finishes
+   * that blur neither releases the pin nor commits the field: a commit may add
+   * a refusal above the button or re-sort the row, and a button that moves out
+   * from under the pointer never gets its click. The nudge commits the text
+   * itself, and a press that ends elsewhere commits it then.
+   */
+  const pressingNudgeIdRef = useRef<string | null>(null);
+  const rowBlurredDuringPressRef = useRef(false);
+  const cancelNudgeTimerRef = useRef<number | undefined>(undefined);
+  const cleanupPressListenersRef = useRef<(() => void) | null>(null);
+
+  const clearNudgePress = useCallback((): void => {
+    window.clearTimeout(cancelNudgeTimerRef.current);
+    cancelNudgeTimerRef.current = undefined;
+    cleanupPressListenersRef.current?.();
+    cleanupPressListenersRef.current = null;
+    pressingNudgeIdRef.current = null;
+    rowBlurredDuringPressRef.current = false;
+  }, []);
+
+  useEffect(() => clearNudgePress, [clearNudgePress]);
+
+  const isPressingNudge = useCallback((id: string): boolean => {
+    if (pressingNudgeIdRef.current !== id) return false;
+    rowBlurredDuringPressRef.current = true;
+    return true;
+  }, []);
+
   /**
    * The row the correction block is being held on — the one whose time field
    * the caret is in, by id, or null while no field has the caret (T64). It is
@@ -380,30 +477,22 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
    * disposed autosave with nothing left to retry it. This is the tab's own
    * exit's question, in every mode (#136).
    */
-  const uncommitted = status === 'dirty' || status === 'saving' || status === 'error';
+  const uncommitted =
+    hasDraft || status === 'dirty' || status === 'saving' || status === 'error';
   /**
-   * Whether there is a commit for the Save control to make — `uncommitted` less
-   * the write already in flight. Save is how a waiting record is written and
-   * how a refused one is retried; offering it mid-write would only start a
-   * second.
+   * Whether there is a commit for the Save control to make — `hasDraft` or
+   * `uncommitted` less the write already in flight. Save commits any typed text
+   * first, then writes waiting work or retries a refused save.
    */
-  const canCommit = status === 'dirty' || status === 'error';
+  const canCommit = hasDraft || status === 'dirty' || status === 'error';
   /**
    * Whether an in-app exit would cost work only the owner can settle (T60) —
-   * `uncommitted` work in a `manual` record, where nothing on the way out will
-   * write it, or any failed save, in either mode (T83). An `auto` record with
-   * a write still pending or in flight does not block: a write is already
-   * scheduled for it and an in-app exit runs the session's teardown, which
-   * flushes, so leaving is not a decision to put to its owner. A save that has
-   * failed is different — the teardown's retry can fail again, and a failure
-   * the owner has already been shown is work they can still lose. This is
-   * named for what leaving would cost rather than for what the record holds.
-   *
-   * It is the router's question and not the tab's (#136): the teardown that
-   * answers it runs on an in-app exit and never on a tab close, which is why
-   * the tab's own exit takes `uncommitted` instead.
+   * uncommitted text still sitting in a field in either save mode (T131),
+   * `uncommitted` work in a `manual` record, or any failed save (T83). An
+   * `auto` record with no draft and a write still pending or in flight does
+   * not block because teardown flushes it.
    */
-  const hasWorkToLose = uncommitted && (needsCommit || status === 'error');
+  const hasWorkToLose = hasDraft || (uncommitted && (needsCommit || status === 'error'));
   const blocker = useNavigationBlocker(hasWorkToLose);
   useTabCloseGuard(uncommitted);
 
@@ -455,12 +544,42 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
   }, [controller, mutate]);
 
   /**
+   * Commits an alias for a marker. Cleared from `drafts` first so controlled
+   * inputs settle cleanly on either the normalized text or the stored alias.
+   */
+  const setAlias = useCallback(
+    (marker: Pick<Marker, 'id' | 'aliases'>, alias: string): string => {
+      clearDraftKey(`marker-alias:${marker.id}`);
+      const text = alias.trim();
+      try {
+        // The domain is the one that decides: an alias it refuses throws with
+        // its own guidance, and the mutation never happens.
+        mutate((current) => ({
+          ...current,
+          markers: setAliases(current.markers, marker.id, text === '' ? [] : [text]),
+        }));
+      } catch (error) {
+        setAliasError({ markerId: marker.id, message: errorMessage(error) });
+        // The refused text is not what the mark holds; the field goes back to
+        // the alias it does hold.
+        return marker.aliases[0] ?? '';
+      }
+      // Cleared for this row only: a rule broken on one mark is that mark's
+      // complaint, and another row's success says nothing about it.
+      setAliasError((current) => (current?.markerId === marker.id ? null : current));
+      return text;
+    },
+    [clearDraftKey, mutate],
+  );
+
+  /**
    * Commits a name typed into a movement's header. The domain decides, as it
    * does for an alias: a name it refuses throws with its own guidance and the
    * movement is not renamed, so the refused text is never stored.
    */
   const setMovementName = useCallback(
     (movement: Movement, name: string): string => {
+      clearDraftKey(`movement-name:${movement.id}`);
       try {
         mutate((current) => ({
           ...current,
@@ -477,14 +596,22 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       setMovementNameError((current) => (current?.movementId === movement.id ? null : current));
       return name.trim();
     },
-    [mutate],
+    [clearDraftKey, mutate],
   );
 
   /**
+   * Forgets the marker time the domain refused. Called wherever that marker is
+   * re-timed, nudged, selected again, or removed.
+   */
+  const forgetTimeError = useCallback((id: string): void => {
+    setTimeError((current) => (current?.markerId === id ? null : current));
+  }, []);
+
+  /**
    * Forgets the movement time the domain refused (T59). Called wherever that
-   * boundary is re-timed, nudged or removed: the complaint was about a boundary
-   * as it stood, and a correction left standing over a boundary that has since
-   * moved would be an error about nothing.
+   * boundary is re-timed, nudged, selected again, or removed: the complaint was
+   * about a boundary as it stood, and a correction left standing over a
+   * boundary that has since moved would be an error about nothing.
    *
    * Only the movement named: a refusal belongs to the boundary that earned it,
    * and another boundary's acceptance says nothing of it.
@@ -506,9 +633,13 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
    * they hear — and the playhead landing back on the written start is what keeps
    * the block on this row as the caret leaves it. A refusal seeks nothing,
    * because the boundary did not move to seek to.
+   *
+   * It also reports whether the domain refused, so a nudge committing a draft
+   * knows whether to preserve the refusal.
    */
-  const setMovementTime = useCallback(
-    (movement: Movement, text: string): string => {
+  const applyMovementTime = useCallback(
+    (movement: Movement, text: string): { value: string; refused: boolean } => {
+      clearDraftKey(`movement-time:${movement.id}`);
       let shown: string;
       let written: number;
       try {
@@ -523,14 +654,135 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         setMovementTimeError({ movementId: movement.id, message: errorMessage(error) });
         // The refused text is not where the boundary is; the field goes back to
         // the exact start the movement does hold.
-        return formatTime(movement.start, duration);
+        return { value: formatTime(movement.start, duration), refused: true };
       }
       forgetMovementTimeError(movement.id);
       setChosenId(movement.id);
       controller.seek(written);
-      return shown;
+      return { value: shown, refused: false };
     },
-    [controller, duration, forgetMovementTimeError, measuredDuration, mutate],
+    [clearDraftKey, controller, duration, forgetMovementTimeError, measuredDuration, mutate],
+  );
+
+  const setMovementTime = useCallback(
+    (movement: Movement, text: string): string => applyMovementTime(movement, text).value,
+    [applyMovementTime],
+  );
+
+  /**
+   * Applies a typed time to a marker and reports whether the domain refused it,
+   * so a nudge committing a draft knows whether to preserve the refusal.
+   */
+  const applyTime = useCallback(
+    (marker: Pick<Marker, 'id' | 'time'>, text: string): { value: string; refused: boolean } => {
+      clearDraftKey(`marker-time:${marker.id}`);
+      let written: number;
+      try {
+        written = parseTime(text);
+        assertWithinMeasuredEnd(written, measuredDuration);
+        mutate((current) => ({
+          ...current,
+          markers: moveMarker(current.markers, marker.id, written),
+        }));
+      } catch (error) {
+        setTimeError({ markerId: marker.id, message: errorMessage(error) });
+        // The refused text is not what the mark holds; the field goes back to
+        // the exact time it does hold.
+        return { value: formatTime(marker.time, duration), refused: true };
+      }
+      // Cleared for this mark only: a time refused on one mark is that mark's
+      // complaint, and another's acceptance says nothing about it.
+      forgetTimeError(marker.id);
+      setChosenId(marker.id);
+      controller.seek(written);
+      return { value: formatTime(written, duration), refused: false };
+    },
+    [clearDraftKey, controller, duration, forgetTimeError, measuredDuration, mutate],
+  );
+
+  const setTime = useCallback(
+    (marker: Pick<Marker, 'id' | 'time'>, text: string): string => applyTime(marker, text).value,
+    [applyTime],
+  );
+
+  /**
+   * Commits any pending field drafts (all of them for Save, or one row's before
+   * a nudge in Safari where clicking a button does not blur the input). Returns
+   * the ids whose typed time was refused so the caller can keep their alerts.
+   */
+  const commitDraftEntries = useCallback(
+    (filter?: (key: DraftFieldKey) => boolean): Set<string> => {
+      const refusedTimes = new Set<string>();
+      const entries = Object.entries(draftsRef.current);
+      if (entries.length === 0) return refusedTimes;
+      for (const [rawKey, value] of entries) {
+        const key = rawKey as DraftFieldKey;
+        if (filter !== undefined && !filter(key)) continue;
+        const current = autosave.get();
+        if (key.startsWith('marker-alias:')) {
+          const markerId = key.slice('marker-alias:'.length);
+          const marker = current.markers.find((m) => m.id === markerId);
+          if (marker !== undefined) setAlias(marker, value);
+          else clearDraftKey(key);
+        } else if (key.startsWith('marker-time:')) {
+          const markerId = key.slice('marker-time:'.length);
+          const marker = current.markers.find((m) => m.id === markerId);
+          if (marker !== undefined) {
+            if (applyTime(marker, value).refused) refusedTimes.add(markerId);
+          } else {
+            clearDraftKey(key);
+          }
+        } else if (key.startsWith('movement-name:')) {
+          const movementId = key.slice('movement-name:'.length);
+          const movement = current.movements.find((m) => m.id === movementId);
+          if (movement !== undefined) setMovementName(movement, value);
+          else clearDraftKey(key);
+        } else if (key.startsWith('movement-time:')) {
+          const movementId = key.slice('movement-time:'.length);
+          const movement = current.movements.find((m) => m.id === movementId);
+          if (movement !== undefined) {
+            if (applyMovementTime(movement, value).refused) refusedTimes.add(movementId);
+          } else {
+            clearDraftKey(key);
+          }
+        }
+      }
+      return refusedTimes;
+    },
+    [applyMovementTime, applyTime, autosave, clearDraftKey, setAlias, setMovementName],
+  );
+
+  /** Follows a press on one of row `id`'s nudge buttons until it ends. */
+  const startNudgePress = useCallback(
+    (id: string): void => {
+      if (pressingNudgeIdRef.current === id) return;
+      clearNudgePress();
+      pressingNudgeIdRef.current = id;
+      const finish = (): void => {
+        cleanupPressListenersRef.current?.();
+        cleanupPressListenersRef.current = null;
+        // Defer past click: if the pointer released on the button, click runs
+        // the nudge and clears the press; if it dragged off, the row is left
+        // the way an ordinary blur leaves it.
+        cancelNudgeTimerRef.current = window.setTimeout(() => {
+          if (pressingNudgeIdRef.current !== id) return;
+          const blurred = rowBlurredDuringPressRef.current;
+          clearNudgePress();
+          if (!blurred) return;
+          commitDraftEntries((key) => key.endsWith(`:${id}`));
+          setPinnedId((current) => (current === id ? null : current));
+        }, 0);
+      };
+      window.addEventListener('mouseup', finish);
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+      cleanupPressListenersRef.current = () => {
+        window.removeEventListener('mouseup', finish);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+      };
+    },
+    [clearNudgePress, commitDraftEntries],
   );
 
   /**
@@ -548,6 +800,10 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
    */
   const nudgeMovement = useCallback(
     (movement: Movement, delta: number): void => {
+      const refused = commitDraftEntries(
+        (key) => key === `movement-name:${movement.id}` || key === `movement-time:${movement.id}`,
+      );
+      clearNudgePress();
       try {
         const next = mutate((current) => {
           // Read from the record being written, not from the render this
@@ -561,7 +817,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
             movements: moveMovement(current.movements, movement.id, nudgedTime(held.start, delta)),
           };
         });
-        forgetMovementTimeError(movement.id);
+        if (!refused.has(movement.id)) forgetMovementTimeError(movement.id);
         // The seek reads the boundary off the record that was just written
         // rather than off the arithmetic above, so what the recording moves to
         // is what the boundary is. A boundary that had already gone moved
@@ -576,7 +832,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         setMovementTimeError({ movementId: movement.id, message: errorMessage(error) });
       }
     },
-    [controller, forgetMovementTimeError, mutate, releasePin],
+    [clearNudgePress, commitDraftEntries, controller, forgetMovementTimeError, mutate, releasePin],
   );
 
   /**
@@ -593,6 +849,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       // nothing, and a caret cannot be in a field that has gone.
       forgetMovementTimeError(movement.id);
       setMovementNameError((current) => (current?.movementId === movement.id ? null : current));
+      clearRowDrafts('movement', movement.id);
       // The pin goes with it, for the same reason: a caret cannot be in the time
       // field of a row that has gone.
       setPinnedId((current) => (current === movement.id ? null : current));
@@ -601,7 +858,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         movements: removeMovement(current.movements, movement.id),
       }));
     },
-    [forgetMovementTimeError, mutate],
+    [clearRowDrafts, forgetMovementTimeError, mutate],
   );
 
   /**
@@ -621,6 +878,10 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
    */
   const nudge = useCallback(
     (marker: LabeledMarker, delta: number): void => {
+      const refused = commitDraftEntries(
+        (key) => key === `marker-alias:${marker.id}` || key === `marker-time:${marker.id}`,
+      );
+      clearNudgePress();
       const next = mutate((current) => {
         // The mark's time is read from the record being written, not from the
         // render this gesture started in, so a nudge always moves the mark from
@@ -643,52 +904,11 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       }
       releasePin();
       // A nudge re-seeds the field with the time the mark now holds, so a time
-      // refused a moment ago is a complaint about text that is no longer in the
-      // field — it goes with the text, exactly as applying a typed time clears
-      // it. Left standing, it would sit under a valid time contradicting it, and
-      // be announced again when the block came back to this row. The alias is a
-      // different fact about the mark and keeps its own.
-      setTimeError((current) => (current?.markerId === marker.id ? null : current));
+      // refused earlier is cleared unless this very gesture just refused typed
+      // text on the way into the nudge (T131).
+      if (!refused.has(marker.id)) forgetTimeError(marker.id);
     },
-    [controller, mutate, releasePin],
-  );
-
-  /**
-   * Applies a time typed into the correction field. The domain parses it and is
-   * the one that decides: a time it refuses throws with its own guidance, and
-   * the mark is not moved — the refused text is never stored, and never left in
-   * the field as if it were.
-   *
-   * A time it accepts is also a seek (T64), as a nudge is: the mark is now where
-   * the student says the landmark is, so that is where the recording goes — and
-   * the playhead landing back on the written time is what keeps the block on
-   * this row as the caret leaves it. A refusal seeks nothing, because the mark
-   * did not move to seek to.
-   */
-  const setTime = useCallback(
-    (marker: LabeledMarker, text: string): string => {
-      let written: number;
-      try {
-        written = parseTime(text);
-        assertWithinMeasuredEnd(written, measuredDuration);
-        mutate((current) => ({
-          ...current,
-          markers: moveMarker(current.markers, marker.id, written),
-        }));
-      } catch (error) {
-        setTimeError({ markerId: marker.id, message: errorMessage(error) });
-        // The refused text is not what the mark holds; the field goes back to
-        // the exact time it does hold.
-        return formatTime(marker.time, duration);
-      }
-      // Cleared for this mark only: a time refused on one mark is that mark's
-      // complaint, and another's acceptance says nothing about it.
-      setTimeError((current) => (current?.markerId === marker.id ? null : current));
-      setChosenId(marker.id);
-      controller.seek(written);
-      return formatTime(written, duration);
-    },
-    [controller, duration, measuredDuration, mutate],
+    [clearNudgePress, commitDraftEntries, controller, forgetTimeError, mutate, releasePin],
   );
 
   // The playback keys shared with the practice surface — play and pause, seek,
@@ -717,7 +937,10 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     },
     // The walk says which mark it reached (#220): it can land on a mark
     // standing on a boundary, and that mark is the row the walk asked for.
-    onReachMarker: (marker) => setChosenId(marker.id),
+    onReachMarker: (marker) => {
+      forgetTimeError(marker.id);
+      setChosenId(marker.id);
+    },
   });
 
   const authoring: MarkersAuthoring = {
@@ -732,31 +955,13 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     onNudgeMovement: nudgeMovement,
     onDeleteMovement: deleteMovement,
     addDisabled: !session.settled,
-    onAlias(marker: LabeledMarker, alias: string): string {
-      const text = alias.trim();
-      try {
-        // The domain is the one that decides: an alias it refuses throws with
-        // its own guidance, and the mutation never happens.
-        mutate((current) => ({
-          ...current,
-          markers: setAliases(current.markers, marker.id, text === '' ? [] : [text]),
-        }));
-      } catch (error) {
-        setAliasError({ markerId: marker.id, message: errorMessage(error) });
-        // The refused text is not what the mark holds; the field goes back to
-        // the alias it does hold.
-        return marker.aliases[0] ?? '';
-      }
-      // Cleared for this row only: a rule broken on one mark is that mark's
-      // complaint, and another row's success says nothing about it.
-      setAliasError((current) => (current?.markerId === marker.id ? null : current));
-      return text;
-    },
+    onAlias: setAlias,
     aliasError,
     onDelete(marker: LabeledMarker): void {
       // The mark and its complaints go together.
       setAliasError((current) => (current?.markerId === marker.id ? null : current));
-      setTimeError((current) => (current?.markerId === marker.id ? null : current));
+      forgetTimeError(marker.id);
+      clearRowDrafts('marker', marker.id);
       // And so does its pin: a caret cannot be in the time field of a row that
       // has gone, and a pin left naming it would hold the block on nothing.
       setPinnedId((current) => (current === marker.id ? null : current));
@@ -770,6 +975,11 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     onNudge: nudge,
     onTime: setTime,
     timeError,
+    drafts,
+    onDraftChange: setDraftEntry,
+    onNudgeStart: startNudgePress,
+    isPressingNudge,
+    navBlocked: blocker.state === 'blocked',
   };
 
   return (
@@ -781,9 +991,9 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         <UnsavedChangesDialog
           onStay={blocker.reset}
           onDiscard={() => {
-            // The owner chose to leave the work behind (T83): drop it before
-            // the teardown, whose flush would otherwise retry the failed save
-            // and write what was just discarded.
+            // The owner chose to leave the work behind (T83): drop any pending
+            // text and write before the teardown runs.
+            clearDrafts();
             autosave.abandonPendingWrite();
             blocker.proceed();
           }}
@@ -796,9 +1006,17 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
             type="button"
             className="markings-save"
             disabled={!canCommit}
+            // The press leaves the caret where it is: a blur would commit the
+            // field on mouse-down, the status line beside this button would
+            // change, and the button could move out from under the pointer.
+            // The click commits the text itself (T131).
+            onMouseDown={(event) => event.preventDefault()}
             // A failed flush rejects; the status line is that failure's own
             // surface, and an unhandled rejection would drown it.
-            onClick={() => void autosave.flush().catch(() => {})}
+            onClick={() => {
+              commitDraftEntries();
+              void autosave.flush().catch(() => {});
+            }}
           >
             Save changes
           </button>
@@ -860,12 +1078,14 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
               onSeek={(marker) => {
                 // The click says which row it asked for (#220): a mark's row,
                 // even one standing on a boundary.
+                forgetTimeError(marker.id);
                 setChosenId(marker.id);
                 controller.seek(marker.time);
               }}
               onSeekMovement={(movement) => {
                 // The click says which row it asked for (#220): the band,
                 // even over a mark standing on it.
+                forgetMovementTimeError(movement.id);
                 setChosenId(movement.id);
                 controller.seek(movement.start);
               }}

@@ -7,6 +7,7 @@ import type { AuthController, AuthControllerOptions, AuthState } from './auth';
 import { createDefaultProjectsApi } from './projects/api';
 import type { ProjectsApi } from './projects/api';
 import type { SaveStatus } from './projects/autosave';
+import { ProjectsError } from './projects/errors';
 import type { ProjectSummary } from './projects/types';
 import { MARKINGS_ROUTE } from './routes';
 import { fetchYouTubeTitle } from './youtube';
@@ -14,12 +15,22 @@ import { GalleryScreen } from './ui/GalleryScreen';
 import { LandingScreen } from './ui/LandingScreen';
 import { PrivacyPolicy, TermsOfService } from './ui/Legal';
 import { MarkingsPage } from './ui/MarkingsPage';
+import type { MarkingsExit } from './ui/MarkingsPage';
 import { Navbar } from './ui/Navbar';
 import { NotWiredUpScreen } from './ui/NotWiredUpScreen';
 import { ProjectPage } from './ui/ProjectPage';
 import { PublicProjectView } from './ui/PublicProjectView';
+import { LegalLine } from './ui/UserControl';
 import { WorkspaceScreen } from './ui/WorkspaceScreen';
+import type { MutationQueueState } from './ui/WorkspaceScreen';
 import './ui/app.css';
+
+type NoticeSource = 'list-read' | 'open' | 'action';
+
+interface WorkspaceNotice {
+  source: NoticeSource;
+  message: string;
+}
 
 export interface AppProps {
   /** Test seam: overrides the audio controller. */
@@ -98,6 +109,7 @@ function WiredApp({
   authFactory = createDefaultAuthController,
 }: WiredAppProps = {}) {
   const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
+  const projectsRef = useRef<ProjectSummary[] | null>(null);
   const [status, setStatus] = useState<SaveStatus>('idle');
   /**
    * The routed page — the location is the shell's page: navigation swaps the
@@ -105,9 +117,15 @@ function WiredApp({
    * navigation token that a slow create reads before it lands.
    */
   const location = useLocation();
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<WorkspaceNotice | null>(null);
+  /** Durable alert for a Markings page write that failed after leaving (T125). */
+  const [saveFailure, setSaveFailure] = useState<{ projectId: string; message: string } | null>(
+    null,
+  );
   /** The user session — starts restoring until the first event, answer, or timeout. */
   const [authState, setAuthState] = useState<AuthState>({ kind: 'restoring' });
+  const authKindRef = useRef<AuthState['kind']>('restoring');
+  authKindRef.current = authState.kind;
   /**
    * Remembers an OAuth error return cleared before the auth client was built,
    * surviving React StrictMode's dev effect replay and test doubles that ignore
@@ -132,13 +150,19 @@ function WiredApp({
   const [creatingFromLink, setCreatingFromLink] = useState(false);
 
   /**
-   * Serializes the workspace mutations (a link create, rename, delete,
-   * visibility toggle). These are one-at-a-time user actions, and the
-   * alternative — a rename racing a fresh create or a delete racing a rename —
-   * silently reverts or hides the loser's data. (An open is instant navigation
-   * now (T45): it holds no lock.)
+   * Held while a link create runs, so a second submit cannot start another. A
+   * create waits for the actions already queued on the cards, and the cards are
+   * inert until it ends — so the two never overlap, and neither is dropped.
    */
   const workingRef = useRef(false);
+  /** FIFO mutation queue for rename, visibility, naming, and delete — survives workspace unmounts. */
+  const mutationQueueRef = useRef<MutationQueueState>({
+    tail: Promise.resolve(),
+    pending: 0,
+    sawReview: false,
+    sawError: false,
+    lastOutcome: null,
+  });
   /**
    * The session controller for the app's lifetime — created on mount,
    * destroyed on unmount. Auth state lives here in App state only: it never
@@ -149,14 +173,39 @@ function WiredApp({
   /** The server-project surface for the app's lifetime — created on mount like the auth controller. */
   const projectsApiRef = useRef<ProjectsApi | null>(null);
 
-  /** Re-reads the workspace list; a failed read surfaces as a notice, never a rejection. */
-  async function refreshProjects(): Promise<void> {
+  /** Records an action notice (or clears any notice when null). */
+  function handleActionNotice(message: string | null): void {
+    setNotice(message === null ? null : { source: 'action', message });
+  }
+
+  /** Records an open failure, or clears only a stale open failure on the next successful open. */
+  function handleOpenNotice(message: string | null): void {
+    setNotice((current) => {
+      if (message === null) {
+        return current?.source === 'open' ? null : current;
+      }
+      return { source: 'open', message };
+    });
+  }
+
+  /** Re-reads the workspace list; clears a prior list-read error on success, never an unrelated notice. */
+  async function refreshProjects(): Promise<ProjectSummary[] | null> {
     const api = projectsApiRef.current;
-    if (api === null) return;
+    if (api === null) return null;
     try {
-      setProjects(await api.listMyProjects());
-    } catch {
-      setNotice('Something went wrong reading the project list. Please reload.');
+      const next = await api.listMyProjects();
+      projectsRef.current = next;
+      setProjects(next);
+      setNotice((current) => (current?.source === 'list-read' ? null : current));
+      return next;
+    } catch (error) {
+      const message =
+        error instanceof ProjectsError &&
+        (error.code === 'not-signed-in' || error.code === 'banned')
+          ? error.message
+          : 'Something went wrong reading the project list. Please reload.';
+      setNotice({ source: 'list-read', message });
+      return null;
     }
   }
 
@@ -212,9 +261,11 @@ function WiredApp({
     }
     prevAuthKindRef.current = authState.kind;
     if (authState.kind !== 'signed-in') {
+      projectsRef.current = null;
       setProjects(null);
       setStatus('idle');
       setNotice(null);
+      setSaveFailure(null);
       return;
     }
     void refreshProjects();
@@ -258,7 +309,33 @@ function WiredApp({
    */
   function handleExitStatus(exitStatus: SaveStatus): void {
     setStatus(exitStatus);
-    if (authState.kind === 'signed-in') void refreshProjects();
+    if (authKindRef.current === 'signed-in') void refreshProjects();
+  }
+
+  /**
+   * The markings page's exit channel (T125): waits for the final write (if any)
+   * before re-reading the list, and raises a durable alert naming the project
+   * if that write failed. Signed out, neither the alert nor the list read runs.
+   */
+  function handleMarkingsExit({ projectId, projectName, failed }: MarkingsExit): void {
+    if (authKindRef.current !== 'signed-in') return;
+    if (failed) {
+      setSaveFailure({
+        projectId,
+        message: `Your last changes to "${projectName}" couldn't be saved.`,
+      });
+    }
+    void refreshProjects();
+  }
+
+  /** A later successful content save dismisses the alert for that project only (T125). */
+  function handleProjectSaved(projectId: string): void {
+    setSaveFailure((current) => (current?.projectId === projectId ? null : current));
+  }
+
+  /** A new workspace action dismisses any lingering markings save failure alert (T125). */
+  function handleDismissSaveFailure(): void {
+    setSaveFailure(null);
   }
 
   /**
@@ -277,109 +354,135 @@ function WiredApp({
       : authState;
 
   return (
-    <main>
-      <Navbar
-        railClass={railClass}
-        authState={effectiveAuthState}
-        onSignIn={handleSignIn}
-        onSignOut={handleSignOut}
-        onDeleteAccount={handleDeleteAccount}
-      />
-      <div className={`${railClass} app-page`}>
-        <Routes>
-          {/* The front door (T50): the public gallery. The api is created on
-              mount (T51's "first factory wins" rule); the null guard below is
-              the same "not ready" gate the storage-first shell had. */}
-          <Route
-            path="/"
-            element={
-              projectsApiRef.current === null ? null : (
-                <GalleryScreen api={projectsApiRef.current} />
-              )
-            }
-          />
-          {/* The owner's workspace lives at /projects (T50) — server-backed
-              now (T51): while auth is restoring, paint neither the landing nor
-              the workspace; once settled, show the signed-in workspace or the
-              anonymous landing pointing at sign-in. */}
-          <Route
-            path="/projects"
-            element={
-              authState.kind === 'restoring' ? null : authState.kind === 'signed-in' ? (
+    <>
+      <main>
+        <Navbar
+          railClass={railClass}
+          authState={effectiveAuthState}
+          onSignIn={handleSignIn}
+          onSignOut={handleSignOut}
+          onDeleteAccount={handleDeleteAccount}
+        />
+        <div className={`${railClass} app-page`}>
+          <Routes>
+            {/* The front door (T50): the public gallery. The api is created on
+                mount (T51's "first factory wins" rule); the null guard below is
+                the same "not ready" gate the storage-first shell had. */}
+            <Route
+              path="/"
+              element={
                 projectsApiRef.current === null ? null : (
-                  <WorkspaceScreen
+                  <GalleryScreen api={projectsApiRef.current} />
+                )
+              }
+            />
+            {/* The owner's workspace lives at /projects (T50) — server-backed
+                now (T51): while auth is restoring, paint neither the landing nor
+                the workspace; once settled, show the signed-in workspace or the
+                anonymous landing pointing at sign-in. */}
+            <Route
+              path="/projects"
+              element={
+                authState.kind === 'restoring' ? null : authState.kind === 'signed-in' ? (
+                  projectsApiRef.current === null ? null : (
+                    <WorkspaceScreen
+                      projectsApi={projectsApiRef.current}
+                      projects={projects}
+                      projectsRef={projectsRef}
+                      status={status}
+                      notice={notice?.message ?? null}
+                      saveAlert={saveFailure?.message ?? null}
+                      onStatus={setStatus}
+                      onNotice={handleActionNotice}
+                      onDismissSaveFailure={handleDismissSaveFailure}
+                      refreshProjects={refreshProjects}
+                      fetchTitle={fetchTitle}
+                      getNavigateToken={() => navigateTokenRef.current}
+                      workingRef={workingRef}
+                      mutationQueueRef={mutationQueueRef}
+                      linkError={linkError}
+                      onLinkError={setLinkError}
+                      creatingFromLink={creatingFromLink}
+                      onCreatingFromLink={setCreatingFromLink}
+                    />
+                  )
+                ) : (
+                  <LandingScreen onSignIn={handleSignIn} notice={notice?.message ?? null} />
+                )
+              }
+            />
+            {/* The legal documents as their own addresses (T85), so Privacy and
+                Terms can be linked and bookmarked rather than found inside a
+                reference page. */}
+            <Route path="/privacy" element={<PrivacyPolicy />} />
+            <Route path="/terms" element={<TermsOfService />} />
+            <Route
+              path="/projects/:id"
+              element={
+                projectsApiRef.current === null ? null : (
+                  <ProjectPage
                     projectsApi={projectsApiRef.current}
-                    projects={projects}
-                    status={status}
-                    notice={notice}
-                    onStatus={setStatus}
-                    onNotice={setNotice}
-                    refreshProjects={refreshProjects}
-                    fetchTitle={fetchTitle}
-                    getNavigateToken={() => navigateTokenRef.current}
-                    workingRef={workingRef}
-                    linkError={linkError}
-                    onLinkError={setLinkError}
-                    creatingFromLink={creatingFromLink}
-                    onCreatingFromLink={setCreatingFromLink}
+                    controllerFactory={controllerFactory}
+                    onExitStatus={handleExitStatus}
+                    onNotice={handleOpenNotice}
+                    authState={authState}
+                    onSignIn={handleSignIn}
                   />
                 )
-              ) : (
-                <LandingScreen onSignIn={handleSignIn} notice={notice} />
-              )
-            }
-          />
-          {/* The legal documents as their own addresses (T85), so Privacy and
-              Terms can be linked and bookmarked rather than found inside a
-              reference page. */}
-          <Route path="/privacy" element={<PrivacyPolicy />} />
-          <Route path="/terms" element={<TermsOfService />} />
-          <Route
-            path="/projects/:id"
-            element={
-              projectsApiRef.current === null ? null : (
-                <ProjectPage
-                  projectsApi={projectsApiRef.current}
-                  controllerFactory={controllerFactory}
-                  onExitStatus={handleExitStatus}
-                  onNotice={setNotice}
-                />
-              )
-            }
-          />
-          {/* Where a project's markings are authored (T55, ADR-0007) — the
-              markers panel's quiet way through, on the project's owner's own
-              URL. It reads the project through the same owner-scoped read the
-              project page uses; the server refuses it to anyone else. */}
-          <Route
-            path={MARKINGS_ROUTE}
-            element={
-              projectsApiRef.current === null ? null : (
-                <MarkingsPage
-                  projectsApi={projectsApiRef.current}
-                  controllerFactory={controllerFactory}
-                  onNotice={setNotice}
-                />
-              )
-            }
-          />
-          {/* The read-only view over a published public project (T50). */}
-          <Route
-            path="/gallery/:id"
-            element={
-              projectsApiRef.current === null ? null : (
-                <PublicProjectView
-                  api={projectsApiRef.current}
-                  controllerFactory={controllerFactory}
-                />
-              )
-            }
-          />
-          {/* A URL nobody recognises lands on the front door, the gallery (T44). */}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </div>
-    </main>
+              }
+            />
+            {/* Where a project's markings are authored (T55, ADR-0007) — the
+                markers panel's quiet way through, on the project's owner's own
+                URL. Like the project page, it checks ownership against the
+                projects client's session (T124): anyone else opening a published
+                project is sent to `/gallery/:id` without opening an editor. */}
+            <Route
+              path={MARKINGS_ROUTE}
+              element={
+                projectsApiRef.current === null ? null : (
+                  <MarkingsPage
+                    projectsApi={projectsApiRef.current}
+                    controllerFactory={controllerFactory}
+                    onExit={handleMarkingsExit}
+                    onSaved={handleProjectSaved}
+                    onNotice={handleOpenNotice}
+                    authState={authState}
+                    onSignIn={handleSignIn}
+                  />
+                )
+              }
+            />
+            {/* The read-only view over a published public project (T50). */}
+            <Route
+              path="/gallery/:id"
+              element={
+                projectsApiRef.current === null ? null : (
+                  <PublicProjectView
+                    api={projectsApiRef.current}
+                    controllerFactory={controllerFactory}
+                  />
+                )
+              }
+            />
+            {/* A URL nobody recognises lands on the front door, the gallery (T44). */}
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </div>
+      </main>
+      {/* Privacy and Terms for a rail too narrow to hold them in the navbar
+          (T134). Only once the visitor is known to be anonymous: signed in,
+          they are in the account menu, and while the session is still being
+          restored neither place is drawn yet. */}
+      {authState.kind === 'anonymous' && (
+        <footer className="app-footer">
+          <div className={`${railClass} app-footer-inner`}>
+            <div className="app-footer-legal">
+              <LegalLine />
+            </div>
+          </div>
+        </footer>
+      )}
+    </>
   );
 }
 

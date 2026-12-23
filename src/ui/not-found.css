@@ -22,6 +22,36 @@
   color: var(--ink-2);
 }
 
+.not-found-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.not-found-sign-in {
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--pencil);
+  border-radius: 0;
+  background: var(--pencil);
+  font: 600 13px/1 var(--sans);
+  color: var(--paper);
+  cursor: pointer;
+}
+
+.not-found-sign-in:hover,
+.not-found-sign-in:focus-visible {
+  border-color: var(--ink);
+  background: var(--ink);
+}
+
+.not-found-sign-in:focus-visible {
+  outline: 2px solid var(--pencil);
+  outline-offset: 2px;
+}
+
 .not-found-back {
   display: inline-flex;
   align-items: center;

@@ -22,3 +22,8 @@ export const MARKINGS_ROUTE = '/projects/:id/markings';
 export function markingsPath(projectId: string): string {
   return `/projects/${projectId}/markings`;
 }
+
+/** The read-only view's address for one published project. */
+export function galleryPath(projectId: string): string {
+  return `/gallery/${projectId}`;
+}

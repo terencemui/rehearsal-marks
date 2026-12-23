@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { filterProjects, NAMINGS } from '../projects';
 import type { Naming } from '../projects';
-import type { ProjectSummary, PublicationStatus } from '../projects/types';
+import type { ProjectSummary, ProjectVisibility, PublicationStatus } from '../projects/types';
 import { countLabel, formatUpdatedAt, validateProjectName } from '../projects/summary';
 import { formatRulerTime } from '../playback/ruler';
 import type { SaveStatus } from '../projects/autosave';
@@ -80,6 +80,8 @@ export interface ProjectsScreenProps {
   busy?: boolean;
   /** A transient failure the user must see (e.g. a project that won't open). */
   notice?: string | null;
+  /** Durable alert for a Markings page write that failed after leaving (T125). */
+  saveAlert?: string | null;
   /**
    * The navbar's workspace-scoped search (T112) — a project's own name or its
    * recording's title, the same two fields the gallery matches. Filters the
@@ -104,8 +106,8 @@ export interface ProjectsScreenProps {
   /** Commits a validated, trimmed name; the caller persists and refreshes. */
   onRename: (id: string, name: string) => void;
   onDelete: (id: string) => void;
-  /** Flips a project's public/private visibility; the caller persists and refreshes. */
-  onToggleVisibility: (id: string) => void;
+  /** Sets a project's public/private visibility; the caller persists and refreshes. */
+  onSetVisibility: (id: string, visibility: ProjectVisibility) => void;
   /**
    * Sets how the project names its marks (T72); the caller persists and
    * refreshes. It is the project's own setting, not the viewer's, so it is
@@ -133,13 +135,14 @@ export function ProjectsScreen({
   status,
   busy = false,
   notice = null,
+  saveAlert = null,
   query = '',
   createControl,
   onOpen,
   onOpenMarkings,
   onRename,
   onDelete,
-  onToggleVisibility,
+  onSetVisibility,
   onSetNaming,
 }: ProjectsScreenProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -208,6 +211,11 @@ export function ProjectsScreen({
       {notice !== null && (
         <p role="alert" className="workspace-notice">
           {notice}
+        </p>
+      )}
+      {saveAlert !== null && (
+        <p role="alert" className="workspace-notice">
+          {saveAlert}
         </p>
       )}
       {projects === null ? null : projects.length === 0 ? (
@@ -314,6 +322,7 @@ export function ProjectsScreen({
                           className="workspace-rename-input"
                           aria-label="Project name"
                           defaultValue={project.name}
+                          disabled={busy}
                           autoFocus
                           onKeyDown={(event) => {
                             if (event.key === 'Enter')
@@ -332,6 +341,7 @@ export function ProjectsScreen({
                         <button
                           type="button"
                           className="workspace-action"
+                          disabled={busy}
                           onClick={() => beginRename(project.id)}
                         >
                           Rename
@@ -342,7 +352,9 @@ export function ProjectsScreen({
                         className="workspace-action"
                         disabled={busy}
                         title={view.toggleTitle}
-                        onClick={() => onToggleVisibility(project.id)}
+                        onClick={() =>
+                          onSetVisibility(project.id, view.isPublic ? 'private' : 'public')
+                        }
                       >
                         {view.toggleLabel}
                       </button>
@@ -371,6 +383,7 @@ export function ProjectsScreen({
                           <button
                             type="button"
                             className="workspace-action"
+                            disabled={busy}
                             onClick={() => setConfirmingId(null)}
                           >
                             Cancel
@@ -378,6 +391,7 @@ export function ProjectsScreen({
                           <button
                             type="button"
                             className="workspace-action workspace-confirm-delete"
+                            disabled={busy}
                             onClick={() => {
                               setConfirmingId(null);
                               onDelete(project.id);
@@ -390,6 +404,7 @@ export function ProjectsScreen({
                         <button
                           type="button"
                           className="workspace-action"
+                          disabled={busy}
                           onClick={() => {
                             setEditingId(null);
                             setConfirmingId(project.id);
