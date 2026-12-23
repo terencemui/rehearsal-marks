@@ -201,3 +201,85 @@ describe('createSupabaseProjectsApi writes', () => {
     });
   });
 });
+
+describe('createSupabaseProjectsApi.getProject', () => {
+  const projectId = 'a5cff0b4-0000-4000-8000-000000000001';
+
+  it('returns missing without making a request when id is not a UUID', async () => {
+    const signedIn = setupAdapter(() => jsonResponse([projectRow()]), 'user-a');
+    expect(await signedIn.api.getProject('not-a-uuid')).toEqual({ kind: 'missing' });
+    expect(signedIn.requests).toHaveLength(0);
+
+    const anonymous = setupAdapter(() => jsonResponse([projectRow()]), null);
+    expect(await anonymous.api.getProject('not-a-uuid')).toEqual({ kind: 'missing' });
+    expect(anonymous.requests).toHaveLength(0);
+  });
+
+  it('returns owned with the parsed project when the session User owns the row', async () => {
+    const { api, requests } = setupAdapter(
+      () => jsonResponse([projectRow({ id: projectId, owner_id: 'user-a' })]),
+      'user-a',
+    );
+
+    const result = await api.getProject(projectId);
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0].method).toBe('GET');
+    expect(requests[0].url.searchParams.get('id')).toBe(`eq.${projectId}`);
+    expect(result.kind).toBe('owned');
+    if (result.kind === 'owned') {
+      expect(result.project.id).toBe(projectId);
+      expect(result.project.name).toBe('Brahms Op. 118 No. 2');
+    }
+  });
+
+  it('returns not-owned when a signed-in caller reads another User’s published row', async () => {
+    const { api, requests } = setupAdapter(
+      () => jsonResponse([projectRow({ id: projectId, owner_id: 'user-a' })]),
+      'user-b',
+    );
+
+    const result = await api.getProject(projectId);
+
+    expect(requests).toHaveLength(1);
+    expect(result).toEqual({ kind: 'not-owned' });
+  });
+
+  it('returns missing when no row is visible to the signed-in caller', async () => {
+    const { api, requests } = setupAdapter(() => jsonResponse([]), 'user-a');
+
+    expect(await api.getProject(projectId)).toEqual({ kind: 'missing' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('selects named public columns rather than * when there is no session', async () => {
+    const { api, requests } = setupAdapter(() => jsonResponse([{ id: projectId }]), null);
+
+    const result = await api.getProject(projectId);
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0].method).toBe('GET');
+    expect(requests[0].url.searchParams.get('id')).toBe(`eq.${projectId}`);
+    const select = requests[0].url.searchParams.get('select') ?? '';
+    expect(select).not.toBe('*');
+    expect(select).not.toContain('*');
+    expect(select).not.toContain('owner_id');
+    expect(select).toContain('id');
+    expect(result).toEqual({ kind: 'not-owned' });
+  });
+
+  it('returns missing without a session when no published row exists', async () => {
+    const { api, requests } = setupAdapter(() => jsonResponse([]), null);
+
+    expect(await api.getProject(projectId)).toEqual({ kind: 'missing' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('translates PostgREST read failures into ProjectsError', async () => {
+    const { api } = setupAdapter(() => jsonResponse({ message: 'down', code: '500' }, 500), 'user-a');
+
+    await expect(api.getProject(projectId)).rejects.toSatisfy(
+      (err: unknown) => err instanceof ProjectsError && err.code === 'fetch-failed',
+    );
+  });
+});

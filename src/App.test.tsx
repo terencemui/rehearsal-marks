@@ -560,7 +560,8 @@ describe('App Projects workspace', () => {
     });
     vi.mocked(api.getProject).mockImplementation(async (id) => {
       await pendingGet;
-      return api.get(id) ?? null;
+      const project = api.get(id);
+      return project ? { kind: 'owned', project } : { kind: 'missing' };
     });
     const { auth } = renderApp({ api, controller });
     await signIn(user, auth);
@@ -2198,7 +2199,8 @@ describe('App route-as-session project page (T45)', () => {
       // Only the revisit of the real project is held open — the first read
       // (the missing id) and any other reads run straight through.
       if (id === 'p1' && reads > 1) await pendingGet;
-      return api.get(id) ?? null;
+      const project = api.get(id);
+      return project ? { kind: 'owned', project } : { kind: 'missing' };
     });
     const controller = mockController({
       load: vi.fn(async () => ({ duration: 372 })),
@@ -2595,5 +2597,242 @@ describe('Sign-in restore, list loading, and OAuth error return (T123)', () => {
     expect(window.location.hash).toBe('');
     expect(await screen.findByRole('button', { name: OWNER.name })).toBeInTheDocument();
     expect(await screen.findByRole('alert')).toHaveTextContent(/didn't work/i);
+  });
+});
+
+describe('Owner-only project pages and non-owner redirect (T124)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+  const OTHER_USER = { id: 'u2', name: 'Ben Violinist', email: 'ben@example.com' };
+
+  it('replaces /projects/:id with /gallery/:id for a signed-out visitor on a published project', async () => {
+    const api = fakeProjectsApi(null);
+    api.seed(
+      serverProject({
+        id: 'pub-1',
+        name: 'Brahms Op. 118 No. 2',
+        duration: 0,
+        visibility: 'public',
+        publicationStatus: 'published',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo, go } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(null),
+      initialEntry: '/',
+    });
+    expect(await screen.findByRole('heading', { name: 'Gallery' })).toBeInTheDocument();
+
+    await navigateTo('/projects/pub-1');
+
+    expect(await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(currentPath()).toBe('/gallery/pub-1');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /markings/i })).not.toBeInTheDocument();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    // Only PublicProjectView built a session — ProjectPage never opened one.
+    expect(controller.load).toHaveBeenCalledTimes(1);
+
+    // The owner URL was replaced in history, so Back returns to the gallery.
+    await go(-1);
+    expect(currentPath()).toBe('/');
+  });
+
+  it('replaces /projects/:id with /gallery/:id for another signed-in User on a published project', async () => {
+    const api = fakeProjectsApi(OTHER_USER.id);
+    api.seed(
+      serverProject({
+        id: 'pub-1',
+        name: 'Brahms Op. 118 No. 2',
+        duration: 0,
+        visibility: 'public',
+        publicationStatus: 'published',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo, go } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OTHER_USER),
+      initialEntry: '/',
+    });
+    expect(await screen.findByRole('heading', { name: 'Gallery' })).toBeInTheDocument();
+
+    await navigateTo('/projects/pub-1');
+
+    expect(await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(currentPath()).toBe('/gallery/pub-1');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /markings/i })).not.toBeInTheDocument();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(controller.load).toHaveBeenCalledTimes(1);
+
+    await go(-1);
+    expect(currentPath()).toBe('/');
+  });
+
+  it.each([
+    { visibility: 'private' as const, publicationStatus: 'pending' as const },
+    { visibility: 'public' as const, publicationStatus: 'pending' as const },
+    { visibility: 'public' as const, publicationStatus: 'published' as const },
+    { visibility: 'public' as const, publicationStatus: 'rejected' as const },
+  ])(
+    'opens /projects/:id for its owner when $visibility / $publicationStatus',
+    async ({ visibility, publicationStatus }) => {
+      const api = fakeProjectsApi(OWNER.id);
+      api.seed(
+        serverProject({
+          id: 'own-1',
+          name: 'My Score',
+          visibility,
+          publicationStatus,
+        }),
+        OWNER.id,
+      );
+      const controller = mockController({ load: vi.fn(async () => ({ duration: 123.456 })) });
+      const { currentPath } = renderApp({
+        api,
+        controller,
+        auth: mockAuth(OWNER),
+        initialEntry: '/projects/own-1',
+      });
+
+      expect(await screen.findByRole('heading', { name: 'My Score' })).toBeInTheDocument();
+      await waitForPlayerSettled();
+      expect(currentPath()).toBe('/projects/own-1');
+      expect(screen.getByRole('link', { name: /markings/i })).toHaveAttribute(
+        'href',
+        '/projects/own-1/markings',
+      );
+    },
+  );
+
+  it('offers sign-in for a signed-out visitor at a private project, hides both messages while restoring, and opens once the owner signs in', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(null);
+    api.seed(
+      serverProject({
+        id: 'priv-1',
+        name: 'Private Score',
+        visibility: 'private',
+        publicationStatus: 'pending',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 123.456 })) });
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ api, controller, auth, initialEntry: '/projects/priv-1' });
+
+    // Wait for the missing read to settle while auth is still restoring:
+    // neither not-found wording is painted until restore finishes.
+    await waitFor(() => expect(api.getProject).toHaveBeenCalledWith('priv-1'));
+    expect(
+      screen.queryByRole('heading', { name: 'This project could not be found' }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Sign in with Google' })).not.toBeInTheDocument();
+
+    // Restore finishes anonymous: the not-found page says it may be private and
+    // offers Sign in with Google.
+    act(() => auth.backend.resolveRestore(null));
+    expect(
+      await screen.findByRole('heading', { name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/may be private/i)).toBeInTheDocument();
+    const signInButton = screen.getByRole('button', { name: 'Sign in with Google' });
+    await user.click(signInButton);
+    expect(auth.backend.signInWithGoogle).toHaveBeenCalledTimes(1);
+
+    // Signing in as the owner triggers a re-read and opens the project.
+    api.setCurrentUser(OWNER.id);
+    act(() => auth.backend.setUser(OWNER));
+    expect(await screen.findByRole('heading', { name: 'Private Score' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+  });
+
+  it('uses the signed-in not-found wording without Sign in with Google when signed in as another User', async () => {
+    const api = fakeProjectsApi(OTHER_USER.id);
+    api.seed(
+      serverProject({
+        id: 'priv-1',
+        name: 'Private Score',
+        visibility: 'private',
+        publicationStatus: 'pending',
+      }),
+      OWNER.id,
+    );
+    renderApp({ api, auth: mockAuth(OTHER_USER), initialEntry: '/projects/priv-1' });
+
+    expect(
+      await screen.findByRole('heading', { name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('It may have been deleted, or the link may be out of date.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Sign in with Google' })).not.toBeInTheDocument();
+  });
+
+  it('shows the not-found page for /projects/not-a-uuid', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    renderApp({ api, auth: mockAuth(OWNER), initialEntry: '/projects/not-a-uuid' });
+
+    expect(
+      await screen.findByRole('heading', { name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps an open project page in place when the session ends', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({ id: 'own-1', name: 'My Score', visibility: 'private' }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 123.456 })) });
+    const auth = mockAuth(OWNER);
+    renderApp({ api, controller, auth, initialEntry: '/projects/own-1' });
+
+    expect(await screen.findByRole('heading', { name: 'My Score' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(api.getProject).toHaveBeenCalledTimes(1);
+
+    // Session ends while the owner is on the page: nothing tears down or re-reads.
+    api.setCurrentUser(null);
+    act(() => auth.backend.setUser(null));
+
+    expect(screen.getByRole('heading', { name: 'My Score' })).toBeInTheDocument();
+    expect(controller.destroy).not.toHaveBeenCalled();
+    expect(api.getProject).toHaveBeenCalledTimes(1);
+  });
+
+  it('decides ownership from the projects client’s session even when the shell’s auth state is stale', async () => {
+    // The shell still believes OWNER is signed in, while the projects client
+    // holds another User's session: the non-owner redirect still wins.
+    const api = fakeProjectsApi(OTHER_USER.id);
+    api.seed(
+      serverProject({
+        id: 'pub-1',
+        name: 'Brahms Op. 118 No. 2',
+        visibility: 'public',
+        publicationStatus: 'published',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 123.456 })) });
+    const { currentPath } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OWNER),
+      initialEntry: '/projects/pub-1',
+    });
+
+    expect(await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(currentPath()).toBe('/gallery/pub-1');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(controller.load).toHaveBeenCalledTimes(1);
   });
 });

@@ -4405,6 +4405,200 @@ describe('times past the end of the recording are refused, and existing ones can
   });
 });
 
+describe('Owner-only markings page and non-owner redirect (T124)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+  const OTHER_USER = { id: 'u2', name: 'Ben Violinist', email: 'ben@example.com' };
+
+  it('replaces /projects/:id/markings with /gallery/:id for a signed-out visitor on a published project', async () => {
+    const api = fakeProjectsApi(null);
+    api.seed(
+      project({
+        id: 'pub-1',
+        duration: 0,
+        visibility: 'public',
+        publicationStatus: 'published',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo, go } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(null),
+      initialEntry: '/',
+    });
+    expect(await screen.findByRole('heading', { name: 'Gallery' })).toBeInTheDocument();
+
+    await navigateTo('/projects/pub-1/markings');
+
+    expect(
+      await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' }),
+    ).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(currentPath()).toBe('/gallery/pub-1');
+    expect(screen.queryByRole('button', { name: 'Add marker' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Delete marker/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    // Only PublicProjectView built a session — MarkingsPage never opened one.
+    expect(controller.load).toHaveBeenCalledTimes(1);
+
+    await go(-1);
+    expect(currentPath()).toBe('/');
+  });
+
+  it('replaces /projects/:id/markings with /gallery/:id for another signed-in User on a published project', async () => {
+    const api = fakeProjectsApi(OTHER_USER.id);
+    api.seed(
+      project({
+        id: 'pub-1',
+        duration: 0,
+        visibility: 'public',
+        publicationStatus: 'published',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo, go } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OTHER_USER),
+      initialEntry: '/',
+    });
+    expect(await screen.findByRole('heading', { name: 'Gallery' })).toBeInTheDocument();
+
+    await navigateTo('/projects/pub-1/markings');
+
+    expect(
+      await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' }),
+    ).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(currentPath()).toBe('/gallery/pub-1');
+    expect(screen.queryByRole('button', { name: 'Add marker' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(controller.load).toHaveBeenCalledTimes(1);
+
+    await go(-1);
+    expect(currentPath()).toBe('/');
+  });
+
+  it.each([
+    { visibility: 'private' as const, publicationStatus: 'pending' as const },
+    { visibility: 'public' as const, publicationStatus: 'pending' as const },
+    { visibility: 'public' as const, publicationStatus: 'published' as const },
+    { visibility: 'public' as const, publicationStatus: 'rejected' as const },
+  ])(
+    'opens /projects/:id/markings for its owner when $visibility / $publicationStatus',
+    async ({ visibility, publicationStatus }) => {
+      const api = fakeProjectsApi(OWNER.id);
+      api.seed(project({ id: 'own-1', visibility, publicationStatus }), OWNER.id);
+      const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+      const { currentPath } = renderApp({
+        api,
+        controller,
+        auth: mockAuth(OWNER),
+        initialEntry: '/projects/own-1/markings',
+      });
+
+      expect(
+        await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' }),
+      ).toBeInTheDocument();
+      await waitForPlayerSettled();
+      expect(currentPath()).toBe('/projects/own-1/markings');
+      expect(screen.getByRole('button', { name: 'Add marker' })).toBeInTheDocument();
+    },
+  );
+
+  it('offers sign-in for a signed-out visitor at a private project’s markings URL, hides both messages while restoring, and opens once the owner signs in', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(null);
+    api.seed(
+      project({
+        id: 'priv-1',
+        name: 'Private Markings',
+        visibility: 'private',
+        publicationStatus: 'pending',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ api, controller, auth, initialEntry: '/projects/priv-1/markings' });
+
+    await waitFor(() => expect(api.getProject).toHaveBeenCalledWith('priv-1'));
+    expect(
+      screen.queryByRole('heading', { name: 'This project could not be found' }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Sign in with Google' })).not.toBeInTheDocument();
+
+    act(() => auth.backend.resolveRestore(null));
+    expect(
+      await screen.findByRole('heading', { name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/may be private/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Sign in with Google' }));
+    expect(auth.backend.signInWithGoogle).toHaveBeenCalledTimes(1);
+
+    api.setCurrentUser(OWNER.id);
+    act(() => auth.backend.setUser(OWNER));
+    expect(await screen.findByRole('heading', { name: 'Private Markings' })).toBeInTheDocument();
+    await waitForPlayerSettled();
+    expect(screen.getByRole('button', { name: 'Add marker' })).toBeInTheDocument();
+  });
+
+  it('shows the not-found page for /projects/not-a-uuid/markings', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    renderApp({ api, auth: mockAuth(OWNER), initialEntry: '/projects/not-a-uuid/markings' });
+
+    expect(
+      await screen.findByRole('heading', { name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+  });
+
+  it('leaves the open editor and its unsaved work in place when the session ends mid-edit', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    // Published public project uses manual save so the placed marker stays
+    // unsaved on screen until committed.
+    api.seed(
+      project({
+        id: 'own-1',
+        markers: [],
+        visibility: 'public',
+        publicationStatus: 'published',
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const auth = mockAuth(OWNER);
+    const { container } = renderApp({
+      api,
+      controller,
+      auth,
+      initialEntry: '/projects/own-1/markings',
+    });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ duration: 372 }));
+    act(() => controller.seek(15));
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    expect(rowTimes(container)).toEqual(['00:15.000']);
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+
+    // Session ends while the owner has unsaved edits on screen.
+    api.setCurrentUser(null);
+    act(() => auth.backend.setUser(null));
+
+    expect(screen.getByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeInTheDocument();
+    expect(rowTimes(container)).toEqual(['00:15.000']);
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+    expect(controller.destroy).not.toHaveBeenCalled();
+    expect(api.getProject).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('a correction made while the recording plays is applied or explained (T131)', () => {
   it('shows a refused marker time alert once on its own row after playback passes another mark', async () => {
     const user = userEvent.setup();

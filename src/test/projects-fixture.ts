@@ -2,7 +2,13 @@ import { vi } from 'vitest';
 import { ProjectsError } from '../projects/errors';
 import type { ProjectsApi, PublicProject, PublicProjectSummary } from '../projects/api';
 import { summarizeProject } from '../projects/types';
-import type { ProjectSummary, ProjectUpdate, ProjectValues, ServerProject } from '../projects/types';
+import type {
+  ProjectRead,
+  ProjectSummary,
+  ProjectUpdate,
+  ProjectValues,
+  ServerProject,
+} from '../projects/types';
 import type { ProjectVisibility, PublicationStatus } from '../projects/types';
 import type { Naming } from '../projects';
 
@@ -23,8 +29,10 @@ export const DEFAULT_OWNER = 'u1';
  * Each seeded project has an owner (`DEFAULT_OWNER` unless specified), and the
  * fake holds a current User (`DEFAULT_OWNER` by default, `null` for anonymous):
  * - `listMyProjects` returns only the current User's own projects.
- * - `getProject` follows the RLS read policy: the current User's own rows in
- *   every status and visibility, plus any owner's published public rows.
+ * - `getProject` follows the RLS read policy and reports ownership from
+ *   `currentUser`: `owned` for the current User's own rows in every status and
+ *   visibility, `not-owned` for another owner's published public rows (or
+ *   while anonymous), and `missing` otherwise.
  * - Writes (`saveProject`, `setVisibility`, `setNaming`, `deleteProject`)
  *   refuse missing rows and another User's rows with `not-found`.
  * - The anonymous reads (the gallery, the peek, the read-only view) read
@@ -138,12 +146,15 @@ export function fakeProjectsApi(initialUser: string | null = DEFAULT_OWNER): Fak
       return newestFirst([...projects.values()].filter((p) => owners.get(p.id) === userId));
     }),
 
-    getProject: vi.fn(async (id: string): Promise<ServerProject | null> => {
+    getProject: vi.fn(async (id: string): Promise<ProjectRead> => {
       throwIfFailing('getProject');
       const project = projects.get(id);
-      if (project === undefined) return null;
-      if (owners.get(id) === currentUser || isPublishedPublic(project)) return project;
-      return null;
+      if (project === undefined) return { kind: 'missing' };
+      if (currentUser !== null && owners.get(id) === currentUser) {
+        return { kind: 'owned', project };
+      }
+      if (isPublishedPublic(project)) return { kind: 'not-owned' };
+      return { kind: 'missing' };
     }),
 
     createProject: vi.fn(async (values: ProjectValues): Promise<ServerProject> => {
