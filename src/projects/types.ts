@@ -120,9 +120,12 @@ export interface ProjectValues {
  * Ownership and review status are never client-settable at all. `duration` is
  * the one exception to "recording identity is fixed at creation", and it is
  * always written on its own as `{ duration }` (never alongside content) by a
- * best-effort correction when the embed's measured length differs slightly from
- * the stored one or fills a bare project's 0 (see T122 and the
- * duration-persistence migration).
+ * best-effort correction when the embed's measured length fills a bare
+ * project's 0 or differs from the stored one by at most 2 seconds (see T122
+ * and T143). The database bounds `duration` to 0–86,400 seconds (24 hours),
+ * exempts only those corrections from review and from moving `updated_at`, and
+ * treats any larger change — or a correction combined with a content edit — as
+ * a content edit.
  */
 export interface ProjectUpdate {
   name?: string;
