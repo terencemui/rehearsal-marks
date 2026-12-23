@@ -178,7 +178,7 @@ export function Navbar({
         <h1 className="app-name">
           <Link to="/" className="app-name-link">
             <span className="app-mark" aria-hidden="true">R</span>
-            Rehearsal Marks
+            <span className="app-name-text">Rehearsal Marks</span>
           </Link>
         </h1>
         <form

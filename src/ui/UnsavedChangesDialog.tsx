@@ -39,6 +39,14 @@ const FOCUSABLE = 'button, [href], input, select, textarea, [tabindex]:not([tabi
  */
 export function UnsavedChangesDialog({ onDiscard, onStay }: UnsavedChangesDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  /** What had the focus when the question was asked — where Stay returns it. */
+  const askedFromRef = useRef(document.activeElement);
+
+  function stay(): void {
+    const askedFrom = askedFromRef.current;
+    if (askedFrom instanceof HTMLElement && askedFrom.isConnected) askedFrom.focus();
+    onStay();
+  }
 
   useEffect(() => {
     // At the document, not the dialog: the trap has to catch a Tab that has
@@ -79,7 +87,7 @@ export function UnsavedChangesDialog({ onDiscard, onStay }: UnsavedChangesDialog
           You have unsaved changes to this project’s markings. Leaving now discards them.
         </p>
         <div className="unsaved-dialog-actions">
-          <button type="button" className="unsaved-dialog-stay" autoFocus onClick={onStay}>
+          <button type="button" className="unsaved-dialog-stay" autoFocus onClick={stay}>
             Stay
           </button>
           <button type="button" className="unsaved-dialog-discard" onClick={onDiscard}>

@@ -30,9 +30,10 @@ export type SaveMode = 'auto' | 'manual';
 
 /**
  * Debounced autosave over one server project: every mutation is applied to
- * the in-memory record immediately and written ~500ms after the last one.
- * Writes that overlap a mutation re-save the newer state; a failed write
- * parks the controller in `error` until the next mutation retries. The
+ * the in-memory record immediately and written ~500ms after the last one. At
+ * most one write is in flight at a time: a mutation during a save re-saves the
+ * newer state once the in-flight write settles; a failed write parks the
+ * controller in `error` until the next mutation or a Retry (`flush`). The
  * server, not this controller, owns the project's `updated_at` stamp, so a
  * mutation never rewrites it locally.
  */
@@ -57,15 +58,18 @@ export interface Autosave {
   /** The failure behind an `error` status, if any. */
   error(): Error | null;
   /**
-   * Cancels the debounce and writes everything pending now. Resolves once
-   * the record is settled, rejects with the failure if the write fails.
+   * Cancels the debounce, waits for any save already in flight, and writes
+   * everything still pending. Concurrent callers share the work and see the
+   * same outcome: resolves once the newest state is confirmed, rejects if that
+   * write fails.
    */
   flush(): Promise<void>;
   /**
-   * Drops the pending write: the next `flush` writes nothing. The owner chose
-   * to leave the work behind (T83), so the teardown's safety-net retry must
-   * not land it anyway. The record itself is untouched — its caller navigates
-   * away from it.
+   * Drops every pending edit made so far: neither an in-flight write
+   * completing nor a later `flush` will write them. An edit made afterwards is
+   * a new edit and saves normally. The owner chose to leave the work behind
+   * (T83), so the teardown's safety-net retry must not land it anyway. The
+   * record itself is untouched — its caller navigates away from it.
    */
   abandonPendingWrite(): void;
   /** Cancels the pending debounce and stops notifying; in-flight writes finish. */
@@ -91,6 +95,10 @@ export interface AutosaveOptions {
   mode?: SaveMode;
 }
 
+type SaveOutcome =
+  | { kind: 'saved'; version: number }
+  | { kind: 'failed'; version: number; error: Error };
+
 export function createAutosave(
   initial: ServerProject,
   { save, debounceMs = 500, mode = 'auto' }: AutosaveOptions,
@@ -98,6 +106,13 @@ export function createAutosave(
   let current = initial;
   let currentVersion = 0;
   let savedVersion = 0;
+  /**
+   * The highest version the owner explicitly discarded via `abandonPendingWrite`.
+   * Kept separate from `savedVersion` so an in-flight save completing after a
+   * discard still records what the server actually holds without lowering the
+   * discard watermark or causing discarded edits to be written.
+   */
+  let abandonedVersion = 0;
   /** The projection the server last confirmed holding — the skip's comparison. */
   let lastSavedProjection = persistedProjection(initial);
   /**
@@ -111,7 +126,29 @@ export function createAutosave(
   let status: SaveStatus = 'idle';
   let lastError: Error | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Whether a debounced save's timer elapsed while another save was already in
+   * flight, so a single follow-up write for the latest state runs once it settles.
+   */
+  let autoSaveQueued = false;
+  /** The single save currently in flight, if any. */
+  let inFlight: Promise<SaveOutcome> | null = null;
+  /** The shared flush currently running, so concurrent callers see one outcome. */
+  let activeFlush: Promise<void> | null = null;
   const listeners = new Set<(status: SaveStatus) => void>();
+
+  function hasPendingWork(): boolean {
+    return currentVersion > Math.max(savedVersion, abandonedVersion);
+  }
+
+  function isSuperseded(version: number): boolean {
+    return version < currentVersion || version <= abandonedVersion;
+  }
+
+  function settledStatus(): SaveStatus {
+    if (savedVersion === 0) return 'idle';
+    return returnsToReview(loadedReview, lastSavedReview) ? 'saved-review' : 'saved';
+  }
 
   function setStatus(next: SaveStatus): void {
     if (next === status) return;
@@ -124,50 +161,83 @@ export function createAutosave(
     // owner's commit, so there is no window of time after which the server is
     // written to. `flush` is the only path to a write.
     if (mode === 'manual') return;
-    if (timer !== undefined) clearTimeout(timer);
+    clearPendingTimer();
     timer = setTimeout(() => {
       timer = undefined;
-      // The timer path retries on success only: a failed write stays failed
-      // until the next mutation, so a failing store is never hammered.
-      void performSave()
-        .then(() => {
-          if (currentVersion > savedVersion) schedule();
-        })
-        .catch(() => {});
+      if (inFlight !== null) {
+        autoSaveQueued = true;
+        return;
+      }
+      if (!hasPendingWork()) return;
+      // A failed write never re-schedules on its own — it waits for the next
+      // mutation or an explicit Retry (`flush`), so a failing store is never
+      // hammered.
+      void startSave();
     }, debounceMs);
   }
 
   function clearPendingTimer(): void {
+    autoSaveQueued = false;
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
     }
   }
 
-  /** Writes the current record once; never schedules, never swallows errors. */
-  async function performSave(): Promise<void> {
+  function startSave(): Promise<SaveOutcome> {
+    let resolveAttempt!: (outcome: SaveOutcome) => void;
+    const attempt = new Promise<SaveOutcome>((resolve) => {
+      resolveAttempt = resolve;
+    });
+    inFlight = attempt;
+    void performSave(attempt, resolveAttempt);
+    return attempt;
+  }
+
+  /** Writes the current record once; never overlaps another write. */
+  async function performSave(
+    attempt: Promise<SaveOutcome>,
+    resolveAttempt: (outcome: SaveOutcome) => void,
+  ): Promise<void> {
     const version = currentVersion;
+    const record = current;
     setStatus('saving');
+    let outcome: SaveOutcome;
     try {
       // The save returns the row the server holds after the write — the truth
       // about whether a published edit went back to the review queue.
-      lastSavedReview = reviewOf(await save(current));
-      savedVersion = version;
-      // The server now holds what was just saved — whether the wire wrote it
-      // or skipped it as already-persisted, the known state has caught up.
-      lastSavedProjection = persistedProjection(current);
+      const savedRow = await save(record);
+      if (version > savedVersion) {
+        savedVersion = version;
+        lastSavedReview = reviewOf(savedRow);
+        // The server now holds what was just saved — whether the wire wrote it
+        // or skipped it as already-persisted, the known state has caught up.
+        lastSavedProjection = persistedProjection(record);
+      }
+      outcome = { kind: 'saved', version };
     } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      setStatus('error');
-      throw lastError;
+      const err = error instanceof Error ? error : new Error(String(error));
+      outcome = { kind: 'failed', version, error: err };
     }
-    setStatus(
-      currentVersion > savedVersion
-        ? 'dirty'
-        : returnsToReview(loadedReview, lastSavedReview)
-          ? 'saved-review'
-          : 'saved',
-    );
+
+    if (inFlight === attempt) inFlight = null;
+
+    if (!isSuperseded(version)) {
+      if (outcome.kind === 'saved') {
+        lastError = null;
+        setStatus(settledStatus());
+      } else {
+        lastError = outcome.error;
+        setStatus('error');
+      }
+    }
+
+    if (autoSaveQueued && hasPendingWork() && activeFlush === null) {
+      autoSaveQueued = false;
+      void startSave();
+    }
+
+    resolveAttempt(outcome);
   }
 
   return {
@@ -178,14 +248,14 @@ export function createAutosave(
       current = fn(current);
       // A mutation that changes nothing persistable — a duration stamp that
       // matches what was last saved, or an edit session that returned to its
-      // loaded state — must not dirty the controller when nothing is pending:
-      // dirtying would flash Saving…→Saved around a write the wire would skip.
-      // The exception is a pending or in-flight save (currentVersion >
-      // savedVersion): there the record may have diverged mid-write, and the
-      // version bookkeeping must stay ahead so the pending save's
-      // continuation re-runs and reconciles.
+      // loaded state — must not dirty the controller when nothing is pending
+      // or in flight: dirtying would flash Saving…→Saved around a write the
+      // wire would skip. While a write is pending or in flight the record may
+      // have diverged mid-write, so the version bookkeeping must advance to
+      // reconcile.
       if (
-        currentVersion === savedVersion &&
+        !hasPendingWork() &&
+        inFlight === null &&
         sameProjection(persistedProjection(current), lastSavedProjection)
       ) {
         return current;
@@ -203,18 +273,42 @@ export function createAutosave(
     },
     error: () => lastError,
 
-    async flush() {
+    flush() {
       clearPendingTimer();
-      while (currentVersion > savedVersion) {
-        await performSave();
-      }
+      if (activeFlush !== null) return activeFlush;
+      if (inFlight === null && !hasPendingWork()) return Promise.resolve();
+      let flushPromise: Promise<void> | null = null;
+      flushPromise = (async () => {
+        try {
+          while (true) {
+            let outcome: SaveOutcome;
+            if (inFlight !== null) {
+              outcome = await inFlight;
+            } else if (hasPendingWork()) {
+              clearPendingTimer();
+              outcome = await startSave();
+            } else {
+              return;
+            }
+            if (outcome.kind === 'failed' && !isSuperseded(outcome.version)) {
+              throw outcome.error;
+            }
+          }
+        } finally {
+          if (activeFlush === flushPromise) activeFlush = null;
+        }
+      })();
+      activeFlush = flushPromise;
+      return flushPromise;
     },
 
     abandonPendingWrite() {
-      // Nothing left to write: the pending work is no longer the server's to
-      // receive, so a later flush has nothing to do.
+      // Nothing left to write: every edit up to now is permanently dropped, so
+      // neither an in-flight save completing nor a later flush will write them.
       clearPendingTimer();
-      savedVersion = currentVersion;
+      abandonedVersion = currentVersion;
+      lastError = null;
+      setStatus(settledStatus());
     },
 
     dispose() {
