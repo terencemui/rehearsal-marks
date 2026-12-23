@@ -18,17 +18,43 @@ export interface MockAuthBackend extends SupabaseAuth {
   failNextSignOut(): void;
   /** The next account deletion rejects — a backend failure. */
   failNextAccountDelete(): void;
+  /** Resolves a held getSession restore. */
+  resolveRestore(user: User | null): void;
+  /** Rejects a held getSession restore. */
+  rejectRestore(error?: Error): void;
 }
 
-export function mockAuthBackend(): MockAuthBackend {
+export interface MockAuthOptions {
+  /** Hold the initial getSession restore open until resolveRestore/rejectRestore is called. */
+  holdRestore?: boolean;
+  /** Seed the startup OAuth-error failure notice. */
+  signInFailed?: boolean;
+}
+
+export function mockAuthBackend(options: MockAuthOptions = {}): MockAuthBackend {
   let user: User | null = null;
   let nextSignInFails = false;
   let nextSignOutFails = false;
   let nextDeleteFails = false;
+  let restorePending = Boolean(options.holdRestore);
+  let resolveHeldRestore: ((value: User | null) => void) | null = null;
+  let rejectHeldRestore: ((error: Error) => void) | null = null;
+  const heldRestore = restorePending
+    ? new Promise<User | null>((resolve, reject) => {
+        resolveHeldRestore = resolve;
+        rejectHeldRestore = reject;
+      })
+    : null;
   const listeners = new Set<(user: User | null) => void>();
 
   return {
-    getSession: vi.fn(async () => user),
+    getSession: vi.fn(async () => {
+      if (restorePending && heldRestore !== null) {
+        restorePending = false;
+        return heldRestore;
+      }
+      return user;
+    }),
     onAuthStateChange: vi.fn((listener) => {
       listeners.add(listener);
       return { unsubscribe: () => listeners.delete(listener) };
@@ -78,6 +104,17 @@ export function mockAuthBackend(): MockAuthBackend {
     failNextAccountDelete() {
       nextDeleteFails = true;
     },
+    resolveRestore(next) {
+      user = next;
+      resolveHeldRestore?.(next);
+      resolveHeldRestore = null;
+      rejectHeldRestore = null;
+    },
+    rejectRestore(error = new Error('restore failed')) {
+      rejectHeldRestore?.(error);
+      resolveHeldRestore = null;
+      rejectHeldRestore = null;
+    },
   };
 }
 
@@ -89,8 +126,12 @@ export function mockAuthBackend(): MockAuthBackend {
  */
 export function mockAuth(
   initialUser: User | null = null,
+  options: MockAuthOptions = {},
 ): { controller: AuthController; backend: MockAuthBackend } {
-  const backend = mockAuthBackend();
-  if (initialUser !== null) backend.setUser(initialUser);
-  return { controller: createAuthController(backend), backend };
+  const backend = mockAuthBackend(options);
+  if (initialUser !== null && !options.holdRestore) backend.setUser(initialUser);
+  return {
+    controller: createAuthController(backend, { signInFailed: options.signInFailed }),
+    backend,
+  };
 }

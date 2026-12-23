@@ -51,19 +51,23 @@ export function readAuthEnv(
  * consent is denied or the provider reports an error (e.g. `#error=access_denied`).
  */
 export function isOAuthErrorReturn(hash: string): boolean {
-  return /error(=|_)/.test(hash);
+  if (!hash.startsWith('#')) return false;
+  const params = new URLSearchParams(hash.slice(1));
+  return params.has('error') || params.has('error_code') || params.has('error_description');
 }
 
 /**
  * Strips an OAuth error return from the URL. supabase-js leaves `#error=...`
- * in place after a failed return and, seeing it, skips session recovery on
- * every later load — a denied consent would otherwise pin an already
- * signed-in user to anonymous indefinitely. Only the fragment is touched;
- * the page keeps its path and query.
+ * in place after a failed return and, seeing it during initialization, aborts
+ * session recovery — a denied consent would otherwise pin an already
+ * signed-in user to anonymous indefinitely. Only an OAuth error fragment is
+ * removed; the page keeps its path, query, and any unrelated fragment.
+ * Returns true when an error return was cleared.
  */
-export function clearOAuthErrorReturn(): void {
-  if (!isOAuthErrorReturn(window.location.hash)) return;
+export function clearOAuthErrorReturn(): boolean {
+  if (!isOAuthErrorReturn(window.location.hash)) return false;
   history.replaceState(null, '', window.location.pathname + window.location.search);
+  return true;
 }
 
 /**
@@ -83,15 +87,15 @@ function sessionUser(session: { user: AuthUser } | null): User | null {
 
 /** The `SupabaseAuth` the controller drives, backed by a real supabase-js client. */
 export function createSupabaseAuth(env: AuthEnv): SupabaseAuth {
+  // auth-js 2.112.3 absorbs URL OAuth errors during client init without
+  // returning them from getSession(), so strip them before constructing it.
+  clearOAuthErrorReturn();
   const client = createClient(env.url, env.anonKey);
 
   return {
     async getSession() {
       const { data, error } = await client.auth.getSession();
-      if (error) {
-        clearOAuthErrorReturn();
-        throw error;
-      }
+      if (error) throw error;
       return sessionUser(data.session);
     },
     onAuthStateChange(listener) {
@@ -103,8 +107,16 @@ export function createSupabaseAuth(env: AuthEnv): SupabaseAuth {
       return { unsubscribe: () => data.subscription.unsubscribe() };
     },
     async signInWithGoogle() {
-      // supabase-js reports failures in the result, not as rejections.
-      const { error } = await client.auth.signInWithOAuth({ provider: 'google' });
+      // Return to the page where sign-in began (origin, path, and query —
+      // without the fragment). GoTrue falls back to site_url if the address
+      // is not allow-listed. supabase-js reports failures in the result, not
+      // as rejections.
+      const redirectTo =
+        window.location.origin + window.location.pathname + window.location.search;
+      const { error } = await client.auth.signInWithOAuth({
+        provider: 'google',
+        options: { redirectTo },
+      });
       if (error) throw error;
     },
     async signOut() {
