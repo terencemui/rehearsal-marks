@@ -80,6 +80,12 @@ describe('formatTime', () => {
   it('clamps a negative time to zero instead of rendering a sign', () => {
     expect(formatTime(-0.5, 60)).toBe('00:00.000');
   });
+
+  it('shows hours when the time itself reaches an hour on a sub-hour recording', () => {
+    expect(formatTime(4839.25, 372)).toBe('1:20:39.250');
+    expect(formatTime(3599.9996, 372)).toBe('1:00:00.000');
+    expect(formatTime(300, 372)).toBe('05:00.000');
+  });
 });
 
 describe('formatWholeSeconds', () => {
@@ -117,5 +123,11 @@ describe('formatWholeSeconds', () => {
 
   it('formats zero as zero', () => {
     expect(formatWholeSeconds(0, 60)).toBe('00:00');
+  });
+
+  it('shows hours when the time itself reaches an hour on a sub-hour recording', () => {
+    expect(formatWholeSeconds(4839, 372)).toBe('1:20:39');
+    expect(formatWholeSeconds(3599.6, 372)).toBe('1:00:00');
+    expect(formatWholeSeconds(300, 372)).toBe('05:00');
   });
 });

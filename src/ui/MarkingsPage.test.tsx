@@ -3728,3 +3728,236 @@ describe('the delete control is a trash glyph (T66)', () => {
     expect(api.get('p1')?.movements.map((m) => m.name)).toEqual(['II. Adagio']);
   });
 });
+
+describe('times past the end of the recording are refused, and existing ones can be repaired (T130)', () => {
+  it('refuses a marker time past the measured end, naming the length, and moves nothing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    const seeksBefore = vi.mocked(controller.seek).mock.calls.length;
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '1:20:00{Enter}');
+
+    expect(screen.getByRole('alert').textContent).toContain('6:12');
+    expect(field).toHaveValue('00:10.000');
+    expect(rowTimes(container)).toEqual(['00:10.000', '00:20']);
+    expect(vi.mocked(controller.seek)).toHaveBeenCalledTimes(seeksBefore);
+    await pastDebounce();
+    expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([10, 20]);
+  });
+
+  it('refuses a movement time past the measured end, naming the length, and moves nothing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        markers: [marker('m1', 10)],
+        movements: [{ id: 'mv1', name: 'I. Allegro', start: 15 }],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(movementJumps(container)[0]);
+    const seeksBefore = vi.mocked(controller.seek).mock.calls.length;
+    const field = screen.getByLabelText('Time for movement I. Allegro');
+    await user.clear(field);
+    await user.type(field, '1:20:00{Enter}');
+
+    expect(screen.getByRole('alert').textContent).toContain('6:12');
+    expect(field).toHaveValue('00:15.000');
+    expect(vi.mocked(controller.seek)).toHaveBeenCalledTimes(seeksBefore);
+    await pastDebounce();
+    expect(api.get('p1')?.movements[0].start).toBe(15);
+  });
+
+  it('allows half a second of slack past the measured end, and refuses beyond it', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    let field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '06:12.600{Enter}');
+    expect(screen.getByRole('alert').textContent).toContain('6:12');
+    expect(field).toHaveValue('00:10.000');
+
+    field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '06:12.500{Enter}');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(rowTimes(container)).toEqual(['06:12.500']);
+    await waitFor(() => expect(api.get('p1')?.markers[0].time).toBe(372.5));
+  });
+
+  it('accepts a time past the stored length when the recording could not be loaded', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }));
+    // The real YouTube controller returns the stored duration alongside the
+    // error so the timeline still draws.
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372, error: new YouTubePlaybackError(150) })),
+    });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '1:20:00{Enter}');
+
+    expect(
+      within(screen.getByRole('region', { name: 'Markers' })).queryByRole('alert'),
+    ).toBeNull();
+    expect(rowTimes(container)).toEqual(['1:20:00.000']);
+    await waitFor(() => expect(api.get('p1')?.markers[0].time).toBe(4800));
+  });
+
+  it('shows hours for a mark past the end, selects it on click, and repairs it when a valid time is typed', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 4839)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Times under an hour stay mm:ss; the mark past an hour shows its hours.
+    expect(markerTimes(container)).toEqual(['00:10', '1:20:39']);
+
+    // Clicking the unreachable mark puts the correction block on it with the
+    // playhead clamped to the recording's end.
+    await user.click(markerRows(container)[1]);
+    expect(controller.getCurrentTime()).toBe(372);
+    expect(within(correctingRow(container)!).getByText('B')).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Correct marker B' })).toBeInTheDocument();
+    const field = timeField(container);
+    expect(field).toHaveValue('1:20:39.000');
+
+    // Typing a valid time repairs it and moves it into place.
+    await user.clear(field);
+    await user.type(field, '1:00{Enter}');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(controller.getCurrentTime()).toBe(60);
+    expect(rowTimes(container)).toEqual(['00:10', '01:00.000']);
+    await waitFor(() => expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([10, 60]));
+  });
+
+  it('keeps the correction block on a row nudged past the end', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 371.9)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[1]);
+    await user.click(nudgeControl('+0.5s'));
+
+    expect(controller.getCurrentTime()).toBe(372);
+    expect(within(correctingRow(container)!).getByText('B')).toBeInTheDocument();
+    expect(timeField(container)).toHaveValue('06:12.400');
+  });
+
+  it('still honours the mark-versus-boundary choice when both sit at or past the end', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        markers: [marker('m1', 4800)],
+        movements: [{ id: 'mv1', name: 'I. Finale', start: 4800 }],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    expect(controller.getCurrentTime()).toBe(372);
+    expect(screen.getByRole('group', { name: 'Correct marker A' })).toBeInTheDocument();
+
+    await user.click(movementJumps(container)[0]);
+    expect(controller.getCurrentTime()).toBe(372);
+    expect(screen.getByRole('group', { name: 'Re-time movement I. Finale' })).toBeInTheDocument();
+  });
+
+  it('wraps ↓ from the end and walks back with ↑ when a mark past the end is present', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 4800)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.keyboard('{ArrowDown}');
+    expect(controller.getCurrentTime()).toBe(10);
+    await user.keyboard('{ArrowDown}');
+    expect(controller.getCurrentTime()).toBe(20);
+    await user.keyboard('{ArrowDown}');
+    expect(controller.getCurrentTime()).toBe(372);
+    expect(within(correctingRow(container)!).getByText('C')).toBeInTheDocument();
+
+    // Pressing ↓ again wraps to A instead of sticking on C.
+    await user.keyboard('{ArrowDown}');
+    expect(controller.getCurrentTime()).toBe(10);
+    expect(within(correctingRow(container)!).getByText('A')).toBeInTheDocument();
+
+    // Walking back from the end visits B, then A, then wraps to C.
+    act(() => controller.seek(372));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(20);
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(10);
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(372);
+    expect(within(correctingRow(container)!).getByText('C')).toBeInTheDocument();
+  });
+
+  it('gives a new movement an unused name after an earlier movement is deleted', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    for (const start of [10, 20, 30]) {
+      act(() => controller.seek(start));
+      await user.click(screen.getByRole('button', { name: 'Add movement' }));
+    }
+    expect(movementNameFields(container).map((f) => f.value)).toEqual([
+      'Movement 1',
+      'Movement 2',
+      'Movement 3',
+    ]);
+
+    await user.click(screen.getByRole('button', { name: 'Delete movement Movement 1' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(movementNameFields(container).map((f) => f.value)).toEqual(['Movement 2', 'Movement 3']);
+
+    act(() => controller.seek(40));
+    await user.click(screen.getByRole('button', { name: 'Add movement' }));
+
+    const names = movementNameFields(container).map((f) => f.value);
+    expect(names).toEqual(['Movement 2', 'Movement 3', 'Movement 4']);
+    expect(new Set(names).size).toBe(names.length);
+  });
+});

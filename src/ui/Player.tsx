@@ -84,7 +84,7 @@ export function Player({ autosave, controller, readOnly = false, markingsHref }:
 
   // Space, the arrows, and the mark walk — the playback keys shared with the
   // markings page, inert until the load settles.
-  usePlayerKeys({ controller, markers: labeled, settled: session.settled });
+  usePlayerKeys({ controller, markers: labeled, duration, settled: session.settled });
 
   /**
    * A marker row click: always jump to the marker. Selection ceased to exist
