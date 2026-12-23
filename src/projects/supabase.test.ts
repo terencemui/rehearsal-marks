@@ -143,6 +143,53 @@ describe('createSupabaseProjectsApi.listMyProjects', () => {
 describe('createSupabaseProjectsApi writes', () => {
   const projectId = 'a5cff0b4-0000-4000-8000-000000000001';
 
+  it('saveProject sends only the provided fields and an exact updated_at filter (microseconds included) when conditional', async () => {
+    const rawVersion = '2026-08-28T12:00:00.123456+00:00';
+    const nextVersion = '2026-08-28T12:00:05.654321+00:00';
+    const markers = [{ id: 'm1', time: 15, aliases: [], createdAt: 1 }];
+    const { api, requests } = setupAdapter(() =>
+      jsonResponse([projectRow({ id: projectId, markers, updated_at: nextVersion })]),
+    );
+
+    const saved = await api.saveProject(projectId, { markers }, { expectedVersion: rawVersion });
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0].method).toBe('PATCH');
+    expect(requests[0].url.searchParams.get('id')).toBe(`eq.${projectId}`);
+    expect(requests[0].url.searchParams.get('updated_at')).toBe(`eq.${rawVersion}`);
+    expect(requests[0].headers.get('prefer')).toContain('return=representation');
+    expect(JSON.parse(requests[0].body!)).toEqual({ markers });
+    expect(saved.version).toBe(nextVersion);
+    expect(saved.markers).toEqual(markers);
+  });
+
+  it('saveProject rejects with version-mismatch when a conditional write matches no row', async () => {
+    const rawVersion = '2026-08-28T12:00:00.123456+00:00';
+    const { api, requests } = setupAdapter(() => jsonResponse([]));
+
+    await expect(
+      api.saveProject(projectId, { markers: [] }, { expectedVersion: rawVersion }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof ProjectsError && err.code === 'version-mismatch',
+    );
+    expect(requests[0].url.searchParams.get('updated_at')).toBe(`eq.${rawVersion}`);
+  });
+
+  it('saveProject sends no updated_at filter when unconditional, and rejects with not-found when no row matched', async () => {
+    const ok = setupAdapter(() => jsonResponse([projectRow({ id: projectId, name: 'Renamed' })]));
+    const saved = await ok.api.saveProject(projectId, { name: 'Renamed' });
+    expect(ok.requests).toHaveLength(1);
+    expect(ok.requests[0].url.searchParams.get('id')).toBe(`eq.${projectId}`);
+    expect(ok.requests[0].url.searchParams.get('updated_at')).toBeNull();
+    expect(JSON.parse(ok.requests[0].body!)).toEqual({ name: 'Renamed' });
+    expect(saved.name).toBe('Renamed');
+
+    const missing = setupAdapter(() => jsonResponse([]));
+    await expect(missing.api.saveProject(projectId, { name: 'Renamed' })).rejects.toSatisfy(
+      (err: unknown) => err instanceof ProjectsError && err.code === 'not-found',
+    );
+  });
+
   it('setVisibility resolves when a row changed and rejects with not-found when no row matched', async () => {
     const ok = setupAdapter(() => jsonResponse([{ id: projectId }]));
     await ok.api.setVisibility(projectId, 'private');

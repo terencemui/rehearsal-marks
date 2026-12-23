@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { marker } from '../test/marker-fixture';
 import { serverProject } from '../test/server-project-fixture';
+import { ProjectsError } from './errors';
+import { fakeProjectsApi } from '../test/projects-fixture';
 import {
+  SaveConflictError,
   createAutosave,
   createDurationSave,
   createProjectSave,
@@ -9,7 +12,7 @@ import {
   type Autosave,
   type SaveStatus,
 } from './autosave';
-import type { ProjectUpdate, ServerProject } from './types';
+import type { ProjectRead, ProjectUpdate, SaveProjectOptions, ServerProject } from './types';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -109,8 +112,12 @@ describe('createAutosave', () => {
         }),
     );
     const initial = serverProject();
+    const getProject = vi.fn<(id: string) => Promise<ProjectRead>>(async () => ({
+      kind: 'owned',
+      project: initial,
+    }));
     const autosave = createAutosave(initial, {
-      save: createProjectSave({ saveProject }, initial),
+      save: createProjectSave({ saveProject, getProject }, initial),
     });
     const seen: SaveStatus[] = [];
     autosave.subscribe((status) => seen.push(status));
@@ -794,145 +801,181 @@ describe('createAutosave in manual mode', () => {
 });
 
 describe('createProjectSave', () => {
+  function mockApi(
+    initial: ServerProject,
+    saveProject = vi.fn<
+      (id: string, update: ProjectUpdate, options?: SaveProjectOptions) => Promise<ServerProject>
+    >(async () => initial),
+    getProject = vi.fn<(id: string) => Promise<ProjectRead>>(async () => ({
+      kind: 'owned',
+      project: initial,
+    })),
+  ) {
+    return { saveProject, getProject };
+  }
+
   it('never carries duration in a content save, even after a duration change', async () => {
-    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
-      async () => initial,
-    );
     const initial = serverProject({ publicationStatus: 'published', duration: 0 });
-    const save = createProjectSave({ saveProject }, initial);
+    const api = mockApi(initial);
+    const save = createProjectSave(api, initial);
 
     // A duration-only change is skipped completely by the content save wire.
     await save({ ...initial, duration: 456.789 });
-    expect(saveProject).not.toHaveBeenCalled();
+    expect(api.saveProject).not.toHaveBeenCalled();
 
-    // Even when real content changes alongside duration, duration stays out.
+    // Even when real content changes alongside duration, duration stays out,
+    // and only the changed field is sent with the expected version.
     await save({ ...initial, name: 'Renamed', duration: 456.789 });
-    expect(saveProject).toHaveBeenCalledTimes(1);
-    expect(saveProject.mock.calls[0]).toEqual([
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+    expect(api.saveProject.mock.calls[0]).toEqual([
       'project-1',
-      {
-        name: 'Renamed',
-        markers: initial.markers,
-        movements: initial.movements,
-      },
+      { name: 'Renamed' },
+      { expectedVersion: initial.version },
     ]);
-    expect(saveProject.mock.calls[0][1]).not.toHaveProperty('duration');
+    expect(api.saveProject.mock.calls[0][1]).not.toHaveProperty('duration');
   });
 
   it('skips the PATCH when a reopened video reports the duration already stored', async () => {
-    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
-      async () => initial,
-    );
     const initial = serverProject({ publicationStatus: 'published' });
-    const save = createProjectSave({ saveProject }, initial);
+    const api = mockApi(initial);
+    const save = createProjectSave(api, initial);
 
     // A no-op stamp: the measured duration matches what the record already
     // holds, so nothing should reach the transport.
     await save({ ...initial, duration: initial.duration });
 
-    expect(saveProject).not.toHaveBeenCalled();
+    expect(api.saveProject).not.toHaveBeenCalled();
   });
 
-  it('writes a real edit, then skips a subsequent no-op save', async () => {
-    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
-      async () => initial,
-    );
+  it('writes a real edit (changed fields only), then skips a subsequent no-op save', async () => {
     const initial = serverProject();
-    const save = createProjectSave({ saveProject }, initial);
+    const api = mockApi(initial);
+    const save = createProjectSave(api, initial);
 
     const renamed = { ...initial, name: 'Renamed' };
     await save(renamed);
-    expect(saveProject).toHaveBeenCalledTimes(1);
-    expect(saveProject.mock.calls[0]).toEqual([
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+    expect(api.saveProject.mock.calls[0]).toEqual([
       'project-1',
-      {
-        name: 'Renamed',
-        markers: initial.markers,
-        movements: initial.movements,
-      },
+      { name: 'Renamed' },
+      { expectedVersion: initial.version },
     ]);
-    expect(saveProject.mock.calls[0][1]).not.toHaveProperty('duration');
+    expect(api.saveProject.mock.calls[0][1]).not.toHaveProperty('duration');
 
     // The rename is on the server now; re-saving the same state must not
     // PATCH again.
     await save(renamed);
-    expect(saveProject).toHaveBeenCalledTimes(1);
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends only markers when one marker changes — neither name nor movements', async () => {
+    const initial = serverProject({
+      version: '2026-08-28T12:00:00.123456+00:00',
+    });
+    const api = mockApi(initial);
+    const save = createProjectSave(api, initial);
+
+    const nextMarkers = [...initial.markers, marker('m3', 30)];
+    await save({ ...initial, markers: nextMarkers });
+
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+    expect(api.saveProject).toHaveBeenCalledWith(
+      'project-1',
+      { markers: nextMarkers },
+      { expectedVersion: '2026-08-28T12:00:00.123456+00:00' },
+    );
+    expect(api.saveProject.mock.calls[0][1]).not.toHaveProperty('name');
+    expect(api.saveProject.mock.calls[0][1]).not.toHaveProperty('movements');
+  });
+
+  it('sends only movements when movements change — neither name nor markers', async () => {
+    const initial = serverProject();
+    const api = mockApi(initial);
+    const save = createProjectSave(api, initial);
+
+    const nextMovements = [{ id: 'mv1', name: 'I. Allegro', start: 0 }];
+    await save({ ...initial, movements: nextMovements });
+
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+    expect(api.saveProject).toHaveBeenCalledWith(
+      'project-1',
+      { movements: nextMovements },
+      { expectedVersion: initial.version },
+    );
+    expect(api.saveProject.mock.calls[0][1]).not.toHaveProperty('name');
+    expect(api.saveProject.mock.calls[0][1]).not.toHaveProperty('markers');
   });
 
   it('only carries the client-writable update grant — never identity or review fields', async () => {
-    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
-      async () => initial,
-    );
     const initial = serverProject();
-    const save = createProjectSave({ saveProject }, initial);
+    const api = mockApi(initial);
+    const save = createProjectSave(api, initial);
 
     await save({ ...initial, visibility: 'private', publicationStatus: 'pending' });
 
-    expect(saveProject).toHaveBeenCalledTimes(0);
+    expect(api.saveProject).toHaveBeenCalledTimes(0);
   });
 
   it('keeps a failed write different from the current record so the next save retries', async () => {
-    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
-      async () => {
-        throw new Error('the server said no');
-      },
-    );
     const initial = serverProject();
-    const save = createProjectSave({ saveProject }, initial);
+    const api = mockApi(
+      initial,
+      vi.fn(async () => {
+        throw new Error('the server said no');
+      }),
+    );
+    const save = createProjectSave(api, initial);
 
     const renamed = { ...initial, name: 'Renamed' };
     await expect(save(renamed)).rejects.toBeInstanceOf(Error);
-    expect(saveProject).toHaveBeenCalledTimes(1);
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
 
     // The save never landed, so the current record still differs from the
     // server's known state — a retry must PATCH again, not skip.
-    saveProject.mockImplementation(async () => initial);
+    api.saveProject.mockImplementation(async () => initial);
     await save(renamed);
-    expect(saveProject).toHaveBeenCalledTimes(2);
+    expect(api.saveProject).toHaveBeenCalledTimes(2);
   });
 
   it('starts from the loaded record: an unchanged project never reaches the transport', async () => {
-    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
-      async () => initial,
-    );
     const initial = serverProject();
-    const save = createProjectSave({ saveProject }, initial);
+    const api = mockApi(initial);
+    const save = createProjectSave(api, initial);
 
     // Load with zero mutations (e.g. the page's initial autosave flush) is a
     // no-op at the transport, even though the autosave runs its save callback.
     await save(initial);
 
-    expect(saveProject).not.toHaveBeenCalled();
+    expect(api.saveProject).not.toHaveBeenCalled();
   });
 
   it('returns the row the server holds after a real write — the demotion rides on it', async () => {
     // The returned row is the truth the save line reads: an edit that the
     // review trigger demoted comes back pending, not the client's guess.
-    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
-      async () => serverProject({ publicationStatus: 'pending' }),
-    );
     const initial = serverProject();
-    const save = createProjectSave({ saveProject }, initial);
+    const api = mockApi(
+      initial,
+      vi.fn(async () => serverProject({ publicationStatus: 'pending' })),
+    );
+    const save = createProjectSave(api, initial);
 
     const saved = await save({ ...initial, name: 'Renamed' });
 
-    expect(saveProject).toHaveBeenCalledTimes(1);
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
     expect(saved.publicationStatus).toBe('pending');
   });
 
   it('returns the server-confirmed row when the save is skipped — nothing was written', async () => {
-    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
-      async () => initial,
-    );
     const initial = serverProject();
-    const save = createProjectSave({ saveProject }, initial);
+    const api = mockApi(initial);
+    const save = createProjectSave(api, initial);
 
     // A reopened video's duration stamp matches what's already stored, so no
     // write happens and no review return can have happened; the answer is the
     // row the server last confirmed (the loaded one).
     const result = await save({ ...initial, duration: initial.duration });
 
-    expect(saveProject).not.toHaveBeenCalled();
+    expect(api.saveProject).not.toHaveBeenCalled();
     expect(result.publicationStatus).toBe('published');
   });
 
@@ -941,19 +984,434 @@ describe('createProjectSave', () => {
     // the loaded publication status: the skipped save answers with the row
     // the server last confirmed (pending), so the save line keeps its "back
     // to review" claim (T52).
-    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
-      async () => serverProject({ publicationStatus: 'pending' }),
-    );
     const initial = serverProject();
-    const save = createProjectSave({ saveProject }, initial);
+    const api = mockApi(
+      initial,
+      vi.fn(async () => serverProject({ publicationStatus: 'pending' })),
+    );
+    const save = createProjectSave(api, initial);
 
     const demoted = await save({ ...initial, name: 'Renamed' });
     expect(demoted.publicationStatus).toBe('pending');
 
     const result = await save({ ...initial, name: 'Renamed' });
 
-    expect(saveProject).toHaveBeenCalledTimes(1);
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
     expect(result.publicationStatus).toBe('pending');
+  });
+
+  describe('conditional writes and conflict decisions (T126)', () => {
+    it('rejects with not-found when a version mismatch re-read finds the row missing or not-owned', async () => {
+      for (const kind of ['missing', 'not-owned'] as const) {
+        const initial = serverProject();
+        const api = mockApi(
+          initial,
+          vi.fn(async () => {
+            throw new ProjectsError('stale', 'version-mismatch');
+          }),
+          vi.fn(async () => ({ kind })),
+        );
+        const save = createProjectSave(api, initial);
+
+        await expect(save({ ...initial, markers: [marker('m1', 15)] })).rejects.toSatisfy(
+          (err: unknown) => err instanceof ProjectsError && err.code === 'not-found',
+        );
+      }
+    });
+
+    it('treats a lost reply whose retry sees the written values already on the server as a success', async () => {
+      const fake = fakeProjectsApi();
+      const initial = serverProject({ visibility: 'private' });
+      fake.seed(initial);
+      const onSaved = vi.fn();
+      const save = createProjectSave(fake, initial, { onSaved });
+
+      const editedMarkers = [...initial.markers, marker('m3', 30)];
+
+      // First call lands on the server, then its reply is lost on the wire.
+      const realSave = vi.mocked(fake.saveProject).getMockImplementation()!;
+      vi.mocked(fake.saveProject).mockImplementationOnce(async (id, update, options) => {
+        await realSave(id, update, options);
+        throw new ProjectsError('network drop', 'fetch-failed');
+      });
+
+      await expect(save({ ...initial, markers: editedMarkers })).rejects.toMatchObject({
+        code: 'fetch-failed',
+      });
+      expect(onSaved).not.toHaveBeenCalled();
+
+      // Retry: expectedVersion is stale, re-read finds markers already persisted -> success.
+      const confirmed = await save({ ...initial, markers: editedMarkers });
+      expect(confirmed.markers).toEqual(editedMarkers);
+      expect(onSaved).toHaveBeenCalledTimes(1);
+      // Subsequent identical save skips.
+      const before = vi.mocked(fake.saveProject).mock.calls.length;
+      await save({ ...initial, markers: editedMarkers });
+      expect(vi.mocked(fake.saveProject).mock.calls.length).toBe(before);
+    });
+
+    it('silently retries when the server version moved for a non-clashing change (rename, visibility, naming, maintainer status)', async () => {
+      const fake = fakeProjectsApi();
+      const initial = serverProject({ visibility: 'public', publicationStatus: 'pending' });
+      fake.seed(initial);
+      const save = createProjectSave(fake, initial);
+
+      // Rename in My Projects moves updated_at without touching markers.
+      await fake.saveProject(initial.id, { name: 'Renamed in Workspace' });
+      const m3 = [...initial.markers, marker('m3', 30)];
+      const afterRename = await save({ ...initial, markers: m3 });
+      expect(afterRename.name).toBe('Renamed in Workspace');
+      expect(afterRename.markers).toEqual(m3);
+
+      // Maintainer publishes the project while the session is open.
+      fake.moderate(initial.id, 'published');
+      const m4 = [...m3, marker('m4', 40)];
+      const afterPublish = await save({ ...initial, markers: m4 });
+      expect(afterPublish.name).toBe('Renamed in Workspace');
+      expect(afterPublish.markers).toEqual(m4);
+
+      // Visibility and naming changes in My Projects also cause no conflict.
+      await fake.setVisibility(initial.id, 'private');
+      await fake.setNaming(initial.id, 'numbers');
+      const m5 = [...m4, marker('m5', 50)];
+      const afterSettings = await save({ ...initial, markers: m5 });
+      expect(afterSettings.visibility).toBe('private');
+      expect(afterSettings.naming).toBe('numbers');
+      expect(afterSettings.markers).toEqual(m5);
+    });
+
+    it('gives up with an ordinary save failure after three non-clashing retry attempts', async () => {
+      const initial = serverProject({ version: '2026-08-28T12:00:00.000001+00:00' });
+      let readCount = 0;
+      const saveProject = vi.fn<
+        (id: string, update: ProjectUpdate, options?: SaveProjectOptions) => Promise<ServerProject>
+      >(async () => {
+        throw new ProjectsError('stale', 'version-mismatch');
+      });
+      const getProject = vi.fn(async (): Promise<ProjectRead> => {
+        readCount += 1;
+        return {
+          kind: 'owned',
+          project: {
+            ...initial,
+            name: `Renamed ${readCount}`,
+            version: `2026-08-28T12:00:00.00000${readCount + 1}+00:00`,
+          },
+        };
+      });
+      const save = createProjectSave({ saveProject, getProject }, initial);
+
+      await expect(save({ ...initial, markers: [marker('m1', 15)] })).rejects.toSatisfy(
+        (err: unknown) => err instanceof ProjectsError && err.code === 'fetch-failed',
+      );
+      expect(saveProject).toHaveBeenCalledTimes(3);
+      expect(saveProject.mock.calls[0][2]).toEqual({
+        expectedVersion: '2026-08-28T12:00:00.000001+00:00',
+      });
+      expect(saveProject.mock.calls[1][2]).toEqual({
+        expectedVersion: '2026-08-28T12:00:00.000002+00:00',
+      });
+      expect(saveProject.mock.calls[2][2]).toEqual({
+        expectedVersion: '2026-08-28T12:00:00.000003+00:00',
+      });
+    });
+
+    it('throws SaveConflictError with the server row when a field being written changed elsewhere', async () => {
+      const fake = fakeProjectsApi();
+      const initial = serverProject({ visibility: 'private' });
+      fake.seed(initial);
+      const save = createProjectSave(fake, initial);
+
+      // Another tab saves different markers.
+      const otherMarkers = [...initial.markers, marker('other', 99)];
+      const otherSaved = await fake.saveProject(initial.id, { markers: otherMarkers });
+
+      const localMarkers = [...initial.markers, marker('local', 45)];
+      const err = await save({ ...initial, markers: localMarkers }).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(SaveConflictError);
+      expect((err as SaveConflictError).serverProject).toEqual(otherSaved);
+      // Server still holds the other tab's work.
+      expect(fake.get(initial.id)?.markers).toEqual(otherMarkers);
+    });
+
+    it('detects a conflict if another tab changed movements before this session saved markers and later edited movements', async () => {
+      const fake = fakeProjectsApi();
+      const initial = serverProject({ visibility: 'private', movements: [] });
+      fake.seed(initial);
+      const save = createProjectSave(fake, initial);
+
+      // Tab 1 adds a movement.
+      const tab1Movements = [{ id: 'mv-other', name: 'I. Allegro', start: 0 }];
+      await fake.saveProject(initial.id, { movements: tab1Movements });
+
+      // Tab 2 saves markers: non-clashing, succeeds, Tab 1's movements survive on server.
+      const tab2Markers = [...initial.markers, marker('m3', 30)];
+      const saved = await save({ ...initial, markers: tab2Markers });
+      expect(saved.movements).toEqual(tab1Movements);
+
+      // Later Tab 2 edits movements (on top of its original empty movements): must conflict, never wipe mv-other!
+      const tab2Movements = [{ id: 'mv-local', name: 'Movement 1', start: 5 }];
+      await expect(
+        save({ ...initial, markers: tab2Markers, movements: tab2Movements }),
+      ).rejects.toBeInstanceOf(SaveConflictError);
+      expect(fake.get(initial.id)?.movements).toEqual(tab1Movements);
+    });
+  });
+});
+
+describe('createAutosave — cross-tab conflict lifecycle (T126)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('parks in conflict, keeps further edits local without writing, and blocks flush until resolved', async () => {
+    const fake = fakeProjectsApi();
+    const initial = serverProject({ visibility: 'private' });
+    fake.seed(initial);
+    const autosave = createAutosave(initial, { save: createProjectSave(fake, initial) });
+
+    // Tab 1 changes markers.
+    const tab1Markers = [...initial.markers, marker('tab1', 80)];
+    await fake.saveProject(initial.id, { markers: tab1Markers });
+
+    // Tab 2 edits markers and debounces into a conflict.
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2', 40)] }));
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(autosave.status()).toBe('conflict');
+    expect(fake.get(initial.id)?.markers).toEqual(tab1Markers);
+    const callsAtConflict = vi.mocked(fake.saveProject).mock.calls.length;
+
+    // Further edits stay on the page and trigger no write.
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2-extra', 55)] }));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(autosave.status()).toBe('conflict');
+    expect(autosave.get().markers.map((m) => m.id)).toEqual(['m1', 'm2', 'tab2', 'tab2-extra']);
+    expect(vi.mocked(fake.saveProject).mock.calls.length).toBe(callsAtConflict);
+
+    // Explicit flush writes nothing and rejects while unresolved.
+    await expect(autosave.flush()).rejects.toBeInstanceOf(SaveConflictError);
+    expect(vi.mocked(fake.saveProject).mock.calls.length).toBe(callsAtConflict);
+  });
+
+  it('loadServerVersion drops local edits, adopts the server row with clean status, and lets later edits save', async () => {
+    const fake = fakeProjectsApi();
+    const initial = serverProject({ visibility: 'private' });
+    fake.seed(initial);
+    const autosave = createAutosave(initial, { save: createProjectSave(fake, initial) });
+
+    const tab1Markers = [...initial.markers, marker('tab1', 80)];
+    await fake.saveProject(initial.id, { name: 'Renamed', markers: tab1Markers });
+
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2', 40)] }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(autosave.status()).toBe('conflict');
+
+    const loaded = autosave.loadServerVersion();
+    expect(loaded.name).toBe('Renamed');
+    expect(loaded.markers).toEqual(tab1Markers);
+    expect(autosave.get().markers).toEqual(tab1Markers);
+    expect(autosave.status()).toBe('idle');
+    expect(autosave.error()).toBeNull();
+
+    // A later edit saves cleanly against the server's new version.
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('after-load', 90)] }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(autosave.status()).toBe('saved');
+    expect(fake.get(initial.id)?.markers.map((m) => m.id)).toEqual([
+      'm1',
+      'm2',
+      'tab1',
+      'after-load',
+    ]);
+  });
+
+  it('keepLocalVersion writes only this page’s changed fields (including edits made during conflict) and preserves server changes to other fields', async () => {
+    const fake = fakeProjectsApi();
+    const initial = serverProject({ visibility: 'private' });
+    fake.seed(initial);
+    const autosave = createAutosave(initial, { save: createProjectSave(fake, initial) });
+
+    // Tab 1 renames AND edits markers.
+    await fake.saveProject(initial.id, {
+      name: 'Renamed Elsewhere',
+      markers: [...initial.markers, marker('tab1', 80)],
+    });
+
+    // Tab 2 edits markers -> conflict -> makes one more marker edit -> chooses Keep this version.
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2', 40)] }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(autosave.status()).toBe('conflict');
+
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2-extra', 55)] }));
+    await autosave.keepLocalVersion();
+
+    expect(autosave.status()).toBe('saved');
+    expect(fake.get(initial.id)?.name).toBe('Renamed Elsewhere');
+    expect(fake.get(initial.id)?.markers.map((m) => m.id)).toEqual([
+      'm1',
+      'm2',
+      'tab2',
+      'tab2-extra',
+    ]);
+  });
+
+  it('keepLocalVersion still overwrites a conflicting field if the owner edited back to the initial value during conflict', async () => {
+    const fake = fakeProjectsApi();
+    const initial = serverProject({ visibility: 'private' });
+    fake.seed(initial);
+    const autosave = createAutosave(initial, { save: createProjectSave(fake, initial) });
+
+    await fake.saveProject(initial.id, {
+      name: 'Renamed Elsewhere',
+      markers: [...initial.markers, marker('tab1', 80)],
+    });
+
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2', 40)] }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(autosave.status()).toBe('conflict');
+
+    // Revert markers back to initial while conflict is up, then Keep this version.
+    autosave.mutate((c) => ({ ...c, markers: initial.markers }));
+    await autosave.keepLocalVersion();
+
+    expect(autosave.status()).toBe('saved');
+    expect(fake.get(initial.id)?.name).toBe('Renamed Elsewhere');
+    expect(fake.get(initial.id)?.markers).toEqual(initial.markers);
+  });
+
+  it('manual mode enters conflict on flush, blocks further flushes, and resolves via Load or Keep', async () => {
+    const fake = fakeProjectsApi();
+    const initial = serverProject({ visibility: 'public', publicationStatus: 'published' });
+    fake.seed(initial);
+    const autosave = createAutosave(initial, {
+      save: createProjectSave(fake, initial),
+      mode: 'manual',
+    });
+
+    await fake.saveProject(initial.id, { markers: [...initial.markers, marker('tab1', 80)] });
+
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2', 40)] }));
+    await expect(autosave.flush()).rejects.toBeInstanceOf(SaveConflictError);
+    expect(autosave.status()).toBe('conflict');
+
+    const calls = vi.mocked(fake.saveProject).mock.calls.length;
+    await expect(autosave.flush()).rejects.toBeInstanceOf(SaveConflictError);
+    expect(vi.mocked(fake.saveProject).mock.calls.length).toBe(calls);
+
+    await autosave.keepLocalVersion();
+    // Demoted to pending because the project was published and public.
+    expect(autosave.status()).toBe('saved-review');
+    expect(fake.get(initial.id)?.markers.map((m) => m.id)).toEqual(['m1', 'm2', 'tab2']);
+  });
+
+  it('abandonPendingWrite clears a conflict so a teardown flush writes nothing', async () => {
+    const fake = fakeProjectsApi();
+    const initial = serverProject({ visibility: 'private' });
+    fake.seed(initial);
+    const autosave = createAutosave(initial, { save: createProjectSave(fake, initial) });
+
+    const tab1Markers = [...initial.markers, marker('tab1', 80)];
+    await fake.saveProject(initial.id, { markers: tab1Markers });
+
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2', 40)] }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(autosave.status()).toBe('conflict');
+
+    const calls = vi.mocked(fake.saveProject).mock.calls.length;
+    autosave.abandonPendingWrite();
+    await expect(autosave.flush()).resolves.toBeUndefined();
+    expect(vi.mocked(fake.saveProject).mock.calls.length).toBe(calls);
+    expect(fake.get(initial.id)?.markers).toEqual(tab1Markers);
+  });
+
+  it('re-enters conflict if another tab changes the same field again before keepLocalVersion runs, and retries silently if only another field changed', async () => {
+    const fake = fakeProjectsApi();
+    const initial = serverProject({ visibility: 'private' });
+    fake.seed(initial);
+    const autosave = createAutosave(initial, { save: createProjectSave(fake, initial) });
+
+    // Tab 1 changes markers -> Tab 2 conflicts.
+    await fake.saveProject(initial.id, { markers: [...initial.markers, marker('tab1-a', 80)] });
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2', 40)] }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(autosave.status()).toBe('conflict');
+
+    // Tab 1 changes markers AGAIN before Tab 2 clicks Keep -> re-conflicts with the newer row.
+    const tab1Second = [...initial.markers, marker('tab1-a', 80), marker('tab1-b', 90)];
+    await fake.saveProject(initial.id, { markers: tab1Second });
+    await expect(autosave.keepLocalVersion()).rejects.toBeInstanceOf(SaveConflictError);
+    expect(autosave.status()).toBe('conflict');
+    expect(fake.get(initial.id)?.markers).toEqual(tab1Second);
+
+    // Only a non-clashing rename happens before the next Keep -> succeeds and preserves the rename.
+    await fake.saveProject(initial.id, { name: 'Renamed Again' });
+    await autosave.keepLocalVersion();
+    expect(autosave.status()).toBe('saved');
+    expect(fake.get(initial.id)?.name).toBe('Renamed Again');
+    expect(fake.get(initial.id)?.markers.map((m) => m.id)).toEqual(['m1', 'm2', 'tab2']);
+  });
+
+  it('ends as saved when a save whose reply was lost is retried via flush', async () => {
+    const fake = fakeProjectsApi();
+    const initial = serverProject({ visibility: 'private' });
+    fake.seed(initial);
+    const autosave = createAutosave(initial, { save: createProjectSave(fake, initial) });
+
+    const realSave = vi.mocked(fake.saveProject).getMockImplementation()!;
+    vi.mocked(fake.saveProject).mockImplementationOnce(async (id, update, options) => {
+      await realSave(id, update, options);
+      throw new ProjectsError('reply lost', 'fetch-failed');
+    });
+
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('m3', 30)] }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(autosave.status()).toBe('error');
+
+    await autosave.flush();
+    expect(autosave.status()).toBe('saved');
+    expect(autosave.error()).toBeNull();
+    expect(fake.get(initial.id)?.markers.map((m) => m.id)).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('enters conflict and keeps a newer edit local if an edit landed while a conflicting save was in flight', async () => {
+    const fake = fakeProjectsApi();
+    const initial = serverProject({ visibility: 'private' });
+    fake.seed(initial);
+    const autosave = createAutosave(initial, { save: createProjectSave(fake, initial) });
+
+    // Tab 1 changes markers.
+    const tab1Markers = [...initial.markers, marker('tab1', 80)];
+    await fake.saveProject(initial.id, { markers: tab1Markers });
+
+    // Hold Tab 2's save in flight so a second edit lands before conflict settles.
+    const realSave = vi.mocked(fake.saveProject).getMockImplementation()!;
+    const gate = deferred<void>();
+    vi.mocked(fake.saveProject).mockImplementationOnce(async (id, update, options) => {
+      await gate.promise;
+      return realSave(id, update, options);
+    });
+
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2-a', 40)] }));
+    await vi.advanceTimersByTimeAsync(500);
+
+    // Second edit lands while the first save is still in flight and its debounce elapses.
+    autosave.mutate((c) => ({ ...c, markers: [...c.markers, marker('tab2-b', 50)] }));
+    await vi.advanceTimersByTimeAsync(500);
+
+    gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    // Let microtasks for getProject settle.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(autosave.status()).toBe('conflict');
+    expect(autosave.get().markers.map((m) => m.id)).toEqual(['m1', 'm2', 'tab2-a', 'tab2-b']);
+    expect(fake.get(initial.id)?.markers).toEqual(tab1Markers);
   });
 });
 

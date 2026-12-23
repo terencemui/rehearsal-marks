@@ -5114,3 +5114,265 @@ describe('a correction made while the recording plays is applied or explained (T
     expect(screen.queryByRole('alert')).toBeNull();
   });
 });
+
+describe('MarkingsPage — partial saves and cross-tab conflicts (T126)', () => {
+  it('preserves a rename made in My Projects when an already-open Markings page edits a marker, with no conflict', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Another tab renames the project in My Projects (unconditional write).
+    await api.saveProject('p1', { name: 'Brahms — Renamed in Workspace' });
+
+    // Edit a marker on the already-open Markings page.
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(api.get('p1')?.name).toBe('Brahms — Renamed in Workspace');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+  });
+
+  it('causes no conflict when a maintainer changes publication status during an edit', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'pending',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Maintainer publishes the project while the owner is editing it.
+    api.moderate('p1', 'published');
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows the conflict alert when another tab edited markers, keeps further edits local, and arms both leave guards', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 45),
+    });
+    const { container, currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    // Tab 1 adds a marker and saves.
+    const tab1Markers = [marker('m1', 10), marker('m2', 20), marker('tab1', 80, ['Other tab'])];
+    await api.saveProject('p1', { markers: tab1Markers });
+
+    // Tab 2 (this page) deletes marker A; autosave hits the conflict.
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('This project was changed in another tab or device.');
+    expect(within(alert).getByRole('button', { name: 'Load that version' })).toBeInTheDocument();
+    expect(within(alert).getByRole('button', { name: 'Keep this version' })).toBeInTheDocument();
+    // Server still holds tab 1's work.
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+
+    const callsAtConflict = vi.mocked(api.saveProject).mock.calls.length;
+
+    // Further edits stay on the page and trigger no write.
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    expect(markerRows(container)).toHaveLength(2);
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsAtConflict);
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+
+    // Both leave guards are armed.
+    expect(closeTheTab()).toBe(true);
+    await navigateTo('/privacy');
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Stay' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'This project was changed in another tab or device.',
+    );
+  });
+
+  it('Load that version drops local edits, shows the server’s markings with a clean status, and disarms both leave guards', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    const tab1Markers = [
+      marker('m1', 10, ['Server A']),
+      marker('m2', 20),
+      marker('tab1', 80, ['Server C']),
+    ];
+    await api.saveProject('p1', { markers: tab1Markers });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+
+    await user.click(screen.getByRole('button', { name: 'Load that version' }));
+
+    await waitFor(() => expect(markerRows(container)).toHaveLength(3));
+    expect(screen.getByText('Server A')).toBeInTheDocument();
+    expect(screen.getByText('Server C')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+    expect(closeTheTab()).toBe(false);
+
+    // Navigating away no longer prompts.
+    await navigateTo('/privacy');
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/privacy');
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+  });
+
+  it('Keep this version writes only this page’s changed fields (preserving a concurrent rename) and disarms both leave guards', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await api.saveProject('p1', {
+      name: 'Renamed Elsewhere',
+      markers: [marker('m1', 10), marker('m2', 20), marker('tab1', 80)],
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Keep this version' });
+
+    await user.click(screen.getByRole('button', { name: 'Keep this version' }));
+
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(api.get('p1')?.name).toBe('Renamed Elsewhere');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+    expect(closeTheTab()).toBe(false);
+
+    await navigateTo('/privacy');
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/privacy');
+  });
+
+  it('in manual mode, pressing Save hits the same conflict alert, disables Save until resolved, and resolves via Load or Keep', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'published',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    const tab1Markers = [marker('m1', 10), marker('m2', 20), marker('tab1', 80)];
+    await api.saveProject('p1', { markers: tab1Markers });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('This project was changed in another tab or device.');
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(closeTheTab()).toBe(true);
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+
+    await user.click(within(alert).getByRole('button', { name: 'Keep this version' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(closeTheTab()).toBe(false);
+  });
+
+  it('commits an active field draft on Keep this version and drops one on Load that version', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // First conflict: type a draft alias while in conflict and click Keep this version.
+    await api.saveProject('p1', {
+      markers: [marker('m1', 10), marker('m2', 20), marker('tab1', 80)],
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Keep this version' });
+
+    await user.click(markerRows(container)[0]);
+    await user.type(aliasField(container), 'Coda');
+    await user.click(screen.getByRole('button', { name: 'Keep this version' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20, ['Coda'])]));
+
+    // Second conflict: type a draft alias while in conflict and click Load that version.
+    const serverAfter = [marker('m2', 20, ['From Server'])];
+    await api.saveProject('p1', { markers: serverAfter });
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+    await user.click(markerRows(container)[0]);
+    await user.type(aliasField(container), 'Dropped Draft');
+    await user.click(screen.getByRole('button', { name: 'Load that version' }));
+
+    await waitFor(() => expect(markerRows(container)).toHaveLength(1));
+    expect(aliasField(container)).toHaveValue('From Server');
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+    expect(closeTheTab()).toBe(false);
+  });
+
+  it('discarding from the leave prompt while in conflict leaves without writing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    const tab1Markers = [marker('m1', 10), marker('m2', 20), marker('tab1', 80)];
+    await api.saveProject('p1', { markers: tab1Markers });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+
+    const callsBeforeLeave = vi.mocked(api.saveProject).mock.calls.length;
+    await navigateTo('/privacy');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/privacy');
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsBeforeLeave);
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+  });
+});

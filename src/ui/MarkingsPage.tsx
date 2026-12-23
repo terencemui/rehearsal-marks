@@ -140,18 +140,12 @@ export function MarkingsPage({
       autosave: createAutosave(ownedProject, {
         // Content saves never carry `duration`; the measured length is sent
         // separately as a best-effort duration-only correction (T122).
-        // Wrapping the api here reports only actual content writes that
-        // succeeded — never skipped no-ops or duration corrections (T125).
-        save: createProjectSave(
-          {
-            async saveProject(projectId, update) {
-              const saved = await projectsApi.saveProject(projectId, update);
-              onSavedRef.current(projectId);
-              return saved;
-            },
-          },
-          ownedProject,
-        ),
+        // `onSaved` reports only actual content writes (or recovered lost
+        // replies) that succeeded — never skipped no-ops or duration
+        // corrections (T125, T126).
+        save: createProjectSave(projectsApi, ownedProject, {
+          onSaved: () => onSavedRef.current(ownedProject.id),
+        }),
         correctDuration: createDurationSave(projectsApi, ownedProject.id),
         // The save-mode rule (T56, ADR-0007), decided once from the project
         // as the server returned it: a published or rejected public project
@@ -470,29 +464,40 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
   const needsCommit = autosave.mode === 'manual';
   /**
    * Whether the server holds something other than what the record holds —
-   * `dirty` (waiting), `saving` (asked for, unanswered) and `error` (asked for,
-   * refused) alike. The failure counts because the record is still pending;
-   * the in-flight write counts because the commit has been *asked for*, not
-   * made, and a rejection arriving after the page is gone would come back to a
-   * disposed autosave with nothing left to retry it. This is the tab's own
-   * exit's question, in every mode (#136).
+   * `dirty` (waiting), `saving` (asked for, unanswered), `error` (asked for,
+   * refused), and `conflict` (changed elsewhere, awaiting the owner's choice,
+   * T126) alike. The failure and conflict count because the record is still
+   * pending; the in-flight write counts because the commit has been *asked
+   * for*, not made, and a rejection arriving after the page is gone would come
+   * back to a disposed autosave with nothing left to retry it. This is the
+   * tab's own exit's question, in every mode (#136).
    */
   const uncommitted =
-    hasDraft || status === 'dirty' || status === 'saving' || status === 'error';
+    hasDraft ||
+    status === 'dirty' ||
+    status === 'saving' ||
+    status === 'error' ||
+    status === 'conflict';
   /**
    * Whether there is a commit for the Save control to make — `hasDraft` or
-   * `uncommitted` less the write already in flight. Save commits any typed text
-   * first, then writes waiting work or retries a refused save.
+   * `uncommitted` less the write already in flight and an unresolved conflict
+   * (where only Load that version or Keep this version may resolve it, T126).
+   * Save commits any typed text first, then writes waiting work or retries a
+   * refused save.
    */
-  const canCommit = hasDraft || status === 'dirty' || status === 'error';
+  const canCommit =
+    status !== 'conflict' && (hasDraft || status === 'dirty' || status === 'error');
   /**
    * Whether an in-app exit would cost work only the owner can settle (T60) —
    * uncommitted text still sitting in a field in either save mode (T131),
-   * `uncommitted` work in a `manual` record, or any failed save (T83). An
-   * `auto` record with no draft and a write still pending or in flight does
-   * not block because teardown flushes it.
+   * `uncommitted` work in a `manual` record, any failed save (T83), or an
+   * unresolved cross-tab conflict (T126). An `auto` record with no draft and a
+   * write still pending or in flight does not block because teardown flushes
+   * it.
    */
-  const hasWorkToLose = hasDraft || (uncommitted && (needsCommit || status === 'error'));
+  const hasWorkToLose =
+    hasDraft ||
+    (uncommitted && (needsCommit || status === 'error' || status === 'conflict'));
   const blocker = useNavigationBlocker(hasWorkToLose);
   useTabCloseGuard(uncommitted);
 
@@ -1000,7 +1005,24 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         />
       )}
       <div className="markings-save-bar">
-        <SaveStatusLine autosave={autosave} />
+        <SaveStatusLine
+          autosave={autosave}
+          onLoadServerVersion={() => {
+            clearDrafts();
+            setAliasError(null);
+            setTimeError(null);
+            setMovementAddError(null);
+            setMovementNameError(null);
+            setMovementTimeError(null);
+            releasePin();
+            setChosenId(null);
+            autosave.loadServerVersion();
+          }}
+          onKeepLocalVersion={() => {
+            commitDraftEntries();
+            void autosave.keepLocalVersion().catch(() => {});
+          }}
+        />
         {needsCommit && (
           <button
             type="button"

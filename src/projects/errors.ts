@@ -9,6 +9,7 @@ export type ProjectsErrorCode =
   | 'fetch-failed'
   | 'banned'
   | 'not-found'
+  | 'version-mismatch'
   | 'invalid-response';
 
 export class ProjectsError extends Error {
