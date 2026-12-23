@@ -1257,7 +1257,7 @@ select set_config('request.jwt.claims', json_build_object('role', 'anon')::text,
 set local role anon;
 
 select throws_ok(
-  $$select public.is_duration_edit(372, 400)$$,
+  $$select internal.is_duration_edit(372, 400)$$,
   '42501',
   null,
   'anon cannot execute is_duration_edit'
@@ -1276,7 +1276,7 @@ select set_config(
 set local role authenticated;
 
 select is(
-  public.is_duration_edit(372, 400),
+  internal.is_duration_edit(372, 400),
   true,
   'authenticated can execute is_duration_edit'
 );

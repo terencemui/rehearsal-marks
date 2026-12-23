@@ -199,9 +199,10 @@ public visibility, not the private workspace.
 
 ### The trust threshold
 
-One number in `supabase/migrations/20260917000000_init.sql` bounds the queue:
-**3 published public projects to be trusted** — the threshold inside
-`user_is_trusted`. A trusted user's new
+One number bounds the queue: **3 published public projects to be trusted** —
+the threshold inside `internal.user_is_trusted`, defined in
+`supabase/migrations/20261226000000_internal_helpers_and_anon_columns.sql`. To
+change it, add a migration that redefines that function. A trusted user's new
 public projects publish immediately, and their edits to published or rejected
 projects stay out of the queue too — the escape valve. There is no published-
 per-video guard and no submission rate limit anymore: many public projects per
