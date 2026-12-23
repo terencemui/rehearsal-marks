@@ -73,3 +73,36 @@ describe('previousMarker', () => {
     expect(previousMarker([], 5)).toBeNull();
   });
 });
+
+describe('navigation with markers past the recording end', () => {
+  function pastEndMarkers() {
+    return deriveLabels([marker('a', 10), marker('b', 20), marker('c', 4800)]);
+  }
+
+  function clusteredPastEndMarkers() {
+    return deriveLabels([marker('a', 10), marker('b', 20), marker('c', 4800), marker('d', 5000)]);
+  }
+
+  it('jumps forward to a marker past the end from before it', () => {
+    expect(nextMarker(pastEndMarkers(), 20, 372)?.id).toBe('c');
+  });
+
+  it('wraps to the first marker when standing at the end with a marker past it', () => {
+    expect(nextMarker(pastEndMarkers(), 372, 372)?.id).toBe('a');
+    expect(nextMarker(clusteredPastEndMarkers(), 372, 372)?.id).toBe('a');
+  });
+
+  it('walks back past markers stored past the end from the end', () => {
+    expect(previousMarker(pastEndMarkers(), 372, 372)?.id).toBe('b');
+    expect(previousMarker(clusteredPastEndMarkers(), 372, 372)?.id).toBe('b');
+  });
+
+  it('wraps back to the last marker from before the first', () => {
+    expect(previousMarker(pastEndMarkers(), 0, 372)?.id).toBe('c');
+  });
+
+  it('leaves times unbounded when duration is unknown', () => {
+    expect(nextMarker(pastEndMarkers(), 372, 0)?.id).toBe('c');
+    expect(nextMarker(pastEndMarkers(), 372)?.id).toBe('c');
+  });
+});
