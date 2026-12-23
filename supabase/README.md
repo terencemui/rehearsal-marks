@@ -19,6 +19,75 @@ authorization boundary.
   `--include-seed` to apply it, but **`db reset --linked` seeds by default** —
   pass `--no-seed`. Production's first published project is bootstrapped
   separately — see `docs/maintainer-projects.md`.
+- `tests/` — pgTAP tests run against the local database by `npm run test:db`
+  and in CI (see **Database tests** below).
+
+## Database tests
+
+`npm run test:db` runs the pgTAP suite in `supabase/tests/` against the local
+database (`supabase test db --local`). It needs Docker, no hosted credentials,
+and never touches the hosted project. `npm run test` stays unit-only and does
+not need Docker.
+
+Database-only start is enough — you do not need `supabase start` (Studio,
+Auth, Storage, Realtime, and Edge Runtime are not used):
+
+```bash
+npx supabase db start
+npm run test:db
+npx supabase stop
+```
+
+On this repo the database container alone uses roughly 150 MiB of RAM at idle
+(Docker on a 4 GB allocation is plenty). After adding or changing a migration,
+run `npx supabase db reset --local` before `npm run test:db` so the running
+database reflects the updated chain. Only one local stack can run at a time;
+stop it with `npx supabase stop` when finished.
+
+### Adding a test
+
+Add a `*.test.sql` file in `supabase/tests/` and wrap it in a transaction so
+every run starts clean and rolls back:
+
+```sql
+begin;
+select plan(1);
+
+-- Setup as postgres (bypasses RLS and triggers), using @example.com emails
+-- and fixed UUIDs distinct from seed.sql. Do not depend on seed.sql.
+insert into auth.users (
+  id, instance_id, aud, role, email, email_confirmed_at, created_at, updated_at
+) values (
+  '10000000-0000-4000-8000-000000000099',
+  '00000000-0000-0000-0000-000000000000',
+  'authenticated', 'authenticated', 'tester@example.com',
+  now(), now(), now()
+);
+
+-- Act as PostgREST does: set request.jwt.claims, then switch role.
+select set_config(
+  'request.jwt.claims',
+  json_build_object(
+    'sub', '10000000-0000-4000-8000-000000000099',
+    'role', 'authenticated',
+    'aud', 'authenticated'
+  )::text,
+  true
+);
+set local role authenticated;
+
+-- Use throws_ok(..., '42501', null, ...) for refused privileges and
+-- results_eq / is / is_empty for allowed and RLS-filtered queries.
+select ok(true, 'example assertion');
+
+reset role;
+select * from finish();
+rollback;
+```
+
+For `anon`, omit `sub` and set `'role', 'anon'` with `set local role anon;`.
+Call `reset role;` before inserting fixtures or inspecting state that RLS
+hides. Run a single file with `npx supabase test db --local supabase/tests/<file>.test.sql`.
 
 ## Wiring the app
 

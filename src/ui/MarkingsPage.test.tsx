@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { createAudioController, YouTubePlaybackError } from '../audio';
 import type { LoadOptions } from '../audio';
-import { YouTubePlaybackError } from '../audio';
 import { canonicalYouTubeUrl } from '../domain';
 import type { ServerProject } from '../projects/types';
 import { renderApp } from '../test/app-fixture';
@@ -465,20 +465,146 @@ describe('the markings page opens on a project and plays it (T55)', () => {
     expect(controller.getCurrentTime()).toBe(10);
   });
 
-  it('writes nothing — not even the recording length it measures', async () => {
-    // The page's one in-memory mutation is stamping the measured duration, as
-    // the practice surface does; under ADR-0006 duration is not a persisted
-    // field, so the save wire skips it and the server row is untouched however
-    // long the visit lasts.
+  it('corrects a bare project’s zero length quietly on load without dirtying the page', async () => {
+    // A bare project starts with duration 0 (oEmbed reports no length). The
+    // embed's measurement updates the timeline and sends a single duration-only
+    // correction on its own — never as unsaved work, never enabling Save,
+    // never prompting on exit, and never changing publication status.
     const api = fakeProjectsApi();
     api.seed(project({ duration: 0 }));
     const controller = mockController({ load: vi.fn(async () => ({ duration: 372.5 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(screen.getByRole('slider', { name: 'Recording timeline' })).toHaveAttribute(
+      'aria-valuemax',
+      '372.5',
+    );
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenCalledWith('p1', { duration: 372.5 });
+    expect(api.get('p1')?.duration).toBe(372.5);
+    expect(api.get('p1')?.publicationStatus).toBe('published');
+
+    const beforeUnload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(beforeUnload);
+    expect(beforeUnload.defaultPrevented).toBe(false);
+
+    await navigateTo('/privacy');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(currentPath()).toBe('/privacy');
+  });
+
+  it('corrects a published project’s length within 2 seconds quietly without unsaved state or review return', async () => {
+    const api = fakeProjectsApi();
+    api.seed(project({ duration: 372, publicationStatus: 'published' }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372.741 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(screen.getByRole('slider', { name: 'Recording timeline' })).toHaveAttribute(
+      'aria-valuemax',
+      '372.741',
+    );
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenCalledWith('p1', { duration: 372.741 });
+    expect(api.get('p1')?.duration).toBe(372.741);
+    expect(api.get('p1')?.publicationStatus).toBe('published');
+
+    const beforeUnload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(beforeUnload);
+    expect(beforeUnload.defaultPrevented).toBe(false);
+
+    await navigateTo('/privacy');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(currentPath()).toBe('/privacy');
+  });
+
+  it('uses a measured length more than 2 seconds away for the session without sending a correction', async () => {
+    const api = fakeProjectsApi();
+    api.seed(project({ duration: 372 }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 400 })) });
     const { unmount } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
     await waitForPlayerSettled();
 
-    expect(api.get('p1')?.duration).toBe(0);
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(screen.getByRole('slider', { name: 'Recording timeline' })).toHaveAttribute(
+      'aria-valuemax',
+      '400',
+    );
+    await pastDebounce();
     unmount();
-    await waitFor(() => expect(api.saveProject).not.toHaveBeenCalled());
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(api.get('p1')?.duration).toBe(372);
+  });
+
+  it('shows nothing when a duration correction fails, and saves a later edit normally without duration', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ duration: 372, markers: [marker('m1', 10)] }));
+    api.failNext('saveProject');
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372.741 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenNthCalledWith(1, 'p1', { duration: 372.741 });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Save failed.')).toBeNull();
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(2));
+    const contentPayload = vi.mocked(api.saveProject).mock.calls[1][1];
+    expect(contentPayload).not.toHaveProperty('duration');
+    expect(contentPayload.markers).toEqual([]);
+  });
+
+  it('saves an edit made during a slow duration correction without duration and without waiting for it', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ duration: 372, markers: [marker('m1', 10)] }));
+    let releaseCorrection: () => void = () => undefined;
+    vi.mocked(api.saveProject).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseCorrection = () => resolve(project({ duration: 372.741, markers: [marker('m1', 10)] }));
+        }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372.741 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenNthCalledWith(1, 'p1', { duration: 372.741 });
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(2));
+    const contentPayload = vi.mocked(api.saveProject).mock.calls[1][1];
+    expect(contentPayload).not.toHaveProperty('duration');
+    expect(contentPayload.markers).toEqual([]);
+
+    releaseCorrection();
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(2));
   });
 
   it('shows the not-found surface for a URL that names no row', async () => {
@@ -849,13 +975,14 @@ describe('a mark can be corrected: nudge and typed time (T57)', () => {
     await user.type(field, '1:2:3:4');
     await user.keyboard('{Enter}');
 
-    // The rule is the domain's, and so is the sentence explaining it — shown
-    // inside the block that holds the field that caused it, not down beside the
-    // alias field's own complaint.
+    // The rule is the domain's, and so is the sentence explaining it — shown on
+    // the marker's own row, outside the correction block, so it stays visible
+    // even if playback moves the block away (T131).
     const guidance = await screen.findByRole('alert');
     expect(guidance).toHaveTextContent(/invalid time "1:2:3:4"/i);
     expect(guidance).toHaveTextContent(/use seconds like/i);
-    expect(guidance.closest('.markings-correct')).not.toBeNull();
+    expect(guidance.closest('.markings-correct')).toBeNull();
+    expect(guidance.closest('li')).toBe(markerRows(container)[0].closest('li'));
     // The refused text is not what the mark holds: the field goes back to the
     // time it does hold, and nothing was written — and nothing was sought
     // either, since the mark did not move to seek to.
@@ -3347,6 +3474,53 @@ describe('leaving with unsaved changes (T60)', () => {
     expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
   });
 
+  it('Save, edit, Discard writes only the first save’s content — the discarded edit stays discarded (T121)', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    // Hold the first commit open while the owner makes a second edit and
+    // leaves by choosing Discard.
+    const realSave = vi.mocked(api.saveProject).getMockImplementation();
+    if (realSave === undefined) throw new Error('Expected fakeProjectsApi saveProject implementation.');
+    let landFirstSave: (() => void) | undefined;
+    vi.mocked(api.saveProject).mockImplementationOnce(
+      (id, update) =>
+        new Promise<ServerProject>((resolve) => {
+          landFirstSave = () => resolve(realSave(id, update));
+        }),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+
+    // Edit again while the first save is still in flight, then leave and discard.
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await navigateTo('/privacy');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    await screen.findByRole('heading', { name: 'Privacy policy' });
+    expect(currentPath()).toBe('/privacy');
+
+    // The first save completing must not trigger a second write for the
+    // discarded edit.
+    await act(async () => {
+      landFirstSave?.();
+    });
+    await pastDebounce();
+
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+    expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]);
+  });
+
   it('asks the browser before the tab is closed or reloaded, while work is uncommitted', async () => {
     const user = userEvent.setup();
     const api = fakeProjectsApi();
@@ -3726,6 +3900,275 @@ describe('the delete control is a trash glyph (T66)', () => {
     expect(markerRows(container)).toHaveLength(3);
     await pastDebounce();
     expect(api.get('p1')?.movements.map((m) => m.name)).toEqual(['II. Adagio']);
+  });
+});
+
+describe('playhead holds its requested position over a lagging YouTube embed (T116)', () => {
+  interface LaggingPlayerEvents {
+    onReady?: () => void;
+    onStateChange?: (payload: number | { data: number }) => void;
+    onError?: (payload: number | { data: number }) => void;
+  }
+
+  class LaggingYouTubePlayer {
+    readonly events: LaggingPlayerEvents;
+    currentTime = 0;
+    duration = 120;
+    playerState = 5; // CUED
+    seekLagMs = 300;
+    private readonly pending: number[] = [];
+
+    constructor(_host: HTMLElement, options: { events: LaggingPlayerEvents }) {
+      this.events = options.events;
+      laggingPlayers.push(this);
+    }
+
+    getCurrentTime = () => this.currentTime;
+    getDuration = () => this.duration;
+    getPlayerState = () => this.playerState;
+    playVideo = () => {
+      this.playerState = 1;
+      this.events.onStateChange?.(1);
+    };
+    pauseVideo = () => {
+      this.playerState = 2;
+      this.events.onStateChange?.(2);
+    };
+    seekTo = (time: number) => {
+      if (this.playerState !== 2) this.playerState = 3;
+      const id = window.setTimeout(() => {
+        this.currentTime = time;
+      }, this.seekLagMs);
+      this.pending.push(id);
+    };
+    setVolume = vi.fn();
+    destroy = () => {
+      for (const id of this.pending) window.clearTimeout(id);
+      this.pending.length = 0;
+    };
+  }
+
+  const laggingPlayers: LaggingYouTubePlayer[] = [];
+
+  async function mountWithRealController(record: ServerProject) {
+    laggingPlayers.length = 0;
+    vi.stubGlobal('YT', { Player: LaggingYouTubePlayer });
+    const api = fakeProjectsApi();
+    api.seed(record);
+    const controller = createAudioController();
+    const view = renderApp({ api, controller, initialEntry: `/projects/${record.id}/markings` });
+    // Flush async getProject -> mount MarkingsSurface -> loadYouTubeSource -> YT.Player.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const player = laggingPlayers.at(-1)!;
+    return { ...view, api, controller, player };
+  }
+
+  async function readyPlayer(player: LaggingYouTubePlayer): Promise<void> {
+    await act(async () => {
+      player.events.onReady?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  it('moves four marks on four ↓ presses 100ms apart (paused and playing) and 10s on two → presses with 300ms lag', async () => {
+    vi.useFakeTimers();
+    try {
+      const record = project({
+        visibility: 'private',
+        duration: 120,
+        markers: [
+          marker('m1', 10),
+          marker('m2', 20),
+          marker('m3', 30),
+          marker('m4', 40),
+          marker('m5', 50),
+        ],
+      });
+
+      // Paused: four ↓ presses 100ms apart move four marks (10 -> 20 -> 30 -> 40).
+      const paused = await mountWithRealController(record);
+      await readyPlayer(paused.player);
+      paused.player.playerState = 2; // PAUSED
+      for (let i = 0; i < 4; i++) {
+        act(() => {
+          fireEvent.keyDown(window, { key: 'ArrowDown' });
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+        });
+      }
+      expect(paused.controller.getCurrentTime()).toBe(40);
+      expect(paused.controller.getPlaybackState().currentTime).toBe(40);
+      paused.unmount();
+
+      // Playing: four ↓ presses 100ms apart move four marks (10 -> 20 -> 30 -> 40).
+      const playing = await mountWithRealController(record);
+      await readyPlayer(playing.player);
+      act(() => {
+        playing.player.playVideo();
+      });
+      for (let i = 0; i < 4; i++) {
+        act(() => {
+          fireEvent.keyDown(window, { key: 'ArrowDown' });
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+        });
+      }
+      expect(playing.controller.getCurrentTime()).toBe(40);
+      expect(playing.controller.getPlaybackState().currentTime).toBe(40);
+      playing.unmount();
+
+      // Cold player: two → presses 100ms apart move 10 seconds, not 5.
+      const cold = await mountWithRealController(record);
+      await readyPlayer(cold.player);
+      cold.player.playerState = 5; // CUED (cold)
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+      });
+      expect(cold.controller.getCurrentTime()).toBe(10);
+      expect(cold.controller.getPlaybackState().currentTime).toBe(10);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('nudges the same mark twice on two ] presses even when a 250ms poll lands inside the 300ms lag', async () => {
+    vi.useFakeTimers();
+    try {
+      const record = project({
+        visibility: 'private',
+        duration: 120,
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      });
+      const { container, controller, player } = await mountWithRealController(record);
+      await readyPlayer(player);
+      player.playerState = 2; // PAUSED
+
+      // Land on mark B at 20s first.
+      act(() => {
+        controller.seek(20);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(player.currentTime).toBe(20);
+
+      // First ]: mark B moves 20.0 -> 20.1; seek(20.1) is now in flight (300ms lag).
+      act(() => {
+        fireEvent.keyDown(window, { key: ']' });
+      });
+      expect(rowTimes(container)).toEqual(['00:10', '00:20.100', '00:30']);
+
+      // A 250ms poll lands while the embed still reports 20.0 — must not drop
+      // the active row back to mark A at 10s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(player.currentTime).toBe(20);
+
+      // Second ]: must nudge mark B again to 20.2, leaving A (10) and C (30) untouched.
+      act(() => {
+        fireEvent.keyDown(window, { key: ']' });
+      });
+      expect(rowTimes(container)).toEqual(['00:10', '00:20.200', '00:30']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the correction block on a mark chosen on a movement boundary through the 300ms lag', async () => {
+    vi.useFakeTimers();
+    try {
+      const record = markOnMovementStart({ duration: 120 });
+      const { container, player } = await mountWithRealController(record);
+      await readyPlayer(player);
+      player.playerState = 2; // PAUSED
+
+      // Click marker A (at 15s, standing on movement I. Allegro's start at 15s).
+      act(() => {
+        fireEvent.click(markerRows(container)[0]);
+      });
+      expect(within(correctingRow(container)!).getByText('A')).toBeInTheDocument();
+      expect(screen.getByRole('group', { name: 'Correct marker A' })).toBeInTheDocument();
+
+      // A 250ms poll lands while the embed still reports 0 — the chosen mark
+      // must keep the correction block instead of handing it back to the boundary.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(player.currentTime).toBe(0);
+      expect(screen.getByRole('group', { name: 'Correct marker A' })).toBeInTheDocument();
+
+      // Once the embed lands at 15s and another poll ticks, marker A still owns it.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(player.currentTime).toBe(15);
+      expect(screen.getByRole('group', { name: 'Correct marker A' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('after a failed load, ↓ walks from the shown playhead, → adds 5s each time, and M marks the shown position', async () => {
+    vi.useFakeTimers();
+    try {
+      const record = project({
+        visibility: 'private',
+        duration: 120,
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      });
+      const { container, controller, player } = await mountWithRealController(record);
+      await act(async () => {
+        player.events.onError?.(101);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Put the shown playhead on 0:20 (embed still reports 0).
+      act(() => {
+        fireEvent.click(markerRows(container)[1]);
+      });
+      expect(controller.getPlaybackState().currentTime).toBe(20);
+      expect(controller.getCurrentTime()).toBe(20);
+
+      // ↓ walks from 20 to 30, not back to 10.
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowDown' });
+      });
+      expect(controller.getPlaybackState().currentTime).toBe(30);
+
+      // → adds five seconds each time: 30 -> 35 -> 40.
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+      });
+      expect(controller.getPlaybackState().currentTime).toBe(35);
+      act(() => {
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+      });
+      expect(controller.getPlaybackState().currentTime).toBe(40);
+
+      // M places a new mark at the shown position (40s), not 0:00.
+      act(() => {
+        fireEvent.keyDown(window, { key: 'm' });
+      });
+      expect(rowTimes(container)).toEqual(['00:10', '00:20', '00:30', '00:40.000']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -4153,5 +4596,521 @@ describe('Owner-only markings page and non-owner redirect (T124)', () => {
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
     expect(controller.destroy).not.toHaveBeenCalled();
     expect(api.getProject).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a correction made while the recording plays is applied or explained (T131)', () => {
+  it('shows a refused marker time alert once on its own row after playback passes another mark', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(markerRows(container)[0]);
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '5:');
+
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+    expect(within(correctingRow(container)!).getByText('A')).toBeInTheDocument();
+
+    await user.keyboard('{Enter}');
+
+    // Playback moves the block to B, but A's own row keeps the single alert.
+    expect(within(correctingRow(container)!).getByText('B')).toBeInTheDocument();
+    const alerts = screen.getAllByRole('alert');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/invalid time "5:"/i);
+    expect(alerts[0].closest('li')).toBe(markerRows(container)[0].closest('li'));
+    expect(alerts[0].closest('.markings-correct')).toBeNull();
+    expect(rowTimes(container)).toEqual(['00:10', '00:20.000']);
+    await pastDebounce();
+    expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([10, 20]);
+
+    // Selecting a different row leaves A's complaint standing.
+    await user.click(markerRows(container)[1]);
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+
+    // Selecting A again clears it.
+    await user.click(markerRows(container)[0]);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows a refused movement time alert once with its header after playback moves on', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        markers: [marker('m1', 10), marker('m2', 20)],
+        movements: [{ id: 'mv1', name: 'I. Allegro', start: 15 }],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(movementJumps(container)[0]);
+    const field = screen.getByLabelText('Time for movement I. Allegro');
+    await user.clear(field);
+    await user.type(field, '5:');
+
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+    await user.keyboard('{Enter}');
+
+    // The block moved to the first marker inside movement I (labelled A since
+    // labels restart per movement), while the movement header keeps the alert.
+    expect(within(correctingRow(container)!).getByText('A')).toBeInTheDocument();
+    expect(rowTimes(container)).toEqual(['00:10', '00:20.000']);
+    const alerts = screen.getAllByRole('alert');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/invalid time "5:"/i);
+    expect(alerts[0].closest('li')).toBe(
+      container.querySelector('.markings-movement-header')!.closest('li'),
+    );
+    expect(alerts[0].closest('.markings-correct')).toBeNull();
+    expect(movementTimes(container)).toEqual(['00:15']);
+    await pastDebounce();
+    expect(api.get('p1')?.movements[0].start).toBe(15);
+
+    // Selecting the movement header again clears its alert.
+    await user.click(movementJumps(container)[0]);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('applies a nudge clicked while playing after playback passes B, with no typed text', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(markerRows(container)[0]);
+    await user.click(timeField(container));
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+
+    const plusHalf = nudgeControl('+0.5s');
+    await user.pointer({ keys: '[MouseLeft>]', target: plusHalf });
+    await user.pointer({ keys: '[/MouseLeft]' });
+
+    expect(controller.getCurrentTime()).toBeCloseTo(10.5);
+    await waitFor(() => expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([10.5, 20]));
+
+    // After the nudge the block follows the playhead again.
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+    expect(within(correctingRow(container)!).getByText('B')).toBeInTheDocument();
+  });
+
+  it('commits valid typed text before applying a nudge clicked after playback passes B', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(markerRows(container)[0]);
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '12');
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+
+    const plusHalf = nudgeControl('+0.5s');
+    await user.pointer({ keys: '[MouseLeft>]', target: plusHalf });
+    await user.pointer({ keys: '[/MouseLeft]' });
+
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(controller.getCurrentTime()).toBeCloseTo(12.5);
+    await waitFor(() => expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([12.5, 20]));
+  });
+
+  it('explains refused typed text and nudges the stored time when +0.5s is clicked after playback passes B', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(markerRows(container)[0]);
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '5:');
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+
+    const plusHalf = nudgeControl('+0.5s');
+    await user.pointer({ keys: '[MouseLeft>]', target: plusHalf });
+    await user.pointer({ keys: '[/MouseLeft]' });
+
+    expect(controller.getCurrentTime()).toBeCloseTo(10.5);
+    await waitFor(() => expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([10.5, 20]));
+    const alerts = screen.getAllByRole('alert');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/invalid time "5:"/i);
+    expect(alerts[0].closest('li')).toBe(markerRows(container)[0].closest('li'));
+    expect(alerts[0].closest('.markings-correct')).toBeNull();
+  });
+
+  it('commits typed text before nudging even when the button does not blur the field (Safari)', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(markerRows(container)[0]);
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '12');
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+
+    // Synthetic click without blur mirrors Safari not focusing buttons on click.
+    fireEvent.click(nudgeControl('+0.5s'));
+
+    expect(controller.getCurrentTime()).toBeCloseTo(12.5);
+    await waitFor(() => expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([12.5, 20]));
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+    expect(within(correctingRow(container)!).getByText('B')).toBeInTheDocument();
+  });
+
+  it('shows refusal and nudges stored time on Safari-style click without blur', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(markerRows(container)[0]);
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '5:');
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+
+    fireEvent.click(nudgeControl('+0.5s'));
+
+    expect(controller.getCurrentTime()).toBeCloseTo(10.5);
+    await waitFor(() => expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([10.5, 20]));
+    expect(screen.getByRole('alert')).toHaveTextContent(/invalid time "5:"/i);
+  });
+
+  it('applies a movement nudge clicked after playback moves on', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        markers: [marker('m1', 10), marker('m2', 20)],
+        movements: [{ id: 'mv1', name: 'I. Allegro', start: 15 }],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(movementJumps(container)[0]);
+    await user.click(screen.getByLabelText('Time for movement I. Allegro'));
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+
+    const plusHalf = nudgeControl('+0.5s');
+    await user.pointer({ keys: '[MouseLeft>]', target: plusHalf });
+    await user.pointer({ keys: '[/MouseLeft]' });
+
+    expect(controller.getCurrentTime()).toBeCloseTo(15.5);
+    await waitFor(() => expect(api.get('p1')?.movements[0].start).toBeCloseTo(15.5));
+    expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([10, 20]);
+  });
+
+  it('leaves the row as it was until the press on a nudge ends, so the button cannot move from under it', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    await user.clear(timeField(container));
+    await user.type(timeField(container), '5:');
+
+    // Mouse-down blurs the field. A refusal drawn now would push the button
+    // down, and a browser gives no click to a button that has moved away.
+    await user.pointer({ keys: '[MouseLeft>]', target: nudgeControl('+0.5s') });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(timeField(container)).toHaveValue('5:');
+
+    // Released elsewhere, the text is settled the way any blur settles it.
+    await user.pointer({ keys: '[/MouseLeft]', target: document.body });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/invalid time "5:"/i);
+    expect(timeField(container)).toHaveValue('00:10.000');
+  });
+
+  it('keeps the caret in the field while Save changes is pressed, and on Stay', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, go, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/privacy',
+    });
+    await navigateTo('/projects/p1/markings');
+    await waitForPlayerSettled();
+    await user.click(markerRows(container)[0]);
+    await user.type(aliasField(container), 'Recap');
+
+    await go(-1);
+    await user.click(screen.getByRole('button', { name: 'Stay' }));
+    expect(aliasField(container)).toHaveFocus();
+
+    // A blur on mouse-down would commit early and move the button.
+    await user.pointer({
+      keys: '[MouseLeft>]',
+      target: screen.getByRole('button', { name: 'Save changes' }),
+    });
+    expect(aliasField(container)).toHaveFocus();
+    await user.pointer({ keys: '[/MouseLeft]' });
+    await waitFor(() => expect(api.get('p1')?.markers[0].aliases).toEqual(['Recap']));
+  });
+
+  it('does not nudge when pointer drags off the button and releases elsewhere', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(markerRows(container)[0]);
+    await user.click(timeField(container));
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+
+    const plusHalf = nudgeControl('+0.5s');
+    await user.pointer({ keys: '[MouseLeft>]', target: plusHalf });
+    await user.pointer({ keys: '[/MouseLeft]', target: document.body });
+
+    await waitFor(() =>
+      expect(within(correctingRow(container)!).getByText('B')).toBeInTheDocument(),
+    );
+    expect(api.get('p1')?.markers.map((m) => m.time)).toEqual([10, 20]);
+  });
+
+  it('enables Save changes while typing an alias on a published project and saves it', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    // Public and published: manual save mode.
+    api.seed(project({ markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    const save = screen.getByRole('button', { name: 'Save changes' });
+    expect(save).toBeDisabled();
+
+    await user.click(markerRows(container)[0]);
+    const field = aliasField(container);
+    await user.type(field, 'Recap');
+
+    expect(save).toBeEnabled();
+    await user.click(save);
+
+    await waitFor(() => expect(api.get('p1')?.markers[0].aliases).toEqual(['Recap']));
+    expect(save).toBeDisabled();
+  });
+
+  it('saves an uncommitted alias when Save changes is clicked without blurring (Safari)', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    const field = aliasField(container);
+    await user.type(field, 'Recap');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(api.get('p1')?.markers[0].aliases).toEqual(['Recap']));
+  });
+
+  it('prompts on Back and beforeunload with typed text in auto mode; Stay keeps it, Discard drops it, clearing disarms', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath, go, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/privacy',
+    });
+    await navigateTo('/projects/p1/markings');
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    const field = aliasField(container);
+    await user.type(field, 'Recap');
+
+    expect(closeTheTab()).toBe(true);
+    await go(-1);
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+    // Stay keeps the uncommitted text without writing it.
+    await user.click(screen.getByRole('button', { name: 'Stay' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(aliasField(container)).toHaveValue('Recap');
+    expect(api.get('p1')?.markers[0].aliases).toEqual([]);
+
+    // Clearing back to the stored value removes both prompts.
+    await user.clear(aliasField(container));
+    expect(closeTheTab()).toBe(false);
+
+    // Re-typing re-arms, and Discard leaves without writing.
+    await user.type(aliasField(container), 'Recap');
+    await go(-1);
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/privacy');
+    await pastDebounce();
+    expect(api.get('p1')?.markers[0].aliases).toEqual([]);
+  });
+
+  it('prompts on Back and beforeunload with typed text in manual mode; Stay keeps it, Discard drops it, clearing disarms', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath, go, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/privacy',
+    });
+    await navigateTo('/projects/p1/markings');
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    const field = aliasField(container);
+    await user.type(field, 'Recap');
+
+    expect(closeTheTab()).toBe(true);
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+    await go(-1);
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Stay' }));
+    expect(aliasField(container)).toHaveValue('Recap');
+    expect(api.get('p1')?.markers[0].aliases).toEqual([]);
+
+    await user.clear(aliasField(container));
+    expect(closeTheTab()).toBe(false);
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+
+    await user.type(aliasField(container), 'Recap');
+    await go(-1);
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/privacy');
+    expect(api.get('p1')?.markers[0].aliases).toEqual([]);
+  });
+
+  it('treats uncommitted movement name and time edits as unsaved work too', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        markers: [marker('m1', 10)],
+        movements: [{ id: 'mv1', name: 'I. Allegro', start: 15 }],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath, go, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/privacy',
+    });
+    await navigateTo('/projects/p1/markings');
+    await waitForPlayerSettled();
+
+    const nameInput = movementNameFields(container)[0];
+    await user.type(nameInput, ' ma non troppo');
+    expect(closeTheTab()).toBe(true);
+    await go(-1);
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Stay' }));
+    expect(movementNameFields(container)[0]).toHaveValue('I. Allegro ma non troppo');
+
+    await user.clear(movementNameFields(container)[0]);
+    await user.type(movementNameFields(container)[0], 'I. Allegro');
+    expect(closeTheTab()).toBe(false);
+
+    await user.click(movementJumps(container)[0]);
+    await user.type(screen.getByLabelText('Time for movement I. Allegro'), ' ');
+    expect(closeTheTab()).toBe(true);
+    await go(-1);
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/privacy');
+    await pastDebounce();
+    expect(api.get('p1')?.movements[0].name).toBe('I. Allegro');
+    expect(api.get('p1')?.movements[0].start).toBe(15);
+  });
+
+  it('keeps stepping from one field of a row to the other as one edit', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ playing: true, duration: 372 }));
+
+    await user.click(markerRows(container)[0]);
+    await user.type(aliasField(container), 'Recap');
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+
+    await user.tab();
+    expect(timeField(container)).toHaveFocus();
+    expect(correctingRow(container)).toBe(markerRows(container)[0].closest('li'));
+
+    await user.tab();
+    expect(within(correctingRow(container)!).getByText('B')).toBeInTheDocument();
+    await waitFor(() => expect(api.get('p1')?.markers[0].aliases).toEqual(['Recap']));
+  });
+
+  it('clears a refused marker time alert when that marker is removed', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '5:{Enter}');
+    expect(screen.getByRole('alert')).toHaveTextContent(/invalid time "5:"/i);
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

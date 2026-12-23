@@ -31,17 +31,26 @@
 }
 
 .not-found-sign-in {
-  border: 1px solid #0f766e;
-  border-radius: 6px;
-  background: #0f766e;
-  padding: 6px 12px;
-  font: 600 14px/20px system-ui, sans-serif;
-  color: #fff;
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--pencil);
+  border-radius: 0;
+  background: var(--pencil);
+  font: 600 13px/1 var(--sans);
+  color: var(--paper);
   cursor: pointer;
 }
 
-.not-found-sign-in:hover {
-  background: #0d6259;
+.not-found-sign-in:hover,
+.not-found-sign-in:focus-visible {
+  border-color: var(--ink);
+  background: var(--ink);
+}
+
+.not-found-sign-in:focus-visible {
+  outline: 2px solid var(--pencil);
+  outline-offset: 2px;
 }
 
 .not-found-back {
