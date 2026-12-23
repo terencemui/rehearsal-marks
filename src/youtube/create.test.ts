@@ -94,6 +94,37 @@ describe('createProjectFromYouTubeLink', () => {
     expect(outcome.ok && outcome.project.name).toBe(TITLE);
   });
 
+  it('shortens an over-long video title to the name and recording-title limits instead of failing', async () => {
+    const mediumTitle = 'm'.repeat(300);
+    const medium = dependencies({ fetchTitle: async () => mediumTitle });
+    const mediumOutcome = await createProjectFromYouTubeLink(CANONICAL, medium.deps);
+    expect(mediumOutcome.ok).toBe(true);
+    expect(medium.created[0].name).toBe('m'.repeat(200));
+    expect(medium.created[0].recordingTitle).toBe(mediumTitle);
+
+    const longTitle = 'l'.repeat(600);
+    const long = dependencies({ fetchTitle: async () => longTitle });
+    const longOutcome = await createProjectFromYouTubeLink(CANONICAL, long.deps);
+    expect(longOutcome.ok).toBe(true);
+    expect(long.created[0].name).toBe('l'.repeat(200));
+    expect(long.created[0].recordingTitle).toBe('l'.repeat(500));
+  });
+
+  it('does not split a surrogate pair or leave trailing whitespace when shortening a video title', async () => {
+    // 199 ASCII chars + one 2-unit emoji (total 201 UTF-16 units) must cut before the emoji.
+    const emojiBoundary = `${'a'.repeat(199)}🎼tail`;
+    const emoji = dependencies({ fetchTitle: async () => emojiBoundary });
+    await createProjectFromYouTubeLink(CANONICAL, emoji.deps);
+    expect(emoji.created[0].name).toBe('a'.repeat(199));
+    expect(emoji.created[0].name.length).toBeLessThanOrEqual(200);
+
+    // Trailing whitespace before the cut is trimmed so the shortened title is clean.
+    const paddedCut = `${'b'.repeat(195)}     extra words beyond two hundred`;
+    const padded = dependencies({ fetchTitle: async () => paddedCut });
+    await createProjectFromYouTubeLink(CANONICAL, padded.deps);
+    expect(padded.created[0].name).toBe('b'.repeat(195));
+  });
+
   it('creates a bare timeline: no markers, no movements, a zero duration', async () => {
     // Nothing decodes and nothing is copied in (T51): the owner's marks are
     // their own. Duration is 0 because oEmbed reports none; the embed corrects

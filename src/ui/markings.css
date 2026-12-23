@@ -352,9 +352,9 @@
   background: var(--wash);
 }
 
-/* A refusal, under the row that caused it — the alias's, or the exact time's
-   inside the correction block below. Read in the direction's one alert ink
-   (T96), the same red the trash and a refused boundary read in. */
+/* A refusal, under the row that caused it — the alias's, the movement name's,
+   or the exact time's (T131). Read in the direction's one alert ink (T96), the
+   same red the trash and a refused boundary read in. */
 .markings-row-error {
   margin: 2px 0 4px 16px;
   font: 400 12px/17px var(--sans);
@@ -463,13 +463,6 @@
 .markings-nudge:hover {
   border-color: var(--pencil);
   color: var(--pencil);
-}
-
-/* The refused time's guidance, on its own line under the field it belongs to —
-   the block's inset is the indent, so it does not take the row error's. */
-.markings-correct .markings-row-error {
-  flex-basis: 100%;
-  margin: 0;
 }
 
 /* The empty column beside the recording. It sits where the markers panel

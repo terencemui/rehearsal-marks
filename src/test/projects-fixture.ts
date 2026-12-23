@@ -2,7 +2,14 @@ import { vi } from 'vitest';
 import { ProjectsError } from '../projects/errors';
 import type { ProjectsApi, PublicProject, PublicProjectSummary } from '../projects/api';
 import { summarizeProject } from '../projects/types';
-import type { ProjectSummary, ProjectUpdate, ProjectValues, ServerProject } from '../projects/types';
+import type {
+  ProjectRead,
+  ProjectSummary,
+  ProjectUpdate,
+  ProjectValues,
+  SaveProjectOptions,
+  ServerProject,
+} from '../projects/types';
 import type { ProjectVisibility, PublicationStatus } from '../projects/types';
 import type { Naming } from '../projects';
 
@@ -23,8 +30,10 @@ export const DEFAULT_OWNER = 'u1';
  * Each seeded project has an owner (`DEFAULT_OWNER` unless specified), and the
  * fake holds a current User (`DEFAULT_OWNER` by default, `null` for anonymous):
  * - `listMyProjects` returns only the current User's own projects.
- * - `getProject` follows the RLS read policy: the current User's own rows in
- *   every status and visibility, plus any owner's published public rows.
+ * - `getProject` follows the RLS read policy and reports ownership from
+ *   `currentUser`: `owned` for the current User's own rows in every status and
+ *   visibility, `not-owned` for another owner's published public rows (or
+ *   while anonymous), and `missing` otherwise.
  * - Writes (`saveProject`, `setVisibility`, `setNaming`, `deleteProject`)
  *   refuse missing rows and another User's rows with `not-found`.
  * - The anonymous reads (the gallery, the peek, the read-only view) read
@@ -41,6 +50,11 @@ export interface FakeProjectsApi extends ProjectsApi {
   viewCount(id: string): number;
   /** The next call to this operation rejects with a fetch-failed error. */
   failNext(method: keyof ProjectsApi): void;
+  /**
+   * Simulates a maintainer changing a project's publication status, advancing
+   * its version just as `projects_set_updated_at` does on the server (T126).
+   */
+  moderate(id: string, publicationStatus: PublicationStatus): void;
 }
 
 export function fakeProjectsApi(initialUser: string | null = DEFAULT_OWNER): FakeProjectsApi {
@@ -49,6 +63,20 @@ export function fakeProjectsApi(initialUser: string | null = DEFAULT_OWNER): Fak
   const views = new Map<string, number>();
   const failing = new Set<keyof ProjectsApi>();
   let currentUser: string | null = initialUser;
+  let versionSeq = 0;
+
+  /**
+   * Produces a strictly advancing microsecond-precision ISO timestamp,
+   * matching PostgREST's `updated_at` format so every real write advances the
+   * row's version even when multiple writes happen within one millisecond.
+   */
+  function nextVersion(prev?: ServerProject): { updatedAt: number; version: string } {
+    versionSeq += 1;
+    const updatedAt = Math.max(Date.now(), (prev?.updatedAt ?? 0) + 1);
+    const micro = String(versionSeq % 1000).padStart(3, '0');
+    const version = new Date(updatedAt).toISOString().replace(/Z$/, `${micro}+00:00`);
+    return { updatedAt, version };
+  }
 
   function requireSignedIn(): string {
     if (currentUser === null) {
@@ -138,17 +166,21 @@ export function fakeProjectsApi(initialUser: string | null = DEFAULT_OWNER): Fak
       return newestFirst([...projects.values()].filter((p) => owners.get(p.id) === userId));
     }),
 
-    getProject: vi.fn(async (id: string): Promise<ServerProject | null> => {
+    getProject: vi.fn(async (id: string): Promise<ProjectRead> => {
       throwIfFailing('getProject');
       const project = projects.get(id);
-      if (project === undefined) return null;
-      if (owners.get(id) === currentUser || isPublishedPublic(project)) return project;
-      return null;
+      if (project === undefined) return { kind: 'missing' };
+      if (currentUser !== null && owners.get(id) === currentUser) {
+        return { kind: 'owned', project };
+      }
+      if (isPublishedPublic(project)) return { kind: 'not-owned' };
+      return { kind: 'missing' };
     }),
 
     createProject: vi.fn(async (values: ProjectValues): Promise<ServerProject> => {
       throwIfFailing('createProject');
       const userId = requireSignedIn();
+      const stamp = nextVersion();
       const project: ServerProject = {
         id: `project-${crypto.randomUUID()}`,
         name: values.name,
@@ -162,40 +194,57 @@ export function fakeProjectsApi(initialUser: string | null = DEFAULT_OWNER): Fak
         naming: 'letters',
         visibility: 'public',
         publicationStatus: 'pending',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+        createdAt: stamp.updatedAt,
+        updatedAt: stamp.updatedAt,
+        version: stamp.version,
       };
       projects.set(project.id, project);
       owners.set(project.id, userId);
       return project;
     }),
 
-    saveProject: vi.fn(async (id: string, update: ProjectUpdate): Promise<ServerProject> => {
-      throwIfFailing('saveProject');
-      const project = requireOwnedProject(id);
-      // A duration correction is not content — mirrors the migration's
-      // `content_changed` guard, which is what keeps it from moving a
-      // project through the queue or bumping updated_at by itself.
-      const contentChanged =
-        (update.name !== undefined && update.name !== project.name) ||
-        (update.markers !== undefined &&
-          JSON.stringify(update.markers) !== JSON.stringify(project.markers)) ||
-        (update.movements !== undefined &&
-          JSON.stringify(update.movements) !== JSON.stringify(project.movements));
-      const next: ServerProject = {
-        ...project,
-        name: update.name ?? project.name,
-        markers: update.markers ?? project.markers,
-        movements: update.movements ?? project.movements,
-        duration: update.duration ?? project.duration,
-        updatedAt: contentChanged ? Date.now() : project.updatedAt,
-      };
-      // See afterWrite: the returned row and the list badge both reflect the
-      // demotion an edit to a published public project causes.
-      next.publicationStatus = contentChanged ? afterWrite(project) : project.publicationStatus;
-      projects.set(id, next);
-      return next;
-    }),
+    saveProject: vi.fn(
+      async (
+        id: string,
+        update: ProjectUpdate,
+        options?: SaveProjectOptions,
+      ): Promise<ServerProject> => {
+        throwIfFailing('saveProject');
+        const project = requireOwnedProject(id);
+        if (options?.expectedVersion !== undefined && project.version !== options.expectedVersion) {
+          throw new ProjectsError(
+            'This project was changed in another tab or device.',
+            'version-mismatch',
+          );
+        }
+        // A duration correction is not content — mirrors the migration's
+        // `content_changed` guard, which is what keeps it from moving a
+        // project through the queue or bumping updated_at by itself.
+        const contentChanged =
+          (update.name !== undefined && update.name !== project.name) ||
+          (update.markers !== undefined &&
+            JSON.stringify(update.markers) !== JSON.stringify(project.markers)) ||
+          (update.movements !== undefined &&
+            JSON.stringify(update.movements) !== JSON.stringify(project.movements));
+        const stamp = contentChanged
+          ? nextVersion(project)
+          : { updatedAt: project.updatedAt, version: project.version };
+        const next: ServerProject = {
+          ...project,
+          name: update.name ?? project.name,
+          markers: update.markers ?? project.markers,
+          movements: update.movements ?? project.movements,
+          duration: update.duration ?? project.duration,
+          updatedAt: stamp.updatedAt,
+          version: stamp.version,
+        };
+        // See afterWrite: the returned row and the list badge both reflect the
+        // demotion an edit to a published public project causes.
+        next.publicationStatus = contentChanged ? afterWrite(project) : project.publicationStatus;
+        projects.set(id, next);
+        return next;
+      },
+    ),
 
     setVisibility: vi.fn(async (id: string, visibility: ProjectVisibility): Promise<void> => {
       throwIfFailing('setVisibility');
@@ -205,19 +254,37 @@ export function fakeProjectsApi(initialUser: string | null = DEFAULT_OWNER): Fak
         visibility === 'public' && project.visibility === 'private'
           ? 'pending'
           : project.publicationStatus;
-      projects.set(id, { ...project, visibility, publicationStatus, updatedAt: Date.now() });
+      const changed =
+        visibility !== project.visibility || publicationStatus !== project.publicationStatus;
+      const stamp = changed
+        ? nextVersion(project)
+        : { updatedAt: project.updatedAt, version: project.version };
+      projects.set(id, {
+        ...project,
+        visibility,
+        publicationStatus,
+        updatedAt: stamp.updatedAt,
+        version: stamp.version,
+      });
     }),
 
     setNaming: vi.fn(async (id: string, naming: Naming): Promise<void> => {
       throwIfFailing('setNaming');
       const project = requireOwnedProject(id);
+      const publicationStatus = afterWrite(project);
+      const changed =
+        naming !== project.naming || publicationStatus !== project.publicationStatus;
+      const stamp = changed
+        ? nextVersion(project)
+        : { updatedAt: project.updatedAt, version: project.version };
       // See afterWrite: a naming change demotes exactly as a rename does, and
       // the row's badge is where that surfaces.
       projects.set(id, {
         ...project,
         naming,
-        publicationStatus: afterWrite(project),
-        updatedAt: Date.now(),
+        publicationStatus,
+        updatedAt: stamp.updatedAt,
+        version: stamp.version,
       });
     }),
 
@@ -279,6 +346,17 @@ export function fakeProjectsApi(initialUser: string | null = DEFAULT_OWNER): Fak
     },
     failNext(method) {
       failing.add(method);
+    },
+    moderate(id, publicationStatus) {
+      const project = projects.get(id);
+      if (project === undefined || project.publicationStatus === publicationStatus) return;
+      const stamp = nextVersion(project);
+      projects.set(id, {
+        ...project,
+        publicationStatus,
+        updatedAt: stamp.updatedAt,
+        version: stamp.version,
+      });
     },
   };
 }

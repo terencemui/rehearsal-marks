@@ -80,3 +80,17 @@ Play, pause, and volume come from the recording's own controls on both surfaces.
 `Alt`+arrows are the browser's again — the marker nudge that used to claim them
 is gone — and `Shift`+arrows stay the browser's too (scroll, selection). `M` is
 a plain chord for the same reason: `⌘M` minimises the window.
+
+## Clicking and tabbing into the recording
+
+Clicking the embedded recording with a pointer returns focus to the page so the
+app's shortcuts keep working with no further click: on a play/pause toggle
+focus returns at once, and after opening the settings menu, toggling captions,
+adjusting volume, or scrubbing it returns once the pointer leaves the recording
+so the click or drag is not interrupted.
+
+Tabbing into the recording with `Tab` or `Shift+Tab` leaves focus inside the
+embed so its own buttons remain keyboard-operable, and the app's shortcuts do
+not fire until focus tabs back out to the page. The embed is built with
+YouTube's own single-key shortcuts disabled (`disablekb: 1`), so a key that
+reaches the embed cannot mute or scrub the recording on its own.

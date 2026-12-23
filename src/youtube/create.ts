@@ -13,6 +13,7 @@
  */
 
 import { DomainError, errorMessage, parseYouTubeLink } from '../domain';
+import { PROJECT_NAME_MAX_LENGTH, RECORDING_TITLE_MAX_LENGTH } from '../projects/summary';
 import type { ProjectValues, ServerProject } from '../projects/types';
 
 /** Everything the pipeline needs from outside itself, injectable in tests. */
@@ -61,13 +62,13 @@ export async function createProjectFromYouTubeLink(
   }
 
   const title = await readTitle(fetchTitle, link.canonicalUrl);
-  const name = title ?? fallbackName(link.videoId);
+  const rawTitle = title ?? fallbackName(link.videoId);
 
   const project = await create({
-    name,
+    name: shortenTitle(rawTitle, PROJECT_NAME_MAX_LENGTH),
     // The canonical recording title, fixed at creation; the user's own name
     // starts equal to it and is the only editable half.
-    recordingTitle: title ?? fallbackName(link.videoId),
+    recordingTitle: shortenTitle(rawTitle, RECORDING_TITLE_MAX_LENGTH),
     videoId: link.videoId,
     // oEmbed reports no duration (T51 decision); the embed corrects the
     // in-memory duration once it loads, and the server never persists it.
@@ -76,6 +77,19 @@ export async function createProjectFromYouTubeLink(
     movements: [],
   });
   return { ok: true, project };
+}
+
+/**
+ * Shortens an already-trimmed title to at most `maxLength` UTF-16 code units
+ * without splitting a surrogate pair or leaving trailing whitespace, so an
+ * unusually long YouTube title creates a valid project instead of failing.
+ */
+function shortenTitle(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  let end = maxLength;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return text.slice(0, end).trimEnd();
 }
 
 /** The trimmed title, or null for anything unusable — blank, missing, or failed. */
