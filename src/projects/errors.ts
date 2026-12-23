@@ -13,11 +13,13 @@ export type ProjectsErrorCode =
 
 export class ProjectsError extends Error {
   readonly code: ProjectsErrorCode;
+  readonly timedOut: boolean;
 
-  constructor(message: string, code: ProjectsErrorCode) {
+  constructor(message: string, code: ProjectsErrorCode, options?: { timedOut?: boolean }) {
     super(message);
     this.name = 'ProjectsError';
     this.code = code;
+    this.timedOut = options?.timedOut ?? false;
   }
 }
 
