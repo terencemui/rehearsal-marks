@@ -190,3 +190,35 @@ export function useRecordingSession({
     }, []),
   };
 }
+
+export interface TearDownProjectSessionOptions {
+  autosave: Autosave;
+  controller: AudioController;
+  /** Called once the session's last write has settled — never synchronously. */
+  onSettled: (failed: boolean) => void;
+}
+
+/**
+ * Shared route teardown for `ProjectPage` and `MarkingsPage` (T45, T125):
+ * destroys the audio controller, waits for the session's last write to settle,
+ * reports whether it failed, and disposes the autosave.
+ *
+ * A `manual` session is never written on the way out: whatever its owner did
+ * not commit is dropped first, so the flush only waits for a commit already in
+ * flight — the caller re-reads the list next, and must not see it from before.
+ */
+export function tearDownProjectSession({
+  autosave,
+  controller,
+  onSettled,
+}: TearDownProjectSessionOptions): void {
+  controller.destroy();
+  if (autosave.mode === 'manual') autosave.abandonPendingWrite();
+  void autosave
+    .flush()
+    .then(
+      () => onSettled(false),
+      () => onSettled(true),
+    )
+    .finally(() => autosave.dispose());
+}

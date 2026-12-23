@@ -44,8 +44,12 @@ export interface WorkspaceScreenProps {
   status: SaveStatus;
   /** A transient failure the user must see — lifted for the same reason. */
   notice: string | null;
+  /** Durable alert for a Markings page write that failed after leaving (T125). */
+  saveAlert?: string | null;
   onStatus: (status: SaveStatus) => void;
   onNotice: (notice: string | null) => void;
+  /** Dismisses the markings save-failure alert when a new workspace action starts (T125). */
+  onDismissSaveFailure?: () => void;
   /** Re-reads the list; returns the fresh rows on success, or null on failure. */
   refreshProjects: () => Promise<ProjectSummary[] | null>;
   /** Test seam for the create pipeline. */
@@ -92,8 +96,10 @@ export function WorkspaceScreen({
   projectsRef,
   status,
   notice,
+  saveAlert = null,
   onStatus,
   onNotice,
+  onDismissSaveFailure,
   refreshProjects,
   fetchTitle,
   getNavigateToken,
@@ -121,6 +127,7 @@ export function WorkspaceScreen({
     workingRef.current = true;
     onLinkError(null);
     onNotice(null);
+    onDismissSaveFailure?.();
     onCreatingFromLink(true);
     const token = getNavigateToken();
     try {
@@ -183,6 +190,7 @@ export function WorkspaceScreen({
   ): void {
     const queue = mutationQueueRef.current;
     onNotice(null);
+    onDismissSaveFailure?.();
     queue.pending += 1;
     if (queue.pending === 1) {
       queue.sawReview = false;
@@ -322,6 +330,7 @@ export function WorkspaceScreen({
       projects={projects}
       status={status}
       notice={notice}
+      saveAlert={saveAlert}
       query={query}
       busy={creatingFromLink}
       // The "Projects" heading's own row (T114) — the create trigger sits

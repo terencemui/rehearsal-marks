@@ -80,6 +80,8 @@ export interface ProjectsScreenProps {
   busy?: boolean;
   /** A transient failure the user must see (e.g. a project that won't open). */
   notice?: string | null;
+  /** Durable alert for a Markings page write that failed after leaving (T125). */
+  saveAlert?: string | null;
   /**
    * The navbar's workspace-scoped search (T112) — a project's own name or its
    * recording's title, the same two fields the gallery matches. Filters the
@@ -133,6 +135,7 @@ export function ProjectsScreen({
   status,
   busy = false,
   notice = null,
+  saveAlert = null,
   query = '',
   createControl,
   onOpen,
@@ -208,6 +211,11 @@ export function ProjectsScreen({
       {notice !== null && (
         <p role="alert" className="workspace-notice">
           {notice}
+        </p>
+      )}
+      {saveAlert !== null && (
+        <p role="alert" className="workspace-notice">
+          {saveAlert}
         </p>
       )}
       {projects === null ? null : projects.length === 0 ? (
