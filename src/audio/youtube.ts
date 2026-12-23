@@ -14,6 +14,7 @@ import { YouTubePlaybackError } from './errors';
 import './youtube.css';
 
 /** The IFrame API's player-state numbers this backend reads. */
+const PLAYER_STATE_ENDED = 0;
 const PLAYER_STATE_PLAYING = 1;
 const PLAYER_STATE_PAUSED = 2;
 const PLAYER_STATE_BUFFERING = 3;
@@ -91,6 +92,14 @@ const API_SCRIPT_TIMEOUT_MS = 10_000;
  */
 const PLAYER_READY_TIMEOUT_MS = 30_000;
 
+/**
+ * How long after a Tab / Shift+Tab keydown a window blur into the embed still
+ * counts as keyboard navigation. Real browsers blur the window synchronously or
+ * within a frame of the keydown; half a second leaves headroom under load while
+ * a non-iframe `focusin` clears the marker as soon as Tab lands elsewhere.
+ */
+const TAB_FOCUS_WINDOW_MS = 500;
+
 /** The IFrame API script; injected once per page. */
 const API_SCRIPT_URL = 'https://www.youtube.com/iframe_api';
 
@@ -135,7 +144,7 @@ interface YouTubeApi {
     options: {
       /** The video id — the embed is built with it, never cued after. */
       videoId: string;
-      playerVars?: { origin?: string };
+      playerVars?: { origin?: string; disablekb?: 0 | 1 };
       events: {
         onReady?: () => void;
         onStateChange?: (event: YouTubeEvent<number>) => void;
@@ -304,6 +313,23 @@ export function loadYouTubeSource({
   });
   let apiTimeout: number | null = null;
   let readyTimeout: number | null = null;
+  /** Whether the pointer is currently over the embed frame. */
+  let pointerOverEmbed = false;
+  /** Timestamp of the latest Tab / Shift+Tab keydown, cleared once consumed. */
+  let lastTabAt: number | null = null;
+  /**
+   * Whether the embed currently holds pointer-driven focus waiting to return
+   * to the page once playback toggles or the pointer leaves the embed.
+   */
+  let pendingFocusReturn = false;
+  /**
+   * Last settled play/pause posture reported by the embed (`playing` vs
+   * `paused`), ignoring transient `BUFFERING` states so scrubbing does not
+   * look like a play/pause click.
+   */
+  let lastTransportState: 'playing' | 'paused' | null = null;
+  /** Aborts every focus-handoff listener on teardown. */
+  const focusListeners = new AbortController();
 
   /**
    * The duration the failure paths render from: the record's stored length.
@@ -352,13 +378,50 @@ export function loadYouTubeSource({
     settle(result);
   }
 
-  // The video is the main item; the shared ruler sits below it.
+  // The video is the main item; the shared ruler sits below it. `embedFrame`
+  // wraps `playerHost` because `YT.Player` replaces `playerHost` with the
+  // iframe in real browsers — keeping a stable wrapper gives pointer tracking
+  // and programmatic focus return a connected host that survives construction.
   container.replaceChildren();
+  const embedFrame = document.createElement('div');
+  embedFrame.className = 'rm-youtube-frame';
+  embedFrame.tabIndex = -1;
   const playerHost = document.createElement('div');
   playerHost.className = 'rm-youtube-player';
+  embedFrame.append(playerHost);
   const rulerHost = document.createElement('div');
   rulerHost.className = 'rm-youtube-ruler';
-  container.append(playerHost, rulerHost);
+  container.append(embedFrame, rulerHost);
+
+  function getEmbedIframe(): HTMLIFrameElement | null {
+    return embedFrame.querySelector('iframe');
+  }
+
+  function isEmbedFocused(): boolean {
+    const iframe = getEmbedIframe();
+    return iframe !== null && document.activeElement === iframe;
+  }
+
+  function isPointerOverEmbed(): boolean {
+    if (pointerOverEmbed) return true;
+    try {
+      return embedFrame.matches(':hover');
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Moves focus back from the cross-origin iframe to `embedFrame` without
+   * scrolling or drawing a focus ring, so page-level keyboard shortcuts work
+   * again on the next keypress.
+   */
+  function returnFocusToPage(): void {
+    pendingFocusReturn = false;
+    if (disposed || document.hidden || document.fullscreenElement != null) return;
+    if (!isEmbedFocused()) return;
+    embedFrame.focus({ preventScroll: true });
+  }
 
   /** The shared ruler over the embed, driving seeks straight into it. */
   function renderTimeline(timelineDuration: number): void {
@@ -412,6 +475,91 @@ export function loadYouTubeSource({
     finish({ duration: 0, error: new YouTubePlaybackError(2) });
     return { ready, toggle, seek, setVolume, getCurrentTime, destroy };
   }
+
+  const { signal } = focusListeners;
+
+  function onKeyDown(event: KeyboardEvent): void {
+    if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      lastTabAt = Date.now();
+    }
+  }
+
+  function onDocumentFocusIn(event: FocusEvent): void {
+    if (event.target !== getEmbedIframe()) {
+      // Tab landed on another page element, so consume the marker and drop any
+      // stale pending return from an earlier embed interaction.
+      lastTabAt = null;
+      pendingFocusReturn = false;
+    }
+  }
+
+  function onWindowFocus(): void {
+    pendingFocusReturn = false;
+  }
+
+  function onPointerEnter(): void {
+    pointerOverEmbed = true;
+  }
+
+  function onPointerLeave(event: MouseEvent): void {
+    pointerOverEmbed = false;
+    // While a button is still held (dragging the bottom progress bar or volume
+    // slider past the video edge), wait for release so the drag is uninterrupted.
+    if (event.buttons !== 0) return;
+    if (pendingFocusReturn) {
+      returnFocusToPage();
+    }
+  }
+
+  function onPointerOut(event: MouseEvent): void {
+    if (event.relatedTarget instanceof Node && embedFrame.contains(event.relatedTarget)) {
+      return;
+    }
+    onPointerLeave(event);
+  }
+
+  function onPointerUp(): void {
+    if (!pointerOverEmbed && pendingFocusReturn) {
+      returnFocusToPage();
+    }
+  }
+
+  function onWindowBlur(): void {
+    if (disposed || document.hidden || document.fullscreenElement != null) return;
+    if (!isEmbedFocused()) return;
+    const recentTab = lastTabAt !== null && Date.now() - lastTabAt <= TAB_FOCUS_WINDOW_MS;
+    if (recentTab) {
+      lastTabAt = null;
+      pendingFocusReturn = false;
+      return;
+    }
+    if (!isPointerOverEmbed()) {
+      // Unclear how focus entered the embed (no pointer over it, no recent
+      // Tab): leave focus alone rather than guessing.
+      pendingFocusReturn = false;
+      return;
+    }
+    // Defer the return until playback toggles play/pause or the pointer leaves
+    // the embed, so pointer clicks on Settings, captions, volume, or scrubber
+    // drags are never interrupted.
+    pendingFocusReturn = true;
+  }
+
+  embedFrame.addEventListener('pointerenter', onPointerEnter, { signal });
+  embedFrame.addEventListener('mouseenter', onPointerEnter, { signal });
+  embedFrame.addEventListener('pointerover', onPointerEnter, { signal });
+  embedFrame.addEventListener('mouseover', onPointerEnter, { signal });
+  embedFrame.addEventListener('pointerleave', onPointerLeave, { signal });
+  embedFrame.addEventListener('mouseleave', onPointerLeave, { signal });
+  embedFrame.addEventListener('pointerout', onPointerOut, { signal });
+  embedFrame.addEventListener('mouseout', onPointerOut, { signal });
+  // Capture phase so a handler stopping propagation cannot hide a Tab press.
+  window.addEventListener('keydown', onKeyDown, { capture: true, signal });
+  window.addEventListener('pointerup', onPointerUp, { signal });
+  window.addEventListener('mouseup', onPointerUp, { signal });
+  window.addEventListener('blur', onWindowBlur, { signal });
+  window.addEventListener('focus', onWindowFocus, { signal });
+  document.addEventListener('focusin', onDocumentFocusIn, { signal });
 
   function readPlayerTime(): number | null {
     if (player === null) return null;
@@ -575,6 +723,16 @@ export function loadYouTubeSource({
     // events are the session's own clock and flow through.
     if (disposed || dead) return;
     const state = eventData(payload);
+    let playPauseChanged = false;
+    if (state === PLAYER_STATE_PLAYING) {
+      playPauseChanged = lastTransportState !== 'playing';
+      lastTransportState = 'playing';
+    } else if (state === PLAYER_STATE_PAUSED) {
+      playPauseChanged = lastTransportState !== 'paused';
+      lastTransportState = 'paused';
+    } else if (state === PLAYER_STATE_ENDED) {
+      lastTransportState = 'paused';
+    }
     onState({ playing: state === PLAYER_STATE_PLAYING });
     // The pause a jump owes, now that there is a video to stop. It is paid on
     // the first playing after the jump and never seeks: the jump already put
@@ -583,10 +741,15 @@ export function loadYouTubeSource({
     // already spent.
     if (state === PLAYER_STATE_PLAYING && owesPause && player !== null) {
       owesPause = false;
+      lastTransportState = 'paused';
       player.pauseVideo();
       // The store is told at once. Waiting on the embed's own pause event
       // leaves it reporting a recording that the pause has already stopped.
       onState({ playing: false });
+      return;
+    }
+    if (playPauseChanged && pendingFocusReturn) {
+      returnFocusToPage();
     }
   }
 
@@ -603,6 +766,8 @@ export function loadYouTubeSource({
 
   function destroy(): void {
     disposed = true;
+    pendingFocusReturn = false;
+    focusListeners.abort();
     clearApiTimeout();
     clearReadyTimeout();
     if (durationPollId !== null) {
@@ -627,7 +792,10 @@ export function loadYouTubeSource({
     try {
       player = new api.Player(playerHost, {
         videoId,
-        playerVars: { origin: window.location.origin },
+        // `disablekb: 1` turns off YouTube's own single-key shortcuts (such as
+        // `M` for mute) while leaving the embed's buttons keyboard-operable via
+        // Tab / Enter / Space.
+        playerVars: { origin: window.location.origin, disablekb: 1 },
         events: { onReady, onStateChange, onError },
       });
     } catch (error) {
