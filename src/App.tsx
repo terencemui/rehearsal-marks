@@ -18,6 +18,7 @@ import { Navbar } from './ui/Navbar';
 import { NotWiredUpScreen } from './ui/NotWiredUpScreen';
 import { ProjectPage } from './ui/ProjectPage';
 import { PublicProjectView } from './ui/PublicProjectView';
+import { LegalLine } from './ui/UserControl';
 import { WorkspaceScreen } from './ui/WorkspaceScreen';
 import './ui/app.css';
 
@@ -277,109 +278,124 @@ function WiredApp({
       : authState;
 
   return (
-    <main>
-      <Navbar
-        railClass={railClass}
-        authState={effectiveAuthState}
-        onSignIn={handleSignIn}
-        onSignOut={handleSignOut}
-        onDeleteAccount={handleDeleteAccount}
-      />
-      <div className={`${railClass} app-page`}>
-        <Routes>
-          {/* The front door (T50): the public gallery. The api is created on
-              mount (T51's "first factory wins" rule); the null guard below is
-              the same "not ready" gate the storage-first shell had. */}
-          <Route
-            path="/"
-            element={
-              projectsApiRef.current === null ? null : (
-                <GalleryScreen api={projectsApiRef.current} />
-              )
-            }
-          />
-          {/* The owner's workspace lives at /projects (T50) — server-backed
-              now (T51): while auth is restoring, paint neither the landing nor
-              the workspace; once settled, show the signed-in workspace or the
-              anonymous landing pointing at sign-in. */}
-          <Route
-            path="/projects"
-            element={
-              authState.kind === 'restoring' ? null : authState.kind === 'signed-in' ? (
+    <>
+      <main>
+        <Navbar
+          railClass={railClass}
+          authState={effectiveAuthState}
+          onSignIn={handleSignIn}
+          onSignOut={handleSignOut}
+          onDeleteAccount={handleDeleteAccount}
+        />
+        <div className={`${railClass} app-page`}>
+          <Routes>
+            {/* The front door (T50): the public gallery. The api is created on
+                mount (T51's "first factory wins" rule); the null guard below is
+                the same "not ready" gate the storage-first shell had. */}
+            <Route
+              path="/"
+              element={
                 projectsApiRef.current === null ? null : (
-                  <WorkspaceScreen
+                  <GalleryScreen api={projectsApiRef.current} />
+                )
+              }
+            />
+            {/* The owner's workspace lives at /projects (T50) — server-backed
+                now (T51): while auth is restoring, paint neither the landing nor
+                the workspace; once settled, show the signed-in workspace or the
+                anonymous landing pointing at sign-in. */}
+            <Route
+              path="/projects"
+              element={
+                authState.kind === 'restoring' ? null : authState.kind === 'signed-in' ? (
+                  projectsApiRef.current === null ? null : (
+                    <WorkspaceScreen
+                      projectsApi={projectsApiRef.current}
+                      projects={projects}
+                      status={status}
+                      notice={notice}
+                      onStatus={setStatus}
+                      onNotice={setNotice}
+                      refreshProjects={refreshProjects}
+                      fetchTitle={fetchTitle}
+                      getNavigateToken={() => navigateTokenRef.current}
+                      workingRef={workingRef}
+                      linkError={linkError}
+                      onLinkError={setLinkError}
+                      creatingFromLink={creatingFromLink}
+                      onCreatingFromLink={setCreatingFromLink}
+                    />
+                  )
+                ) : (
+                  <LandingScreen onSignIn={handleSignIn} notice={notice} />
+                )
+              }
+            />
+            {/* The legal documents as their own addresses (T85), so Privacy and
+                Terms can be linked and bookmarked rather than found inside a
+                reference page. */}
+            <Route path="/privacy" element={<PrivacyPolicy />} />
+            <Route path="/terms" element={<TermsOfService />} />
+            <Route
+              path="/projects/:id"
+              element={
+                projectsApiRef.current === null ? null : (
+                  <ProjectPage
                     projectsApi={projectsApiRef.current}
-                    projects={projects}
-                    status={status}
-                    notice={notice}
-                    onStatus={setStatus}
+                    controllerFactory={controllerFactory}
+                    onExitStatus={handleExitStatus}
                     onNotice={setNotice}
-                    refreshProjects={refreshProjects}
-                    fetchTitle={fetchTitle}
-                    getNavigateToken={() => navigateTokenRef.current}
-                    workingRef={workingRef}
-                    linkError={linkError}
-                    onLinkError={setLinkError}
-                    creatingFromLink={creatingFromLink}
-                    onCreatingFromLink={setCreatingFromLink}
                   />
                 )
-              ) : (
-                <LandingScreen onSignIn={handleSignIn} notice={notice} />
-              )
-            }
-          />
-          {/* The legal documents as their own addresses (T85), so Privacy and
-              Terms can be linked and bookmarked rather than found inside a
-              reference page. */}
-          <Route path="/privacy" element={<PrivacyPolicy />} />
-          <Route path="/terms" element={<TermsOfService />} />
-          <Route
-            path="/projects/:id"
-            element={
-              projectsApiRef.current === null ? null : (
-                <ProjectPage
-                  projectsApi={projectsApiRef.current}
-                  controllerFactory={controllerFactory}
-                  onExitStatus={handleExitStatus}
-                  onNotice={setNotice}
-                />
-              )
-            }
-          />
-          {/* Where a project's markings are authored (T55, ADR-0007) — the
-              markers panel's quiet way through, on the project's owner's own
-              URL. It reads the project through the same owner-scoped read the
-              project page uses; the server refuses it to anyone else. */}
-          <Route
-            path={MARKINGS_ROUTE}
-            element={
-              projectsApiRef.current === null ? null : (
-                <MarkingsPage
-                  projectsApi={projectsApiRef.current}
-                  controllerFactory={controllerFactory}
-                  onNotice={setNotice}
-                />
-              )
-            }
-          />
-          {/* The read-only view over a published public project (T50). */}
-          <Route
-            path="/gallery/:id"
-            element={
-              projectsApiRef.current === null ? null : (
-                <PublicProjectView
-                  api={projectsApiRef.current}
-                  controllerFactory={controllerFactory}
-                />
-              )
-            }
-          />
-          {/* A URL nobody recognises lands on the front door, the gallery (T44). */}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </div>
-    </main>
+              }
+            />
+            {/* Where a project's markings are authored (T55, ADR-0007) — the
+                markers panel's quiet way through, on the project's owner's own
+                URL. It reads the project through the same owner-scoped read the
+                project page uses; the server refuses it to anyone else. */}
+            <Route
+              path={MARKINGS_ROUTE}
+              element={
+                projectsApiRef.current === null ? null : (
+                  <MarkingsPage
+                    projectsApi={projectsApiRef.current}
+                    controllerFactory={controllerFactory}
+                    onNotice={setNotice}
+                  />
+                )
+              }
+            />
+            {/* The read-only view over a published public project (T50). */}
+            <Route
+              path="/gallery/:id"
+              element={
+                projectsApiRef.current === null ? null : (
+                  <PublicProjectView
+                    api={projectsApiRef.current}
+                    controllerFactory={controllerFactory}
+                  />
+                )
+              }
+            />
+            {/* A URL nobody recognises lands on the front door, the gallery (T44). */}
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </div>
+      </main>
+      {/* Privacy and Terms for a rail too narrow to hold them in the navbar
+          (T134). Only once the visitor is known to be anonymous: signed in,
+          they are in the account menu, and while the session is still being
+          restored neither place is drawn yet. */}
+      {authState.kind === 'anonymous' && (
+        <footer className="app-footer">
+          <div className={`${railClass} app-footer-inner`}>
+            <div className="app-footer-legal">
+              <LegalLine />
+            </div>
+          </div>
+        </footer>
+      )}
+    </>
   );
 }
 
