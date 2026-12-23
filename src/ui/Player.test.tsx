@@ -302,6 +302,30 @@ describe('Player — playback-only (T39)', () => {
 
     unmount();
   });
+
+  it('gives up focus after clicking a movement header so Space toggles playback (T132)', async () => {
+    const user = userEvent.setup();
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 180 })) });
+    const record = serverProject({
+      duration: 180,
+      markers: [marker('m1', 10), marker('m2', 80)],
+      movements: [{ id: 'mv1', name: 'I. Allegro', start: 5 }],
+    });
+    const { autosave } = testAutosave(record);
+    const { unmount } = render(<Player autosave={autosave} controller={controller} />);
+    await waitForPlayerSettled();
+
+    const headerButton = screen.getByRole('button', { name: /I\. Allegro/ });
+    await user.click(headerButton);
+    expect(controller.seek).toHaveBeenCalledTimes(1);
+    expect(headerButton).not.toHaveFocus();
+
+    await user.keyboard(' ');
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+    expect(controller.seek).toHaveBeenCalledTimes(1);
+
+    unmount();
+  });
 });
 
 describe('Player — the practice console (T36)', () => {

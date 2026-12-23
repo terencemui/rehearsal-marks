@@ -990,13 +990,10 @@ describe('a mark can be corrected: nudge and typed time (T57)', () => {
     await user.click(markerRows(container)[0]);
     await user.click(nudgeControl('+0.1s'));
 
-    // The button has the focus, and still does not hold the block: a button
-    // held down is not a row being given a time. Only the caret in the time
-    // field pins — a pin armed by any interaction would arm here in Chrome and
-    // not in Safari, which does not focus a button on click, and it has nothing
-    // to buy now that a nudge takes the playhead with it. So the playhead
-    // moving on takes the block with it, as it always would.
-    expect(document.activeElement).toBe(nudgeControl('+0.1s'));
+    // A pointer click on a nudge gives focus up so Space stays play/pause
+    // (T132), and never holds the block: only the caret in a row field pins.
+    // The playhead moving on takes the block with it, as it always would.
+    expect(document.activeElement).not.toBe(nudgeControl('+0.1s'));
     act(() => controller.emitPlayback({ currentTime: 25 }));
     expect(within(correctingRow(container)!).getByText('B')).toBeInTheDocument();
   });
@@ -4792,5 +4789,351 @@ describe('a correction made while the recording plays is applied or explained (T
 
     await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('the Markings page keeps the keyboard where the work is (T132)', () => {
+  it('gives up focus on pointer clicks to Add marker, Add movement, and every nudge so Space toggles playback', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 1800,
+        markers: [marker('m1', 10)],
+        movements: [],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 1800 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ currentTime: 20, duration: 1800 }));
+
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    expect(markerRows(container)).toHaveLength(2);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Add marker' }));
+    await user.keyboard(' ');
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+    expect(markerRows(container)).toHaveLength(2);
+
+    act(() => controller.emitPlayback({ currentTime: 30 }));
+    await user.click(screen.getByRole('button', { name: 'Add movement' }));
+    expect(movementNameFields(container)).toHaveLength(1);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Add movement' }));
+    await user.keyboard(' ');
+    expect(controller.togglePlay).toHaveBeenCalledTimes(2);
+    expect(movementNameFields(container)).toHaveLength(1);
+
+    await user.click(markerRows(container)[0]);
+    const steps: Array<[string, number]> = [
+      ['−0.5s', 9.5],
+      ['−0.1s', 9.4],
+      ['+0.1s', 9.5],
+      ['+0.5s', 10.0],
+    ];
+    let plays = 2;
+    for (const [label, expected] of steps) {
+      const button = nudgeControl(label);
+      await user.click(button);
+      expect(button).not.toHaveFocus();
+      expect(controller.getCurrentTime()).toBeCloseTo(expected);
+      await user.keyboard(' ');
+      plays += 1;
+      expect(controller.togglePlay).toHaveBeenCalledTimes(plays);
+      expect(controller.getCurrentTime()).toBeCloseTo(expected);
+    }
+  });
+
+  it('keeps focus on a nudge button activated from the keyboard so Enter twice nudges twice', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    const plus = nudgeControl('+0.1s');
+    plus.focus();
+    expect(plus).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(plus).toHaveFocus();
+    expect(controller.getCurrentTime()).toBeCloseTo(10.1);
+
+    await user.keyboard('{Enter}');
+    expect(plus).toHaveFocus();
+    expect(controller.getCurrentTime()).toBeCloseTo(10.2);
+    await waitFor(() => expect(api.get('p1')?.markers[0].time).toBeCloseTo(10.2));
+  });
+
+  it('scrolls a followed mark into view when re-timing moves it from row 2 to row 28 of 30', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    const thirty = Array.from({ length: 30 }, (_, index) =>
+      marker(`m${index + 1}`, (index + 1) * 10),
+    );
+    api.seed(project({ visibility: 'private', duration: 600, markers: thirty }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 600 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[1]);
+    const list = container.querySelector('.player-marker-list') as HTMLElement;
+    const movedRow = markerRows(container)[1].closest('li') as HTMLElement;
+    stubRevealGeometry(list, movedRow, {
+      scrollTop: 0,
+      clientHeight: 320,
+      scrollHeight: 1500,
+      listTop: 100,
+      listBottom: 420,
+      rowTop: 140,
+      rowBottom: 170,
+    });
+
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '285');
+
+    // Simulate the re-sorted row landing near the bottom of the 30-row list.
+    stubRevealGeometry(list, movedRow, {
+      scrollTop: 0,
+      clientHeight: 320,
+      scrollHeight: 1500,
+      listTop: 100,
+      listBottom: 420,
+      rowTop: 1200,
+      rowBottom: 1230,
+    });
+    await user.keyboard('{Enter}');
+
+    expect(markerRows(container)[27].closest('li')).toBe(movedRow);
+    expect(list.scrollTop).toBe(1100);
+  });
+
+  it('still honours the manual-scroll grace period when a re-timed mark changes position', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const api = fakeProjectsApi();
+      const thirty = Array.from({ length: 30 }, (_, index) =>
+        marker(`m${index + 1}`, (index + 1) * 10),
+      );
+      api.seed(project({ visibility: 'private', duration: 600, markers: thirty }));
+      const controller = mockController({ load: vi.fn(async () => ({ duration: 600 })) });
+      const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+      await waitForPlayerSettled();
+
+      await user.click(markerRows(container)[1]);
+      const list = container.querySelector('.player-marker-list') as HTMLElement;
+      const movedRow = markerRows(container)[1].closest('li') as HTMLElement;
+      stubRevealGeometry(list, movedRow, {
+        scrollTop: 50,
+        clientHeight: 320,
+        scrollHeight: 1500,
+        listTop: 100,
+        listBottom: 420,
+        rowTop: 140,
+        rowBottom: 170,
+      });
+      // Reader scrolls by hand before committing the time change.
+      fireEvent.scroll(list);
+
+      const field = timeField(container);
+      await user.clear(field);
+      await user.type(field, '285');
+      stubRevealGeometry(list, movedRow, {
+        scrollTop: 50,
+        clientHeight: 320,
+        scrollHeight: 1500,
+        listTop: 100,
+        listBottom: 420,
+        rowTop: 1200,
+        rowBottom: 1230,
+      });
+      await user.keyboard('{Enter}');
+
+      // Still inside the grace period: the list stays where the reader left it.
+      expect(list.scrollTop).toBe(50);
+
+      // Once the grace period elapses, the deferred reveal scrolls to the mark.
+      act(() => vi.advanceTimersByTime(3000));
+      expect(list.scrollTop).toBe(1150);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('focuses Cancel inside a labelled group for movement delete, and returns focus on Cancel', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(multiMovement());
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 1800 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    const trash = screen.getByRole('button', { name: 'Delete movement II. Adagio' });
+    trash.focus();
+    await user.keyboard('{Enter}');
+
+    const group = screen.getByRole('group', {
+      name: 'Delete “II. Adagio”? Its marker stays — it falls to “I. Allegro”, and its label renumbers.',
+    });
+    const cancel = within(group).getByRole('button', { name: 'Cancel' });
+    expect(cancel).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Delete movement II. Adagio' })).toHaveFocus();
+  });
+
+  it('moves focus after movement Delete: previous trash, else next trash, else Add movement', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 1800,
+        markers: [],
+        movements: [
+          { id: 'mv1', name: 'I. Allegro', start: 15 },
+          { id: 'mv2', name: 'II. Adagio', start: 500 },
+          { id: 'mv3', name: 'III. Finale', start: 1000 },
+        ],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 1800 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Delete middle movement -> previous movement's trash.
+    screen.getByRole('button', { name: 'Delete movement II. Adagio' }).focus();
+    await user.keyboard('{Enter}');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(screen.getByRole('button', { name: 'Delete movement I. Allegro' })).toHaveFocus();
+
+    // Delete first movement -> next movement's trash.
+    await user.keyboard('{Enter}');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(screen.getByRole('button', { name: 'Delete movement III. Finale' })).toHaveFocus();
+
+    // Delete last remaining movement (entering empty state) -> Add movement.
+    await user.keyboard('{Enter}');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(screen.getByRole('button', { name: 'Add movement' })).toHaveFocus();
+  });
+
+  it('moves focus after keyboard marker delete to replacement seek, previous seek, or Add marker — never delete', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Delete middle mark (B at 20s) from keyboard -> seek control of row taking its place (now B at 30s).
+    screen.getByRole('button', { name: 'Delete marker B' }).focus();
+    await user.keyboard('{Enter}');
+    let rows = markerRows(container);
+    expect(rows).toHaveLength(2);
+    expect(rows[1].querySelector('.player-marker-title')).toHaveFocus();
+    expect(document.activeElement).not.toHaveClass('markings-delete');
+
+    // Delete last mark (B at 30s) from keyboard -> previous row's seek control (A at 10s).
+    screen.getByRole('button', { name: 'Delete marker B' }).focus();
+    await user.keyboard('{Enter}');
+    rows = markerRows(container);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].querySelector('.player-marker-title')).toHaveFocus();
+
+    // Delete only mark (A at 10s) from keyboard -> Add marker in the empty state.
+    screen.getByRole('button', { name: 'Delete marker A' }).focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Add marker' })).toHaveFocus();
+  });
+
+  it('never lands focus on a delete button after keyboard delete in measures naming', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        naming: 'measures',
+        markers: [marker('m1', 10, ['1']), marker('m2', 20, ['5'])],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Delete first mark (non-carrying) -> second mark's clock seek control.
+    screen.getByRole('button', { name: 'Delete marker 1' }).focus();
+    await user.keyboard('{Enter}');
+    expect(markerRows(container)[0].querySelector('.player-marker-time')).toHaveFocus();
+
+    // Click remaining mark so it is carrying (no seek button left under measures), then delete via add-and-delete.
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+    screen.getByRole('button', { name: 'Add marker' }).focus();
+    await user.keyboard('{Enter}');
+    screen.getByRole('button', { name: 'Delete marker B' }).focus();
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).not.toHaveClass('markings-delete');
+    expect(screen.getByRole('button', { name: 'Add marker' })).toHaveFocus();
+  });
+
+  it('gives up focus after a pointer delete on a marker so Space toggles playback', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(markerRows(container)).toHaveLength(1);
+    expect(document.activeElement).toBe(document.body);
+
+    await user.keyboard(' ');
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats Escape in the unsaved-changes prompt as Stay, keeping work and returning focus', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath, go, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/privacy',
+    });
+    await navigateTo('/projects/p1/markings');
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    await user.type(aliasField(container), 'Recap');
+
+    await go(-1);
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(aliasField(container)).toHaveValue('Recap');
+    expect(aliasField(container)).toHaveFocus();
+  });
+
+  it('sizes the trash hit area to at least 24x24 and 32x32 on coarse pointers without moving rows', () => {
+    const body = ruleBody('.markings-delete');
+    expect(body).toMatch(/box-sizing:\s*border-box;/);
+    expect(body).toMatch(/min-width:\s*24px;/);
+    expect(body).toMatch(/min-height:\s*24px;/);
+    expect(markingsCss).toMatch(
+      /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.markings-delete\s*\{[^}]*min-width:\s*32px;[^}]*min-height:\s*32px;[^}]*margin:\s*-4px -3px;/,
+    );
   });
 });
