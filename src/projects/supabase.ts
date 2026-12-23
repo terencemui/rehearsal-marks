@@ -181,7 +181,7 @@ export function createSupabaseProjectsApi(
       return parseProjectRow(data);
     },
 
-    async saveProject(id, update) {
+    async saveProject(id, update, options) {
       await requireSession(client);
       // The update grant only: name, markers, movements, duration. Anything
       // the caller did not set stays absent, so a partial edit never resets
@@ -194,14 +194,22 @@ export function createSupabaseProjectsApi(
       // Return the row the server holds after the write — the review trigger
       // may have demoted a published edit to pending, and the caller surfaces
       // that (T52). The owner's own select grant covers the returned row.
-      const { data, error, status } = await client
-        .from('projects')
-        .update(row)
-        .eq('id', id)
-        .select()
-        .single();
+      let query = client.from('projects').update(row).eq('id', id);
+      if (options?.expectedVersion !== undefined) {
+        query = query.eq('updated_at', options.expectedVersion);
+      }
+      const { data, error, status } = await query.select();
       if (error) throw postgrestErrorToProjectsError(error, { status, operation: 'write' });
-      return parseProjectRow(data);
+      if (!Array.isArray(data) || data.length === 0) {
+        if (options?.expectedVersion !== undefined) {
+          throw new ProjectsError(
+            'This project was changed in another tab or device.',
+            'version-mismatch',
+          );
+        }
+        throw notFoundError();
+      }
+      return parseProjectRow(data[0]);
     },
 
     async setVisibility(id, visibility) {

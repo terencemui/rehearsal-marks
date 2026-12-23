@@ -110,6 +110,14 @@ export function useRecordingSession({
     [autosave],
   );
 
+  // Keep React's record mirror in sync when the autosave replaces the record
+  // outside `mutate` (e.g. "Load that version" resolving a conflict, T126).
+  useEffect(() => {
+    return autosave.subscribe(() => {
+      setRecord(autosave.get());
+    });
+  }, [autosave]);
+
   useEffect(() => {
     const container = containerRef.current;
     if (container === null) return;

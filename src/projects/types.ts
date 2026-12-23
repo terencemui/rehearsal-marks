@@ -75,6 +75,12 @@ export interface ServerProject {
   createdAt: number;
   /** Epoch ms. */
   updatedAt: number;
+  /**
+   * The row's server version: the exact `updated_at` timestamp text as
+   * PostgREST returned it (microseconds included), used as the equality
+   * condition on conditional content writes (T126).
+   */
+  version: string;
 }
 
 /** The workspace list's row: content facts plus the review state. */
@@ -123,6 +129,18 @@ export interface ProjectUpdate {
   markers?: Marker[];
   movements?: Movement[];
   duration?: number;
+}
+
+/** Options for `ProjectsApi.saveProject` (T126). */
+export interface SaveProjectOptions {
+  /**
+   * Optimistic-concurrency condition: when set, the update applies only if the
+   * row's `updated_at` matches this exact timestamp text as returned by the
+   * server (microseconds included). If no row matches, the call rejects with a
+   * `version-mismatch` `ProjectsError`. Omit for deliberate single-field writes
+   * (rename, duration correction) that stay unconditional.
+   */
+  expectedVersion?: string;
 }
 
 /**
@@ -202,6 +220,8 @@ export function parseProjectRow(value: unknown): ServerProject {
     'publication_status',
   );
 
+  const updatedAtRaw = assertTimestampText(row.updated_at, 'updated_at');
+
   return {
     id: assertString(row.id, 'id'),
     name,
@@ -214,7 +234,8 @@ export function parseProjectRow(value: unknown): ServerProject {
     visibility,
     publicationStatus,
     createdAt: assertTimestamp(row.created_at, 'created_at'),
-    updatedAt: assertTimestamp(row.updated_at, 'updated_at'),
+    updatedAt: Date.parse(updatedAtRaw),
+    version: updatedAtRaw,
   };
 }
 
@@ -280,10 +301,15 @@ function assertOneOf<T extends string>(
   return text as T;
 }
 
-/** A Postgres timestamptz — PostgREST returns ISO-8601 — as epoch ms. */
-function assertTimestamp(value: unknown, label: string): number {
+/** A Postgres timestamptz — PostgREST returns ISO-8601 — validated and kept verbatim. */
+function assertTimestampText(value: unknown, label: string): string {
   const text = assertString(value, label);
   const epochMs = Date.parse(text);
   if (!Number.isFinite(epochMs)) throw invalidRow(`${label} "${text}" is not a timestamp.`);
-  return epochMs;
+  return text;
+}
+
+/** A Postgres timestamptz — PostgREST returns ISO-8601 — as epoch ms. */
+function assertTimestamp(value: unknown, label: string): number {
+  return Date.parse(assertTimestampText(value, label));
 }

@@ -12,6 +12,7 @@ export const STATUS_TEXT: Record<SaveStatus, string> = {
   saved: 'Saved',
   'saved-review': 'Saved — back to review',
   error: 'Save failed.',
+  conflict: 'This project was changed in another tab or device.',
 };
 
 /**

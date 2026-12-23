@@ -146,6 +146,7 @@ function projectRecordFrom(project: PublicProject): ServerProject {
     // is the honest `updatedAt` for a session that will never write.
     createdAt: project.createdAt,
     updatedAt: project.createdAt,
+    version: new Date(project.createdAt).toISOString(),
     videoId: project.videoId,
     duration: project.duration,
     markers: project.markers,
@@ -184,6 +185,8 @@ function readOnlyAutosave(record: ServerProject): Autosave {
     error: () => null,
     flush: async () => {},
     abandonPendingWrite: () => {},
+    loadServerVersion: () => record,
+    keepLocalVersion: async () => {},
     dispose: () => {},
   };
 }
