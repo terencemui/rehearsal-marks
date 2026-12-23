@@ -163,6 +163,7 @@ export function ProjectsScreen({
    * survive their own input's removal without firing a second time.
    */
   const renameEditRef = useRef<{ committed: boolean; cancelled: boolean } | null>(null);
+  const trimmedQuery = query.trim();
   const matching = projects === null ? [] : filterProjects(projects, query);
 
   function beginRename(id: string): void {
@@ -243,9 +244,9 @@ export function ProjectsScreen({
               "empty server" vs "query matches nothing" split: it only
               appears once a query is present, since the owner already has
               at least one project in this branch. */}
-          {query.trim() !== '' && (
+          {trimmedQuery !== '' && (
             <p className="workspace-search-status" role="status">
-              {countLabel(matching.length, 'project')} found.
+              {countLabel(matching.length, 'project')} found for “{trimmedQuery}”.
             </p>
           )}
           <ol className="gallery-grid">
