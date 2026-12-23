@@ -272,6 +272,23 @@ describe('ProjectsScreen rename', () => {
     expect(props.onRename).toHaveBeenCalledTimes(1);
     expect(props.onRename).toHaveBeenCalledWith('project-1', 'Renamed');
   });
+
+  it('caps the rename input at 200 characters and refuses an over-long name with a message', async () => {
+    const user = userEvent.setup();
+    const { props } = renderScreen();
+    await openMore(user);
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    expect(input).toHaveAttribute('maxlength', '200');
+
+    // Programmatic or pre-existing over-long values are still refused on commit.
+    fireEvent.change(input, { target: { value: 'a'.repeat(201) } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(props.onRename).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/200/);
+  });
 });
 
 describe('ProjectsScreen delete', () => {

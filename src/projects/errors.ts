@@ -9,7 +9,8 @@ export type ProjectsErrorCode =
   | 'fetch-failed'
   | 'banned'
   | 'not-found'
-  | 'invalid-response';
+  | 'invalid-response'
+  | 'invalid-project';
 
 export class ProjectsError extends Error {
   readonly code: ProjectsErrorCode;
@@ -31,3 +32,18 @@ export class ProjectsError extends Error {
  * migration SQL.
  */
 export const BANNED_PREFIX = 'BANNED';
+
+/**
+ * Check constraint names enforced on `public.projects` by the row-limits
+ * migration (T141). Kept in sync with the migration SQL by
+ * `src/projects/projects-migration.test.ts`, so the transport's error messages
+ * cannot silently drift from the database.
+ */
+export const PROJECT_ROW_CHECK_CONSTRAINTS = {
+  nameLength: 'projects_name_length_check',
+  nameNonBlank: 'projects_name_non_blank_check',
+  recordingTitleLength: 'projects_recording_title_length_check',
+  recordingTitleNonBlank: 'projects_recording_title_non_blank_check',
+  markersValid: 'projects_markers_valid_check',
+  movementsValid: 'projects_movements_valid_check',
+} as const;
