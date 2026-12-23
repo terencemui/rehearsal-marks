@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { createAudioController } from './audio';
 import type { AudioController } from './audio';
-import { createDefaultAuthController, readAuthEnv } from './auth';
-import type { AuthController, AuthState } from './auth';
+import { clearOAuthErrorReturn, createDefaultAuthController, readAuthEnv, SIGN_IN_FAILED } from './auth';
+import type { AuthController, AuthControllerOptions, AuthState } from './auth';
 import { createDefaultProjectsApi } from './projects/api';
 import type { ProjectsApi } from './projects/api';
 import type { SaveStatus } from './projects/autosave';
@@ -33,7 +33,7 @@ export interface AppProps {
    * a supabase-js client — the same containment the audio tests get from
    * faking `window.YT`.
    */
-  authFactory?: () => AuthController;
+  authFactory?: (options?: AuthControllerOptions) => AuthController;
 }
 
 /**
@@ -67,7 +67,7 @@ export interface WiredAppProps {
   controllerFactory?: () => AudioController;
   fetchTitle?: (canonicalUrl: string) => Promise<string | null>;
   projectsApiFactory?: () => ProjectsApi;
-  authFactory?: () => AuthController;
+  authFactory?: (options?: AuthControllerOptions) => AuthController;
 }
 
 /**
@@ -97,7 +97,7 @@ function WiredApp({
   projectsApiFactory = () => createDefaultProjectsApi()!,
   authFactory = createDefaultAuthController,
 }: WiredAppProps = {}) {
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
   const [status, setStatus] = useState<SaveStatus>('idle');
   /**
    * The routed page — the location is the shell's page: navigation swaps the
@@ -106,8 +106,16 @@ function WiredApp({
    */
   const location = useLocation();
   const [notice, setNotice] = useState<string | null>(null);
-  /** The user session — the header's sign-in state and the home page's fork. Anonymous first paint. */
-  const [authState, setAuthState] = useState<AuthState>({ kind: 'anonymous' });
+  /** The user session — starts restoring until the first event, answer, or timeout. */
+  const [authState, setAuthState] = useState<AuthState>({ kind: 'restoring' });
+  /**
+   * Remembers an OAuth error return cleared before the auth client was built,
+   * surviving React StrictMode's dev effect replay and test doubles that ignore
+   * `authFactory` options.
+   */
+  const oauthErrorRef = useRef<boolean | null>(null);
+  const [oauthError, setOauthError] = useState(false);
+  const prevAuthKindRef = useRef<AuthState['kind']>('restoring');
   /**
    * The link field's own failure channel: the create surface shows each
    * rejection beside the input that caused it. Lifted with the rest of the
@@ -158,7 +166,11 @@ function WiredApp({
   // (StrictMode's effect replay destroys and re-creates the controller,
   // which is exactly the fresh start a dev remount wants.)
   useEffect(() => {
-    const controller = authFactory();
+    if (oauthErrorRef.current === null) {
+      oauthErrorRef.current = clearOAuthErrorReturn();
+    }
+    if (oauthErrorRef.current) setOauthError(true);
+    const controller = authFactory({ signInFailed: oauthErrorRef.current });
     authRef.current = controller;
     const unsubscribe = controller.subscribe(setAuthState);
     // The snapshot, not the first subscription callback: a restored session
@@ -189,8 +201,18 @@ function WiredApp({
   // convenience — a failed read surfaces as a notice, never a crash. The rows
   // live here, not in the workspace surface, so they survive its unmounts.
   useEffect(() => {
+    // Keep a startup OAuth-failure notice across restoring -> anonymous and
+    // restoring -> signed-in; clear it once the session subsequently changes
+    // (a sign-out, account delete, or later successful sign-in).
+    if (
+      (prevAuthKindRef.current === 'signed-in' && authState.kind === 'anonymous') ||
+      (prevAuthKindRef.current === 'anonymous' && authState.kind === 'signed-in')
+    ) {
+      setOauthError(false);
+    }
+    prevAuthKindRef.current = authState.kind;
     if (authState.kind !== 'signed-in') {
-      setProjects([]);
+      setProjects(null);
       setStatus('idle');
       setNotice(null);
       return;
@@ -249,11 +271,16 @@ function WiredApp({
    */
   const railClass = 'page-rail';
 
+  const effectiveAuthState: AuthState =
+    oauthError && authState.notice === undefined
+      ? { ...authState, notice: SIGN_IN_FAILED }
+      : authState;
+
   return (
     <main>
       <Navbar
         railClass={railClass}
-        authState={authState}
+        authState={effectiveAuthState}
         onSignIn={handleSignIn}
         onSignOut={handleSignOut}
         onDeleteAccount={handleDeleteAccount}
@@ -272,12 +299,13 @@ function WiredApp({
             }
           />
           {/* The owner's workspace lives at /projects (T50) — server-backed
-              now (T51): the signed-in home's create/list/rename/delete/
-              visibility, or the anonymous landing pointing at sign-in. */}
+              now (T51): while auth is restoring, paint neither the landing nor
+              the workspace; once settled, show the signed-in workspace or the
+              anonymous landing pointing at sign-in. */}
           <Route
             path="/projects"
             element={
-              authState.kind === 'signed-in' ? (
+              authState.kind === 'restoring' ? null : authState.kind === 'signed-in' ? (
                 projectsApiRef.current === null ? null : (
                   <WorkspaceScreen
                     projectsApi={projectsApiRef.current}
