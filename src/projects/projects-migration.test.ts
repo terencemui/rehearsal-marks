@@ -39,6 +39,12 @@ const rowLimitsMigrationUrl = resolve(
   'supabase/migrations/20261223000000_project_row_limits.sql',
 );
 
+/** The T142 moderation hold and versioned publish migration. */
+const moderationHoldMigrationUrl = resolve(
+  process.cwd(),
+  'supabase/migrations/20261224000000_moderation_hold_and_version.sql',
+);
+
 /**
  * Text contracts for each migration file — what a file adds, revokes, or must
  * not contain (for instance, baseline objects a squash can lose silently, or
@@ -435,5 +441,41 @@ describe('the project row limits migration', () => {
   it('is a migration, not a baseline — it never drops or renames', () => {
     expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
     expect(migration).not.toMatch(/\brename\s+to\b/i);
+  });
+});
+
+describe('the moderation hold and version migration', () => {
+  const migration = readFileSync(moderationHoldMigrationUrl, 'utf8');
+
+  it('adds moderation_hold with default false and grants no client write access', () => {
+    expect(migration).toMatch(/add column moderation_hold boolean not null default false;/);
+    expect(migration).not.toMatch(/grant (insert|update|all)/i);
+  });
+
+  it('replaces the two-argument moderate_project and revokes client execute grants', () => {
+    expect(migration).toMatch(/drop function public\.moderate_project\(uuid, text\);/);
+    expect(migration).toMatch(
+      /create function public\.moderate_project\(\s+p_row_id uuid,\s+p_action text,\s+p_expected_updated_at timestamptz default null\s+\)/,
+    );
+    expect(migration).toMatch(
+      /revoke execute on function public\.moderate_project\(uuid, text, timestamptz\)\s+from public, anon, authenticated;/,
+    );
+  });
+
+  it('guards publish with updated_at in the same UPDATE and ties hold to unpublish/publish', () => {
+    expect(migration).toMatch(
+      /update public\.projects\s+set publication_status = 'published',\s+moderation_hold = false[\s\S]*?and updated_at = p_expected_updated_at/,
+    );
+    expect(migration).toMatch(
+      /when 'unpublish' then[\s\S]*?set publication_status = 'pending',\s+moderation_hold = true/,
+    );
+    expect(migration).toMatch(
+      /when 'reject' then[\s\S]*?set publication_status = 'rejected'\s+where/,
+    );
+  });
+
+  it('checks moderation_hold on every publishing branch of projects_review_edits', () => {
+    expect(migration).toMatch(/v_held := old\.moderation_hold or new\.moderation_hold;/);
+    expect(migration).toMatch(/when not v_held and public\.user_is_trusted\(new\.owner_id\) then 'published'/);
   });
 });
