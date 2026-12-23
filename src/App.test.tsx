@@ -236,20 +236,32 @@ describe('App create from a YouTube link', () => {
     expect(screen.getByRole('button', { name: 'Add movement' })).toBeInTheDocument();
     expect(screen.getByText(/Nothing marked yet/)).toBeInTheDocument();
 
-    // The created row is bare: the client wrote name, recording title, video
+    // The created row is bare: the client inserted name, recording title, video
     // ID, an empty timeline, and a zero duration — the server owns the rest.
+    expect(api.createProject).toHaveBeenCalledWith({
+      name: VIDEO_TITLE,
+      recordingTitle: VIDEO_TITLE,
+      videoId: VIDEO_ID,
+      duration: 0,
+      markers: [],
+      movements: [],
+    });
     const [created] = await api.listMyProjects();
+    await waitForPlayerSettled();
+    // On landing, the embed's measured length fills the placeholder on its own.
+    await waitFor(() =>
+      expect(api.saveProject).toHaveBeenCalledWith(created.id, { duration: 372 }),
+    );
     expect(api.get(created.id)).toEqual(
       expect.objectContaining({
         name: VIDEO_TITLE,
         recordingTitle: VIDEO_TITLE,
         videoId: VIDEO_ID,
-        duration: 0,
+        duration: 372,
         markers: [],
         movements: [],
       }),
     );
-    await waitForPlayerSettled();
 
     // The recording is playable where it landed, not merely drawn: the
     // playback keys answer on this page too.
@@ -2039,12 +2051,10 @@ describe('App route-as-session project page (T45)', () => {
     await waitForPlayerSettled();
   });
 
-  it('browser Back returns to the Projects list, flushing the load\'s duration correction', async () => {
-    // Into the player: the load's measured duration differs from the stored
-    // one, so the correction now reaches the server — the duration-
-    // persistence migration's trigger exemption keeps it from demoting the
-    // project through review on its own — while name and markers stay
-    // unchanged.
+  it('browser Back returns to the Projects list without sending a duration more than 2 seconds away', async () => {
+    // A large mismatch (372 stored vs 500 measured) means the stored length
+    // describes something else: keep the measured value for the session and
+    // send nothing.
     const user = userEvent.setup();
     const api = fakeProjectsApi();
     api.seed(serverProject({ id: 'p1', name: 'Brahms Op. 118 No. 2', duration: 372 }));
@@ -2057,18 +2067,37 @@ describe('App route-as-session project page (T45)', () => {
     await user.click(await screen.findByRole('button', { name: /^Brahms/ }));
     await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
     await waitForPlayerSettled();
+    expect(screen.getByRole('slider', { name: 'Recording timeline' })).toHaveAttribute('aria-valuemax', '500');
 
-    // Back is the exit: the page tears down, flushing its pending autosave,
-    // then the workspace re-reads the list.
     await go(-1);
     await waitForWorkspaceRow('Brahms Op. 118 No. 2');
 
-    // The duration correction reached the server; name and markers untouched.
-    expect(api.get('p1')).toEqual(expect.objectContaining({ duration: 500 }));
-    expect(api.saveProject).toHaveBeenCalledWith(
-      'p1',
-      expect.objectContaining({ duration: 500 }),
-    );
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(api.get('p1')).toEqual(expect.objectContaining({ duration: 372 }));
+  });
+
+  it('corrects a close measured duration on load with a duration-only write on the project page', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject({ id: 'p1', name: 'Brahms Op. 118 No. 2', duration: 372 }));
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372.741 })),
+    });
+    const { auth, go } = renderApp({ api, controller });
+    await signIn(user, auth);
+
+    await user.click(await screen.findByRole('button', { name: /^Brahms/ }));
+    await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
+    await waitForPlayerSettled();
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenCalledWith('p1', { duration: 372.741 });
+    expect(api.get('p1')?.duration).toBe(372.741);
+    expect(api.get('p1')?.publicationStatus).toBe('published');
+
+    await go(-1);
+    await waitForWorkspaceRow('Brahms Op. 118 No. 2');
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
   });
 
   it('navigating from one project page to another closes the first and opens the second', async () => {

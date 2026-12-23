@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LoadOptions, LoadResult } from '../audio';
 import { YouTubePlaybackError } from '../audio/errors';
 import { canonicalYouTubeUrl } from '../domain';
-import { createAutosave, createProjectSave } from '../projects/autosave';
+import { createAutosave, createDurationSave, createProjectSave } from '../projects/autosave';
 import type { Autosave } from '../projects/autosave';
 import type { ServerProject } from '../projects/types';
 import { fakeProjectsApi } from '../test/projects-fixture';
@@ -147,27 +147,25 @@ describe('Player', () => {
     await waitForPlayerSettled();
   });
 
-  it('persists the media duration learned from the load — correcting a bare project\'s placeholder', async () => {
-    // The duration stamp is the player's one in-session mutation. It now
-    // persists as a correction (the duration-persistence migration's grant
-    // and trigger exemption keep it from demoting a published project
-    // through review on its own).
+  it('persists the media duration learned from the load — correcting a bare project\'s placeholder on its own', async () => {
+    // A bare project's 0 is corrected by a standalone duration-only write
+    // without dirtying the autosave (T122).
     const api = fakeProjectsApi();
     const record = serverProject({ duration: 0 });
-    const autosave = createAutosave(record, { save: createProjectSave(api, record) });
+    const autosave = createAutosave(record, {
+      save: createProjectSave(api, record),
+      correctDuration: createDurationSave(api, record.id),
+    });
     const controller = mockController({ load: vi.fn(async () => ({ duration: 42 })) });
 
     const { unmount } = render(<Player autosave={autosave} controller={controller} />);
     await waitForPlayerSettled();
     expect(autosave.get().duration).toBe(42);
+    expect(autosave.status()).toBe('idle');
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledWith(record.id, { duration: 42 }));
     unmount();
 
-    await waitFor(() =>
-      expect(api.saveProject).toHaveBeenCalledWith(
-        record.id,
-        expect.objectContaining({ duration: 42 }),
-      ),
-    );
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
     expect(controller.destroy).toHaveBeenCalled();
   });
 
@@ -2750,27 +2748,27 @@ describe('Player — YouTube projects', () => {
     expect(wheel.defaultPrevented).toBe(false);
   });
 
-  it('persists the embed-reported duration, correcting the ruler\'s timeline on the server too', async () => {
-    // The embed's duration corrects the ruler's timeline, and now persists as
-    // a correction too (the duration-persistence migration's trigger
-    // exemption keeps it from demoting a published public project on its
-    // own).
+  it('persists the embed-reported duration as a duration-only write, leaving autosave idle', async () => {
+    // The embed's duration corrects the ruler's timeline in memory and sends a
+    // standalone duration-only correction without counting as an unsaved change (T122).
     const api = fakeProjectsApi();
     const record = serverProject({ duration: 0 });
-    const autosave = createAutosave(record, { save: createProjectSave(api, record) });
+    const autosave = createAutosave(record, {
+      save: createProjectSave(api, record),
+      correctDuration: createDurationSave(api, record.id),
+    });
     const controller = mockController({ load: vi.fn(async () => ({ duration: 372.5 })) });
 
     const { unmount } = render(<Player autosave={autosave} controller={controller} />);
     await waitForPlayerSettled();
 
     expect(autosave.get().duration).toBe(372.5);
-    unmount();
+    expect(autosave.status()).toBe('idle');
     await waitFor(() =>
-      expect(api.saveProject).toHaveBeenCalledWith(
-        record.id,
-        expect.objectContaining({ duration: 372.5 }),
-      ),
+      expect(api.saveProject).toHaveBeenCalledWith(record.id, { duration: 372.5 }),
     );
+    unmount();
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
   });
 
   describe('the practice split view (T27)', () => {

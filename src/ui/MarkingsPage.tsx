@@ -21,7 +21,7 @@ import {
   setAliases,
 } from '../domain';
 import type { LabeledMarker, Marker, Movement } from '../domain';
-import { createAutosave, createProjectSave } from '../projects/autosave';
+import { createAutosave, createDurationSave, createProjectSave } from '../projects/autosave';
 import type { Autosave } from '../projects/autosave';
 import type { ProjectsApi } from '../projects/api';
 import { requiresExplicitSave } from '../projects/types';
@@ -137,11 +137,10 @@ export function MarkingsPage({ projectsApi, controllerFactory, onNotice }: Marki
         built = {
           projectId: id,
           autosave: createAutosave(project, {
-            // The same wire the project page saves through: a write reaches the
-            // server only when a persisted field has actually changed, so a
-            // visit that edits nothing — including a reopened video whose
-            // measured duration matches the record — sends nothing.
+            // Content saves never carry `duration`; the measured length is sent
+            // separately as a best-effort duration-only correction (T122).
             save: createProjectSave(projectsApi, project),
+            correctDuration: createDurationSave(projectsApi, project.id),
             // The save-mode rule (T56, ADR-0007), decided once from the project
             // as the server returned it: a published or rejected public project
             // is one a write disturbs, so it waits for a deliberate commit;
