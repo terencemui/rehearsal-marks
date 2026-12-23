@@ -35,3 +35,7 @@
   background: var(--editorial);
   color: var(--paper);
 }
+
+.save-status-note {
+  margin-left: 8px;
+}

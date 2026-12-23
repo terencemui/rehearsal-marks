@@ -13,6 +13,7 @@ function fakeBackend(overrides: Partial<SupabaseAuth> = {}): SupabaseAuth {
     getSession: vi.fn(async () => null),
     onAuthStateChange: vi.fn(() => ({ unsubscribe: vi.fn() })),
     signInWithGoogle: vi.fn(async () => {}),
+    signInWithGoogleInNewTab: vi.fn(async () => 'opened' as const),
     signOut: vi.fn(async () => {}),
     deleteAccount: vi.fn(async () => {}),
     ...overrides,
@@ -427,5 +428,34 @@ describe('createAuthController', () => {
     for (const handler of listeners) handler(USER);
 
     expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('passes through opened and popup-blocked from signInWithGoogleInNewTab', async () => {
+    const backend = fakeBackend({
+      signInWithGoogleInNewTab: vi
+        .fn()
+        .mockResolvedValueOnce('opened')
+        .mockResolvedValueOnce('popup-blocked'),
+    });
+    const controller = createAuthController(backend);
+
+    expect(await controller.signInWithGoogleInNewTab()).toBe('opened');
+    expect(await controller.signInWithGoogleInNewTab()).toBe('popup-blocked');
+  });
+
+  it('returns failed without rejecting or clearing session when signInWithGoogleInNewTab throws', async () => {
+    const backend = fakeBackend({
+      getSession: vi.fn(async () => USER),
+      signInWithGoogleInNewTab: vi.fn(async () => {
+        throw new Error('oauth failed');
+      }),
+    });
+    const controller = createAuthController(backend);
+    await vi.waitFor(() => {
+      expect(controller.getState().kind).toBe('signed-in');
+    });
+
+    expect(await controller.signInWithGoogleInNewTab()).toBe('failed');
+    expect(controller.getState()).toEqual({ kind: 'signed-in', user: USER });
   });
 });

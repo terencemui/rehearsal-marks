@@ -5434,3 +5434,654 @@ describe('MarkingsPage — partial saves and cross-tab conflicts (T126)', () => 
     expect(api.get('p1')?.markers).toEqual(tab1Markers);
   });
 });
+
+describe('MarkingsPage — signing out and session loss (T127)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+  const OTHER = { id: 'u2', name: 'Ben Violist', email: 'ben@example.com' };
+
+  async function openAccountMenu(user: ReturnType<typeof userEvent.setup>, name = OWNER.name) {
+    await user.click(await screen.findByRole('button', { name }));
+  }
+
+  it('prompts before signing out with unsaved manual work; Stay keeps session and edits; Discard signs out, goes to /projects, and writes nothing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'published',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(markerRows(container)).toHaveLength(1);
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveTextContent(/signing out/i);
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+
+    // Stay keeps the session and edits intact.
+    await user.click(within(dialog).getByRole('button', { name: 'Stay' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(markerRows(container)).toHaveLength(1);
+    expect(screen.getByRole('button', { name: OWNER.name })).toBeInTheDocument();
+
+    // Discard drops the work, signs out, goes to /projects, and writes nothing.
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    await user.click(screen.getByRole('button', { name: /discard/i }));
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(await screen.findByRole('heading', { name: /Mark your rehearsal/ })).toBeInTheDocument();
+    expect(auth.backend.signOut).toHaveBeenCalledOnce();
+    await pastDebounce();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(api.get('p1')?.markers).toEqual([marker('m1', 10), marker('m2', 20)]);
+  });
+
+  it('settles a pending debounced save before signing out in autosave mode, then goes to /projects', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    // Delete within the debounce window, then sign out immediately.
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(api.saveProject).not.toHaveBeenCalled();
+
+    const order: string[] = [];
+    const origSave = api.saveProject;
+    vi.mocked(api.saveProject).mockImplementationOnce(async (...args) => {
+      const saved = await origSave(...args);
+      order.push('saved');
+      return saved;
+    });
+    const origSignOut = auth.backend.signOut;
+    vi.mocked(auth.backend.signOut).mockImplementationOnce(async () => {
+      order.push('signOut');
+      return origSignOut();
+    });
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(order).toEqual(['saved', 'signOut']);
+    expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]);
+  });
+
+  it('waits for an in-flight autosave before signing out', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    let releaseSave!: () => void;
+    const origSave = api.saveProject;
+    vi.mocked(api.saveProject).mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+      return origSave(...args);
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+
+    await act(async () => {
+      releaseSave();
+    });
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(auth.backend.signOut).toHaveBeenCalledOnce();
+    expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]);
+  });
+
+  it('opens the sign-out prompt instead of signing out when settling an autosave fails', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }), OWNER.id);
+    api.failNext('saveProject');
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent(/signing out/i);
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(screen.getByRole('alert')).toHaveTextContent('Save failed.');
+  });
+
+  it('prompts before signing out with an open conflict; Stay keeps both conflict choices; Discard signs out without writing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    const otherTabMarkers = [marker('m1', 10), marker('m2', 20), marker('other', 80)];
+    await api.saveProject('p1', { markers: otherTabMarkers });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+    const callsAtConflict = vi.mocked(api.saveProject).mock.calls.length;
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveTextContent(/signing out/i);
+    await user.click(within(dialog).getByRole('button', { name: 'Stay' }));
+    expect(screen.getByRole('button', { name: 'Load that version' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Keep this version' })).toBeInTheDocument();
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    await user.click(screen.getByRole('button', { name: /discard/i }));
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(auth.backend.signOut).toHaveBeenCalledOnce();
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsAtConflict);
+    expect(api.get('p1')?.markers).toEqual(otherTabMarkers);
+  });
+
+  it('prompts before signing out after a failed save in autosave mode', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }), OWNER.id);
+    api.failNext('saveProject');
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Save failed.');
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(/signing out/i);
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+  });
+
+  it('discards without a second prompt on Delete forever and writes nothing afterwards', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Delete account' }));
+    await user.click(screen.getByRole('button', { name: 'Delete forever' }));
+
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(auth.backend.deleteAccount).toHaveBeenCalledOnce();
+    await pastDebounce();
+    expect(api.saveProject).not.toHaveBeenCalled();
+  });
+
+  it('stays on the markings page when sign-out fails without clearing the local session', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }), OWNER.id);
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    vi.mocked(auth.backend.signOut).mockRejectedValueOnce(new Error('network error'));
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/didn't work/i);
+    expect(currentPath()).toBe('/projects/p1/markings');
+  });
+
+  it.each([
+    {
+      code: 'not-signed-in' as const,
+      expectedText: "You've been signed out. Sign in to save your changes.",
+      buttonName: 'Sign in',
+    },
+    {
+      code: 'banned' as const,
+      expectedText: 'This account is suspended from editing projects.',
+      buttonName: null,
+    },
+    {
+      code: 'not-found' as const,
+      expectedText: "This project no longer exists, or isn't yours to edit.",
+      buttonName: null,
+    },
+    {
+      code: 'fetch-failed' as const,
+      expectedText: 'Save failed.',
+      buttonName: 'Retry',
+    },
+  ])('shows the right message and action for save error $code', async ({ code, expectedText, buttonName }) => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(new ProjectsError('server error', code));
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(expectedText);
+    if (buttonName === null) {
+      expect(within(alert).queryByRole('button')).toBeNull();
+    } else {
+      expect(within(alert).getByRole('button', { name: buttonName })).toBeInTheDocument();
+    }
+    expect(within(alert).queryByRole('button', { name: buttonName === 'Retry' ? 'Sign in' : 'Retry' })).toBeNull();
+  });
+
+  it('signs in from the save line in a new tab, keeps the page intact, and reports popup blocking without redirecting', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    vi.mocked(auth.backend.signInWithGoogleInNewTab).mockResolvedValueOnce('popup-blocked');
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("You've been signed out. Sign in to save your changes.");
+
+    await user.click(within(alert).getByRole('button', { name: 'Sign in' }));
+
+    expect(auth.backend.signInWithGoogleInNewTab).toHaveBeenCalledTimes(1);
+    expect(auth.backend.signInWithGoogle).not.toHaveBeenCalled();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/blocked/i);
+    expect(within(screen.getByRole('alert')).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(markerRows(container)).toHaveLength(1);
+  });
+
+  it('saves pending autosave work without another click when the same User returns after session expiry', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    // Session expires mid-edit.
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("You've been signed out. Sign in to save your changes.");
+
+    // Owner clicks Sign in on the save line; new tab completes sign-in for the same User.
+    await user.click(within(alert).getByRole('button', { name: 'Sign in' }));
+    expect(auth.backend.signInWithGoogleInNewTab).toHaveBeenCalledTimes(1);
+    expect(auth.backend.signInWithGoogle).not.toHaveBeenCalled();
+
+    act(() => {
+      api.setCurrentUser(OWNER.id);
+      auth.backend.setUser(OWNER);
+    });
+
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(markerRows(container)).toHaveLength(1);
+  });
+
+  it('re-enables Save changes in manual mode without auto-writing when the same User returns', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'published',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "You've been signed out. Sign in to save your changes.",
+    );
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    const callsAfterFail = vi.mocked(api.saveProject).mock.calls.length;
+
+    act(() => {
+      api.setCurrentUser(OWNER.id);
+      auth.backend.setUser(OWNER);
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled(),
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('Unsaved changes');
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsAfterFail);
+
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+  });
+
+  it('shows not-found wording and writes nothing when a different User signs in', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "You've been signed out. Sign in to save your changes.",
+    );
+    const callsBeforeOtherUser = vi.mocked(api.saveProject).mock.calls.length;
+
+    act(() => {
+      api.setCurrentUser(OTHER.id);
+      auth.backend.setUser(OTHER);
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("This project no longer exists, or isn't yours to edit.");
+    expect(within(alert).queryByRole('button')).toBeNull();
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsBeforeOtherUser);
+    expect(api.get('p1')?.markers).toEqual([marker('m1', 10), marker('m2', 20)]);
+  });
+
+  it('disables Save changes in manual mode after banned and not-found save errors', async () => {
+    const user = userEvent.setup();
+    for (const code of ['banned', 'not-found'] as const) {
+      const api = fakeProjectsApi(OWNER.id);
+      api.seed(
+        project({
+          visibility: 'public',
+          publicationStatus: 'published',
+          markers: [marker('m1', 10), marker('m2', 20)],
+        }),
+        OWNER.id,
+      );
+      vi.spyOn(api, 'saveProject').mockRejectedValueOnce(new ProjectsError('refused', code));
+      const auth = mockAuth(OWNER);
+      const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+      const { unmount } = renderApp({
+        api,
+        auth,
+        controller,
+        initialEntry: '/projects/p1/markings',
+      });
+      await waitForPlayerSettled();
+
+      await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+      await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled(),
+      );
+      unmount();
+    }
+  });
+
+  it('keeps navbar Sign in using the redirect even when the save line offers new-tab Sign in', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByText("You've been signed out. Sign in to save your changes.");
+
+    const nav = screen.getByRole('navigation');
+    await user.click(within(nav).getByRole('button', { name: 'Sign in' }));
+
+    expect(auth.backend.signInWithGoogle).toHaveBeenCalledTimes(1);
+    expect(auth.backend.signInWithGoogleInNewTab).not.toHaveBeenCalled();
+  });
+
+  it('leaves work and Sign in in place when new-tab OAuth fails to open', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    vi.mocked(auth.backend.signInWithGoogleInNewTab).mockResolvedValueOnce('failed');
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    await user.click(within(alert).getByRole('button', { name: 'Sign in' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/didn't open/i);
+    expect(within(screen.getByRole('alert')).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(auth.backend.signInWithGoogle).not.toHaveBeenCalled();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(markerRows(container)).toHaveLength(1);
+  });
+
+  it('discards unsaved manual work and an open conflict on Delete forever without a second prompt', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'published',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Delete account' }));
+    await user.click(screen.getByRole('button', { name: 'Delete forever' }));
+
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(auth.backend.deleteAccount).toHaveBeenCalledOnce();
+  });
+
+  it('discards an open conflict on Delete forever without a second prompt and writes nothing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await api.saveProject('p1', { markers: [marker('m1', 10), marker('m2', 20), marker('other', 80)] });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+    const callsAtConflict = vi.mocked(api.saveProject).mock.calls.length;
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Delete account' }));
+    await user.click(screen.getByRole('button', { name: 'Delete forever' }));
+
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsAtConflict);
+    expect(auth.backend.deleteAccount).toHaveBeenCalledOnce();
+  });
+});

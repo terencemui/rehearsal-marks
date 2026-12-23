@@ -3751,3 +3751,42 @@ describe('Leaving the Markings page reports a failed save and refreshes My Proje
     expect(api.listMyProjects).not.toHaveBeenCalled();
   });
 });
+
+describe('signing out from owner-only vs public routes (T127)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+
+  it('goes to /projects after signing out from the project page', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(serverProject({ id: 'p1', name: 'Brahms Op. 118 No. 2' }), OWNER.id);
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1',
+    });
+    await waitForPlayerSettled();
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(await screen.findByRole('heading', { name: /Mark your rehearsal/ })).toBeInTheDocument();
+  });
+
+  it('keeps the user on the gallery after signing out from /', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    const auth = mockAuth(OWNER);
+    const { currentPath } = renderApp({ api, auth, initialEntry: '/' });
+
+    await screen.findByRole('button', { name: OWNER.name });
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() => expect(navSignIn()).toBeInTheDocument());
+    expect(currentPath()).toBe('/');
+  });
+});
