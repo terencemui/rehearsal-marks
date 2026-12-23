@@ -45,6 +45,12 @@ const moderationHoldMigrationUrl = resolve(
   'supabase/migrations/20261224000000_moderation_hold_and_version.sql',
 );
 
+/** The T143 duration bounds and correction-vs-edit migration. */
+const durationCheckMigrationUrl = resolve(
+  process.cwd(),
+  'supabase/migrations/20261225000000_check_duration_correction.sql',
+);
+
 /**
  * Text contracts for each migration file — what a file adds, revokes, or must
  * not contain (for instance, baseline objects a squash can lose silently, or
@@ -477,5 +483,49 @@ describe('the moderation hold and version migration', () => {
   it('checks moderation_hold on every publishing branch of projects_review_edits', () => {
     expect(migration).toMatch(/v_held := old\.moderation_hold or new\.moderation_hold;/);
     expect(migration).toMatch(/when not v_held and public\.user_is_trusted\(new\.owner_id\) then 'published'/);
+  });
+});
+
+describe('the duration correction check migration', () => {
+  const migration = readFileSync(durationCheckMigrationUrl, 'utf8');
+
+  it('adds the 86400s upper bound NOT VALID and validates it last', () => {
+    expect(migration).toMatch(
+      /add constraint projects_duration_max_check\s+check \(duration <= 86400\) not valid;/,
+    );
+    expect(migration).toMatch(
+      /alter table public\.projects validate constraint projects_duration_max_check;\s*$/,
+    );
+  });
+
+  it('defines one shared helper with explicit execute grants by role', () => {
+    expect(migration).toMatch(
+      /create or replace function public\.is_duration_edit\(\s+p_old double precision,\s+p_new double precision\s+\)/,
+    );
+    expect(migration).toMatch(
+      /revoke execute on function public\.is_duration_edit\(double precision, double precision\)\s+from public, anon, authenticated;/,
+    );
+    expect(migration).toMatch(
+      /grant execute on function public\.is_duration_edit\(double precision, double precision\)\s+to authenticated, service_role;/,
+    );
+  });
+
+  it('uses the shared helper in both the review function and the stamp trigger', () => {
+    expect(migration).toMatch(
+      /content_changed :=[\s\S]*?or public\.is_duration_edit\(old\.duration, new\.duration\);/,
+    );
+    expect(migration).toMatch(
+      /create or replace trigger projects_set_updated_at[\s\S]*?or public\.is_duration_edit\(old\.duration, new\.duration\)\s+\)/,
+    );
+  });
+
+  it('preserves the moderation hold checks in projects_review_edits', () => {
+    expect(migration).toMatch(/v_held := old\.moderation_hold or new\.moderation_hold;/);
+    expect(migration).toMatch(/when not v_held and public\.user_is_trusted\(new\.owner_id\) then 'published'/);
+  });
+
+  it('is a migration, not a baseline — it never drops or renames', () => {
+    expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
+    expect(migration).not.toMatch(/\brename\s+to\b/i);
   });
 });
