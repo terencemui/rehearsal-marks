@@ -343,14 +343,17 @@ function WiredApp({
                   controllerFactory={controllerFactory}
                   onExitStatus={handleExitStatus}
                   onNotice={setNotice}
+                  authState={authState}
+                  onSignIn={handleSignIn}
                 />
               )
             }
           />
           {/* Where a project's markings are authored (T55, ADR-0007) — the
               markers panel's quiet way through, on the project's owner's own
-              URL. It reads the project through the same owner-scoped read the
-              project page uses; the server refuses it to anyone else. */}
+              URL. Like the project page, it checks ownership against the
+              projects client's session (T124): anyone else opening a published
+              project is sent to `/gallery/:id` without opening an editor. */}
           <Route
             path={MARKINGS_ROUTE}
             element={
@@ -359,6 +362,8 @@ function WiredApp({
                   projectsApi={projectsApiRef.current}
                   controllerFactory={controllerFactory}
                   onNotice={setNotice}
+                  authState={authState}
+                  onSignIn={handleSignIn}
                 />
               )
             }

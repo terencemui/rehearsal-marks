@@ -29,6 +29,26 @@ export const PUBLICATION_STATUSES: readonly PublicationStatus[] = [
   'rejected',
 ];
 
+/** The schema's key shape — the id a `projects` row can carry. */
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Whether `id` has the UUID shape the `projects` table keys on. */
+export function isUuid(id: string): boolean {
+  return UUID_PATTERN.test(id);
+}
+
+/**
+ * The outcome of reading a single project for an owner surface (T124):
+ * - `owned` — the current session owns the row; open it for the owner.
+ * - `not-owned` — a published public row exists for this id, owned by someone
+ *   else (or read without a session); redirect to `/gallery/:id`.
+ * - `missing` — no row is visible to the current session, or the id is not a UUID.
+ */
+export type ProjectRead =
+  | { kind: 'owned'; project: ServerProject }
+  | { kind: 'not-owned' }
+  | { kind: 'missing' };
+
 /**
  * A server project as the app reads it: the row's content, identity, review
  * state, and stamps. `playerMode` is deliberately absent — the first-open

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { Navigate, useParams } from 'react-router';
 import type { AudioController } from '../audio';
+import type { AuthState } from '../auth';
 import {
   activeRowId,
   addMarker,
@@ -25,6 +26,7 @@ import { createAutosave, createProjectSave } from '../projects/autosave';
 import type { Autosave } from '../projects/autosave';
 import type { ProjectsApi } from '../projects/api';
 import { requiresExplicitSave } from '../projects/types';
+import { galleryPath } from '../routes';
 import { MarkingsAddControls, MarkersHead, MarkersPanel } from './MarkersPanel';
 import type { MarkingsAddControlsProps, MarkersAuthoring } from './MarkersPanel';
 import { NotFoundPage } from './NotFoundPage';
@@ -33,6 +35,7 @@ import { SaveStatusLine } from './SaveStatusLine';
 import { Stave } from './Stave';
 import { UnsavedChangesDialog } from './UnsavedChangesDialog';
 import { useLabeledPlayback } from './useLabeledPlayback';
+import { useOwnedProject } from './useOwnedProject';
 import { usePlayerKeys } from './playerKeys';
 import { useRecordingSession } from './useRecordingSession';
 import { useNavigationBlocker, useTabCloseGuard } from './exitGuards';
@@ -54,6 +57,10 @@ export interface MarkingsPageProps {
   controllerFactory: () => AudioController;
   /** The workspace's failure channel — a page whose record cannot be read must be heard. */
   onNotice: (notice: string | null) => void;
+  /** The shell's session state — decides the missing-project sign-in prompt and re-read. */
+  authState: AuthState;
+  /** Starts Google sign-in from the signed-out not-found page. */
+  onSignIn: () => void;
 }
 
 /**
@@ -81,111 +88,77 @@ export interface MarkingsPageProps {
  * returns it to review and takes it off the public gallery — a consequence the
  * page names before the Save control, not after it.
  *
- * A project id that names no row shows the not-found page (T47) instead of a
- * blank or broken surface, with the way back to the Projects list in the page
- * itself; a read that fails (a transient server error, not a missing row)
- * keeps landing on the workspace home with the failure on the workspace's
- * notice line, since "not found" would misdescribe a store that was merely
- * unreachable.
+ * Ownership comes from the projects client's own session (T124): anyone other
+ * than the owner opening a published project's markings URL replaces the
+ * address with `/gallery/:id` without opening an editing session or sending a
+ * write. A project id that names no visible row shows the not-found page (T47)
+ * — offering sign-in when the visitor is signed out (T124) — instead of a
+ * blank or broken surface; a read that fails (a transient server error, not a
+ * missing row) keeps landing on the workspace home with the failure on the
+ * workspace's notice line, since "not found" would misdescribe a store that
+ * was merely unreachable.
  */
-export function MarkingsPage({ projectsApi, controllerFactory, onNotice }: MarkingsPageProps) {
+export function MarkingsPage({
+  projectsApi,
+  controllerFactory,
+  onNotice,
+  authState,
+  onSignIn,
+}: MarkingsPageProps) {
   const { id } = useParams();
+  const read = useOwnedProject({ id, projectsApi, authState, onNotice });
+  const ownedProject = read.kind === 'owned' ? read.project : null;
   const [session, setSession] = useState<MarkingsSession | null>(null);
-  /**
-   * The id whose record turned out missing — null until one does. Holding the
-   * id, not a boolean, is deliberate: the flag must be compared against the
-   * routed id (`missingId === id`), so a stale value from a previous id can
-   * never paint the not-found page on a live project's URL mid-navigation.
-   */
-  const [missingId, setMissingId] = useState<string | null>(null);
-  const [readFailed, setReadFailed] = useState(false);
-  // The notice callback is read from a ref so the session-build effect's deps
-  // stay the stable inputs (the id, the api, the seam) — the same mount-only
-  // rule the shell applies to its inline controller factories.
-  const onNoticeRef = useRef(onNotice);
-  onNoticeRef.current = onNotice;
-  /**
-   * The routed id as of the latest render. A read's resolution is compared
-   * against this, not just the effect's `cancelled` flag: the cleanup that
-   * flips `cancelled` runs in React's deferred passive-effect flush, so a
-   * slow read for the previous id can resolve in the microtask window
-   * between the commit of the new id and that flush — and must not build its
-   * session under the new URL.
-   */
-  const idRef = useRef(id);
-  idRef.current = id;
 
   useEffect(() => {
-    if (id === undefined) return;
-    let cancelled = false;
-    let built: MarkingsSession | null = null;
-    // A new id is a fresh page: drop the old session, then read the record.
-    setSession(null);
-    setMissingId(null);
-    setReadFailed(false);
-    void projectsApi
-      .getProject(id)
-      .then((project) => {
-        // The read belongs to this id still? A stale read must never mount its
-        // session (or its not-found) under a URL it no longer names.
-        if (cancelled || idRef.current !== id) return;
-        if (project === null) {
-          // A row that no longer exists — the not-found page.
-          setMissingId(id);
-          return;
-        }
-        built = {
-          projectId: id,
-          autosave: createAutosave(project, {
-            // The same wire the project page saves through: a write reaches the
-            // server only when a persisted field has actually changed, so a
-            // visit that edits nothing — including a reopened video whose
-            // measured duration matches the record — sends nothing.
-            save: createProjectSave(projectsApi, project),
-            // The save-mode rule (T56, ADR-0007), decided once from the project
-            // as the server returned it: a published or rejected public project
-            // is one a write disturbs, so it waits for a deliberate commit;
-            // everything else — private, or public and still in the queue —
-            // writes itself as the student works. The mode is fixed for the
-            // session: the client never learns the review state a save left the
-            // server holding (a demotion is the server's fact, surfaced on the
-            // status line), and re-deciding mid-session would swap the save
-            // model out from under work already in progress.
-            mode: requiresExplicitSave(project) ? 'manual' : 'auto',
-          }),
-          controller: controllerFactory(),
-        };
-        setSession(built);
-      })
-      .catch(() => {
-        if (cancelled || idRef.current !== id) return;
-        onNoticeRef.current("Couldn't open that project. Try again.");
-        setReadFailed(true);
-      });
+    if (ownedProject === null) {
+      setSession(null);
+      return;
+    }
+    const built: MarkingsSession = {
+      projectId: ownedProject.id,
+      autosave: createAutosave(ownedProject, {
+        // The same wire the project page saves through: a write reaches the
+        // server only when a persisted field has actually changed, so a
+        // visit that edits nothing — including a reopened video whose
+        // measured duration matches the record — sends nothing.
+        save: createProjectSave(projectsApi, ownedProject),
+        // The save-mode rule (T56, ADR-0007), decided once from the project
+        // as the server returned it: a published or rejected public project
+        // is one a write disturbs, so it waits for a deliberate commit;
+        // everything else — private, or public and still in the queue —
+        // writes itself as the student works. The mode is fixed for the
+        // session: the client never learns the review state a save left the
+        // server holding (a demotion is the server's fact, surfaced on the
+        // status line), and re-deciding mid-session would swap the save
+        // model out from under work already in progress.
+        mode: requiresExplicitSave(ownedProject) ? 'manual' : 'auto',
+      }),
+      controller: controllerFactory(),
+    };
+    setSession(built);
     return () => {
-      cancelled = true;
       // The surface's own session teardown runs first (child cleanups), so
       // releasing here is the safety net beneath it.
-      built?.controller.destroy();
-      built?.autosave.dispose();
+      built.controller.destroy();
+      built.autosave.dispose();
     };
-    // The session is rebuilt only when the routed id, the api, or the seam
-    // changes — never on the shell's incidental re-renders.
-  }, [id, projectsApi, controllerFactory]);
+    // The session is rebuilt only when the loaded owned project, the api, or
+    // the seam changes — never on the shell's incidental re-renders or a later
+    // sign-out.
+  }, [ownedProject, projectsApi, controllerFactory]);
 
-  // A record that no longer exists is its own surface: the not-found page,
-  // with the way back in the page itself. The silent bounce to the workspace
-  // is left for the impossible no-id case and for a read failure — a transient
-  // server error is not "not found", so the notice says what went wrong and
-  // the workspace home is the honest landing.
-  if (missingId === id) {
-    return <NotFoundPage />;
+  if (read.kind === 'not-owned') {
+    return <Navigate to={galleryPath(read.id)} replace />;
   }
-  if (id === undefined || readFailed) {
+  if (read.kind === 'missing') {
+    return <NotFoundPage onSignIn={read.showSignIn ? onSignIn : undefined} />;
+  }
+  if (read.kind === 'failed') {
     return <Navigate to="/projects" replace />;
   }
-  if (session === null) {
-    // The record read is in flight — the page paints nothing until it lands.
+  if (ownedProject === null || session === null || session.projectId !== ownedProject.id) {
+    // The record read or session setup is in flight — paint nothing until ready.
     return null;
   }
 

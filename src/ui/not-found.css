@@ -23,6 +23,27 @@
   color: #555;
 }
 
+.not-found-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.not-found-sign-in {
+  border: 1px solid #0f766e;
+  border-radius: 6px;
+  background: #0f766e;
+  padding: 6px 12px;
+  font: 600 14px/20px system-ui, sans-serif;
+  color: #fff;
+  cursor: pointer;
+}
+
+.not-found-sign-in:hover {
+  background: #0d6259;
+}
+
 .not-found-back {
   display: inline-block;
   border: 1px solid #ddd;
