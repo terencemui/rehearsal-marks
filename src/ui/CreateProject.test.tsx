@@ -1,7 +1,11 @@
-import { render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CreateProject } from './CreateProject';
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 function setup(props: Partial<React.ComponentProps<typeof CreateProject>> = {}) {
   const onLink = vi.fn();
@@ -183,5 +187,75 @@ describe('CreateProject', () => {
     await user.type(screen.getByLabelText(/paste a YouTube link/i), 'https://');
 
     expect(onLinkEdit).not.toHaveBeenCalled();
+  });
+
+  it('focuses the link field when opened and returns focus to + New project on Cancel', async () => {
+    const user = userEvent.setup();
+    setup();
+
+    await open(user);
+    expect(screen.getByLabelText(/paste a YouTube link/i)).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByRole('button', { name: '+ New project' })).toHaveFocus();
+  });
+
+  it('clears the published-project hint immediately when replaced with a video that has none', async () => {
+    vi.useFakeTimers();
+    const countPublished = vi.fn(async (videoId: string) => (videoId === 'aaaaaaaaaaa' ? 3 : 0));
+    setup({ countPublished });
+
+    fireEvent.click(screen.getByRole('button', { name: '+ New project' }));
+    const input = screen.getByLabelText(/paste a YouTube link/i);
+
+    fireEvent.change(input, { target: { value: 'https://youtu.be/aaaaaaaaaaa' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(screen.getByText('3 published projects for this video')).toBeInTheDocument();
+
+    // Clears immediately before the debounce for the new video even fires.
+    fireEvent.change(input, { target: { value: 'https://youtu.be/bbbbbbbbbbb' } });
+    expect(screen.queryByText(/published projects? for this video/)).not.toBeInTheDocument();
+
+    // Stays cleared after the new video's zero count resolves.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(countPublished).toHaveBeenLastCalledWith('bbbbbbbbbbb');
+    expect(screen.queryByText(/published projects? for this video/)).not.toBeInTheDocument();
+  });
+
+  it('removes the published-project hint when replaced with a video whose count read fails', async () => {
+    vi.useFakeTimers();
+    const countPublished = vi.fn(async (videoId: string) => {
+      if (videoId === 'aaaaaaaaaaa') return 3;
+      throw new Error('network error');
+    });
+    setup({ countPublished });
+
+    fireEvent.click(screen.getByRole('button', { name: '+ New project' }));
+    const input = screen.getByLabelText(/paste a YouTube link/i);
+
+    fireEvent.change(input, { target: { value: 'https://youtu.be/aaaaaaaaaaa' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(screen.getByText('3 published projects for this video')).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: 'https://youtu.be/ccccccccccc' } });
+    expect(screen.queryByText(/published projects? for this video/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(countPublished).toHaveBeenLastCalledWith('ccccccccccc');
+    expect(screen.queryByText(/published projects? for this video/)).not.toBeInTheDocument();
+  });
+
+  it('does not steal focus on mount when opened automatically for a pending rejection', () => {
+    setup({ linkError: 'That link points at a playlist, not a single video.' });
+
+    expect(screen.getByLabelText(/paste a YouTube link/i)).not.toHaveFocus();
   });
 });

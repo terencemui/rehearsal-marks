@@ -196,6 +196,47 @@ describe('ProjectsScreen "More" disclosure', () => {
     await user.click(screen.getByText('Brahms Op. 118 No. 2'));
     expect(props.onOpen).toHaveBeenCalledTimes(2);
   });
+
+  it('closes on Escape and returns focus to its More button', async () => {
+    const user = userEvent.setup();
+    renderScreen();
+    const trigger = screen.getByRole('button', { name: 'More for Brahms Op. 118 No. 2' });
+    await user.click(trigger);
+    expect(screen.getByRole('group', { name: 'More for Brahms Op. 118 No. 2' })).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('group', { name: 'More for Brahms Op. 118 No. 2' }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it('closes on a press outside without moving focus', async () => {
+    const user = userEvent.setup();
+    renderScreen({ createControl: <button type="button">+ New project</button> });
+    await openMore(user);
+    const outside = screen.getByRole('button', { name: '+ New project' });
+
+    await user.click(outside);
+    expect(
+      screen.queryByRole('group', { name: 'More for Brahms Op. 118 No. 2' }),
+    ).not.toBeInTheDocument();
+    expect(outside).toHaveFocus();
+  });
+
+  it('closes on a press on non-focusable outside text without moving focus', async () => {
+    const user = userEvent.setup();
+    renderScreen();
+    const trigger = screen.getByRole('button', { name: 'More for Brahms Op. 118 No. 2' });
+    await user.click(trigger);
+    expect(trigger).toHaveFocus();
+
+    await user.click(screen.getByText('Brahms: Klavierstücke, Op. 118'));
+    expect(
+      screen.queryByRole('group', { name: 'More for Brahms Op. 118 No. 2' }),
+    ).not.toBeInTheDocument();
+    expect(trigger).not.toHaveFocus();
+  });
 });
 
 describe('ProjectsScreen rename', () => {
@@ -271,24 +312,90 @@ describe('ProjectsScreen rename', () => {
 
     expect(props.onRename).toHaveBeenCalledTimes(1);
     expect(props.onRename).toHaveBeenCalledWith('project-1', 'Renamed');
+    expect(screen.getByRole('button', { name: 'Rename' })).toHaveFocus();
+  });
+
+  it('returns focus to Rename on Escape and leaves the More menu open', async () => {
+    const user = userEvent.setup();
+    const { props } = renderScreen();
+    await openMore(user);
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+
+    await user.type(input, 'Draft{Escape}');
+
+    expect(props.onRename).not.toHaveBeenCalled();
+    expect(screen.getByRole('group', { name: 'More for Brahms Op. 118 No. 2' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Rename' })).toHaveFocus();
+  });
+
+  it('keeps focus on the clicked control when blur commits a rename', async () => {
+    const user = userEvent.setup();
+    const { props } = renderScreen();
+    await openMore(user);
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+
+    await user.clear(input);
+    await user.type(input, 'Renamed');
+    const visibility = screen.getByRole('button', { name: 'Make private' });
+    await user.click(visibility);
+
+    expect(props.onRename).toHaveBeenCalledWith('project-1', 'Renamed');
+    expect(visibility).toHaveFocus();
+  });
+
+  it('keeps focus on the clicked control outside the menu when ending a rename', async () => {
+    const user = userEvent.setup();
+    renderScreen({
+      projects: [summary(), summary({ id: 'project-2', name: 'Chopin Op. 28' })],
+    });
+    await openMore(user);
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const otherMore = screen.getByRole('button', { name: 'More for Chopin Op. 28' });
+
+    await user.click(otherMore);
+
+    expect(otherMore).toHaveFocus();
+    expect(
+      screen.queryByRole('group', { name: 'More for Brahms Op. 118 No. 2' }),
+    ).not.toBeInTheDocument();
   });
 });
 
 describe('ProjectsScreen delete', () => {
-  it('requires confirmation, and Cancel walks it back', async () => {
+  it('requires confirmation, announces the question as a labelled group, focuses Cancel, and returns focus to Delete on Cancel', async () => {
     const user = userEvent.setup();
     const { props } = renderScreen();
     await openMore(user);
     await user.click(screen.getByRole('button', { name: 'Delete' }));
 
-    expect(
-      screen.getByText('Delete “Brahms Op. 118 No. 2”? This cannot be undone.'),
-    ).toBeInTheDocument();
+    const question = screen.getByRole('group', {
+      name: 'Delete “Brahms Op. 118 No. 2”? This cannot be undone.',
+    });
+    expect(question).toBeInTheDocument();
+    expect(within(question).getByRole('button', { name: 'Cancel' })).toHaveFocus();
     expect(props.onDelete).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(within(question).getByRole('button', { name: 'Cancel' }));
     expect(props.onDelete).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Delete' })).toHaveFocus();
+  });
+
+  it('cancels only the Delete question on Escape and returns focus to Delete', async () => {
+    const user = userEvent.setup();
+    const { props } = renderScreen();
+    await openMore(user);
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    await user.keyboard('{Escape}');
+
+    expect(props.onDelete).not.toHaveBeenCalled();
+    expect(screen.getByRole('group', { name: 'More for Brahms Op. 118 No. 2' })).toBeInTheDocument();
+    expect(
+      screen.queryByText('Delete “Brahms Op. 118 No. 2”? This cannot be undone.'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Delete' })).toHaveFocus();
   });
 
   it('deletes on the confirming click', async () => {
@@ -299,6 +406,70 @@ describe('ProjectsScreen delete', () => {
     await user.click(screen.getByRole('button', { name: 'Delete' }));
 
     expect(props.onDelete).toHaveBeenCalledWith('project-1');
+  });
+
+  it('moves focus to the More button of the card that takes a deleted card’s place', async () => {
+    const user = userEvent.setup();
+    const a = summary({ id: 'project-1', name: 'First' });
+    const b = summary({ id: 'project-2', name: 'Second' });
+    const c = summary({ id: 'project-3', name: 'Third' });
+    const { props, rerender } = renderScreen({ projects: [a, b, c] });
+
+    await openMore(user, 'Second');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(props.onDelete).toHaveBeenCalledWith('project-2');
+
+    rerender(<ProjectsScreen {...props} projects={[a, c]} />);
+    expect(screen.getByRole('button', { name: 'More for Third' })).toHaveFocus();
+  });
+
+  it('moves focus to the previous card’s More button when deleting the last card', async () => {
+    const user = userEvent.setup();
+    const a = summary({ id: 'project-1', name: 'First' });
+    const b = summary({ id: 'project-2', name: 'Second' });
+    const { props, rerender } = renderScreen({ projects: [a, b] });
+
+    await openMore(user, 'Second');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    rerender(<ProjectsScreen {...props} projects={[a]} />);
+    expect(screen.getByRole('button', { name: 'More for First' })).toHaveFocus();
+  });
+
+  it('moves focus to the My Projects heading when deleting the only card', async () => {
+    const user = userEvent.setup();
+    const only = summary({ id: 'project-1', name: 'Only' });
+    const { props, rerender } = renderScreen({ projects: [only] });
+
+    await openMore(user, 'Only');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    rerender(<ProjectsScreen {...props} projects={[]} />);
+    expect(screen.getByRole('heading', { name: 'My Projects' })).toHaveFocus();
+  });
+
+  it('does not steal focus if the user moved elsewhere before an async delete finished', async () => {
+    const user = userEvent.setup();
+    const a = summary({ id: 'project-1', name: 'First' });
+    const b = summary({ id: 'project-2', name: 'Second' });
+    const { props, rerender } = renderScreen({
+      projects: [a, b],
+      createControl: <button type="button">+ New project</button>,
+    });
+
+    await openMore(user, 'First');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    const newProject = screen.getByRole('button', { name: '+ New project' });
+    await user.click(newProject);
+    expect(newProject).toHaveFocus();
+
+    rerender(<ProjectsScreen {...props} projects={[b]} />);
+    expect(newProject).toHaveFocus();
   });
 });
 

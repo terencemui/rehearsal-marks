@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { filterProjects, NAMINGS } from '../projects';
 import type { Naming } from '../projects';
@@ -155,7 +155,110 @@ export function ProjectsScreen({
    * survive their own input's removal without firing a second time.
    */
   const renameEditRef = useRef<{ committed: boolean; cancelled: boolean } | null>(null);
-  const matching = projects === null ? [] : filterProjects(projects, query);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const openActionsRef = useRef<HTMLDivElement>(null);
+  const moreButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const renameButtonRef = useRef<HTMLButtonElement>(null);
+  const deleteButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
+  const pendingFocusRef = useRef<{
+    kind: 'rename' | 'delete' | 'confirm-cancel';
+    id: string;
+  } | null>(null);
+  const pendingDeleteRef = useRef<{
+    id: string;
+    nextId: string | null;
+    prevId: string | null;
+    index: number;
+    cardEl: HTMLLIElement | null;
+  } | null>(null);
+  const cardRefs = useRef(new Map<string, HTMLLIElement>());
+  const idPrefix = useId();
+  const matching = useMemo(
+    () => (projects === null ? [] : filterProjects(projects, query)),
+    [projects, query],
+  );
+
+  // Outside pointer-down closes the open disclosure without moving focus.
+  // Escape cancels an active rename or Delete confirmation first, and only
+  // closes the disclosure itself when neither is open (matching UserControl).
+  useEffect(() => {
+    if (moreOpenId === null) return;
+    const openId = moreOpenId;
+    function onPointerDown(event: PointerEvent) {
+      if (openActionsRef.current?.contains(event.target as Node)) return;
+      setMoreOpenId(null);
+      setEditingId(null);
+      setConfirmingId(null);
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return;
+      if (editingId === openId) {
+        if (renameEditRef.current !== null) renameEditRef.current.cancelled = true;
+        pendingFocusRef.current = { kind: 'rename', id: openId };
+        setEditingId(null);
+        return;
+      }
+      if (confirmingId === openId) {
+        pendingFocusRef.current = { kind: 'delete', id: openId };
+        setConfirmingId(null);
+        return;
+      }
+      const trigger = moreButtonRefs.current.get(openId);
+      setMoreOpenId(null);
+      setEditingId(null);
+      setConfirmingId(null);
+      trigger?.focus();
+    }
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreOpenId, editingId, confirmingId]);
+
+  useEffect(() => {
+    const pendingDelete = pendingDeleteRef.current;
+    if (pendingDelete !== null && !matching.some((item) => item.id === pendingDelete.id)) {
+      pendingDeleteRef.current = null;
+      if (pendingFocusRef.current?.id === pendingDelete.id) {
+        pendingFocusRef.current = null;
+      }
+      const active = document.activeElement;
+      const shouldMoveFocus =
+        active === null ||
+        active === document.body ||
+        active === document.documentElement ||
+        (pendingDelete.cardEl?.contains(active) ?? false);
+      if (shouldMoveFocus) {
+        const nextProject =
+          (pendingDelete.nextId !== null &&
+            matching.find((item) => item.id === pendingDelete.nextId)) ||
+          (pendingDelete.prevId !== null &&
+            matching.find((item) => item.id === pendingDelete.prevId)) ||
+          matching[Math.min(pendingDelete.index, matching.length - 1)];
+        const target = nextProject
+          ? moreButtonRefs.current.get(nextProject.id)
+          : headingRef.current;
+        target?.focus();
+      }
+      if (moreOpenId === pendingDelete.id) {
+        setMoreOpenId(null);
+      }
+    }
+
+    const pending = pendingFocusRef.current;
+    if (pending === null) return;
+    pendingFocusRef.current = null;
+    if (pending.kind === 'rename') {
+      renameButtonRef.current?.focus();
+    } else if (pending.kind === 'delete') {
+      deleteButtonRef.current?.focus();
+    } else if (pending.kind === 'confirm-cancel') {
+      cancelButtonRef.current?.focus();
+    }
+  }, [moreOpenId, editingId, confirmingId, matching]);
 
   function beginRename(id: string): void {
     renameEditRef.current = { committed: false, cancelled: false };
@@ -176,7 +279,7 @@ export function ProjectsScreen({
     setConfirmingId(null);
   }
 
-  function commitRename(project: ProjectSummary, raw: string): void {
+  function commitRename(project: ProjectSummary, raw: string, returnFocus = false): void {
     const edit = renameEditRef.current;
     if (edit === null) return; // a stale blur from an input already removed
     if (edit.cancelled) {
@@ -189,6 +292,7 @@ export function ProjectsScreen({
     edit.committed = true;
     const validation = validateProjectName(raw, project.name);
     if (validation.ok) onRename(project.id, validation.name);
+    if (returnFocus) pendingFocusRef.current = { kind: 'rename', id: project.id };
     setEditingId(null);
     renameEditRef.current = null;
   }
@@ -196,7 +300,9 @@ export function ProjectsScreen({
   return (
     <section aria-label="Projects" className="workspace">
       <div className="workspace-header">
-        <h2>My Projects</h2>
+        <h2 ref={headingRef} tabIndex={-1}>
+          My Projects
+        </h2>
         {createControl}
       </div>
       {/* The plain "Saved" state is dropped (T114 follow-up) — it only ever
@@ -234,10 +340,19 @@ export function ProjectsScreen({
             </p>
           )}
           <ol className="gallery-grid">
-          {matching.map((project) => {
+          {matching.map((project, index) => {
             const view = visibilityView(project);
+            const isMoreOpen = moreOpenId === project.id;
+            const confirmLabelId = `${idPrefix}-confirm-${project.id}`;
             return (
-              <li key={project.id} className="workspace-card">
+              <li
+                key={project.id}
+                className="workspace-card"
+                ref={(el) => {
+                  if (el) cardRefs.current.set(project.id, el);
+                  else cardRefs.current.delete(project.id);
+                }}
+              >
                 <button
                   type="button"
                   className="workspace-thumb-button"
@@ -280,7 +395,7 @@ export function ProjectsScreen({
                   {project.markerCount} marker{project.markerCount === 1 ? '' : 's'} ·{' '}
                   {formatUpdatedAt(project.updatedAt, Date.now())}
                 </p>
-                <div className="workspace-actions">
+                <div className="workspace-actions" ref={isMoreOpen ? openActionsRef : undefined}>
                   {/* Every action beyond opening the project — Markings, Rename,
                       the visibility toggle, the naming select, Delete — sits
                       behind this one disclosure (T111), decluttering the card
@@ -288,17 +403,21 @@ export function ProjectsScreen({
                       grid is many cards: a reader walking it hears which
                       project each door belongs to. */}
                   <button
+                    ref={(el) => {
+                      if (el) moreButtonRefs.current.set(project.id, el);
+                      else moreButtonRefs.current.delete(project.id);
+                    }}
                     type="button"
                     className="workspace-action"
                     aria-haspopup="true"
-                    aria-expanded={moreOpenId === project.id}
+                    aria-expanded={isMoreOpen}
                     aria-label={`More for ${project.name}`}
                     disabled={busy}
                     onClick={() => toggleMore(project.id)}
                   >
                     ⋯
                   </button>
-                  {moreOpenId === project.id && (
+                  {isMoreOpen && (
                     <div className="workspace-more-menu" role="group" aria-label={`More for ${project.name}`}>
                       {/* The markings page, reached from the card (T61) —
                           navigation like the open above it, and saying what
@@ -325,11 +444,16 @@ export function ProjectsScreen({
                           disabled={busy}
                           autoFocus
                           onKeyDown={(event) => {
-                            if (event.key === 'Enter')
-                              commitRename(project, event.currentTarget.value);
+                            if (event.key === 'Enter') {
+                              event.preventDefault();
+                              commitRename(project, event.currentTarget.value, true);
+                            }
                             if (event.key === 'Escape') {
+                              event.preventDefault();
+                              event.stopPropagation();
                               if (renameEditRef.current !== null)
                                 renameEditRef.current.cancelled = true;
+                              pendingFocusRef.current = { kind: 'rename', id: project.id };
                               // Unmounting the focused input fires blur in real
                               // browsers — commitRename reads the flag there.
                               setEditingId(null);
@@ -339,6 +463,7 @@ export function ProjectsScreen({
                         />
                       ) : (
                         <button
+                          ref={renameButtonRef}
                           type="button"
                           className="workspace-action"
                           disabled={busy}
@@ -378,13 +503,23 @@ export function ProjectsScreen({
                         ))}
                       </select>
                       {confirmingId === project.id ? (
-                        <span className="workspace-confirm">
-                          <span>Delete “{project.name}”? This cannot be undone.</span>
+                        <span
+                          className="workspace-confirm"
+                          role="group"
+                          aria-labelledby={confirmLabelId}
+                        >
+                          <span id={confirmLabelId}>
+                            Delete “{project.name}”? This cannot be undone.
+                          </span>
                           <button
+                            ref={cancelButtonRef}
                             type="button"
                             className="workspace-action"
                             disabled={busy}
-                            onClick={() => setConfirmingId(null)}
+                            onClick={() => {
+                              pendingFocusRef.current = { kind: 'delete', id: project.id };
+                              setConfirmingId(null);
+                            }}
                           >
                             Cancel
                           </button>
@@ -393,6 +528,17 @@ export function ProjectsScreen({
                             className="workspace-action workspace-confirm-delete"
                             disabled={busy}
                             onClick={() => {
+                              pendingDeleteRef.current = {
+                                id: project.id,
+                                nextId: matching[index + 1]?.id ?? null,
+                                prevId: matching[index - 1]?.id ?? null,
+                                index,
+                                cardEl: cardRefs.current.get(project.id) ?? null,
+                              };
+                              // Keep the disclosure open while the delete runs (so queued
+                              // edits and retries stay reachable, T128), and park focus on
+                              // Delete until the card disappears.
+                              pendingFocusRef.current = { kind: 'delete', id: project.id };
                               setConfirmingId(null);
                               onDelete(project.id);
                             }}
@@ -402,11 +548,13 @@ export function ProjectsScreen({
                         </span>
                       ) : (
                         <button
+                          ref={deleteButtonRef}
                           type="button"
                           className="workspace-action"
                           disabled={busy}
                           onClick={() => {
                             setEditingId(null);
+                            pendingFocusRef.current = { kind: 'confirm-cancel', id: project.id };
                             setConfirmingId(project.id);
                           }}
                         >
