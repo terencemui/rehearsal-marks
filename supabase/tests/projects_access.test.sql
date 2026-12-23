@@ -1,0 +1,763 @@
+-- pgTAP access tests for public.projects, public.banned_users, and RPCs.
+--
+-- Runs as real Postgres roles with PostgREST-style `request.jwt.claims`,
+-- creates its own synthetic users and rows (no dependency on supabase/seed.sql),
+-- and rolls everything back at the end of the file.
+--
+-- Area numbers match issue #300 (T140). Whether a `naming` change returns a
+-- published project to review is intentionally omitted pending maintainer
+-- decision.
+
+begin;
+
+select plan(71);
+
+-- ---------------------------------------------------------------------------
+-- Fixtures (created as postgres, bypassing RLS and write triggers)
+-- ---------------------------------------------------------------------------
+
+insert into auth.users (
+  id, instance_id, aud, role, email, email_confirmed_at, created_at, updated_at
+)
+values
+  ('10000000-0000-4000-8000-000000000001', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'alice@example.com',   now(), now(), now()),
+  ('10000000-0000-4000-8000-000000000002', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'bob@example.com',     now(), now(), now()),
+  ('10000000-0000-4000-8000-000000000003', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'trusted@example.com', now(), now(), now()),
+  ('10000000-0000-4000-8000-000000000004', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'almost@example.com',  now(), now(), now()),
+  ('10000000-0000-4000-8000-000000000005', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'banned@example.com',  now(), now(), now()),
+  ('10000000-0000-4000-8000-000000000006', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'doomed@example.com',  now(), now(), now());
+
+insert into public.banned_users (id)
+values ('10000000-0000-4000-8000-000000000005');
+
+insert into public.projects (
+  id, owner_id, name, recording_title, video_id, duration,
+  markers, movements, visibility, publication_status, updated_at
+)
+values
+  -- Alice (untrusted: keep at most 1 published public project)
+  ('20000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 'Alice published',   'Recording A', 'vid00000001', 100, '[]'::jsonb, '[]'::jsonb, 'public',  'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', 'Alice pending',     'Recording A', 'vid00000002', 100, '[]'::jsonb, '[]'::jsonb, 'public',  'pending',   now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', 'Alice rejected',    'Recording A', 'vid00000003', 100, '[]'::jsonb, '[]'::jsonb, 'public',  'rejected',  now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000004', '10000000-0000-4000-8000-000000000001', 'Alice private pub', 'Recording A', 'vid00000004', 100, '[]'::jsonb, '[]'::jsonb, 'private', 'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000005', '10000000-0000-4000-8000-000000000001', 'Alice deletable',   'Recording A', 'vid00000005', 100, '[]'::jsonb, '[]'::jsonb, 'private', 'pending',   now() - interval '1 hour'),
+
+  -- Bob (untrusted)
+  ('20000000-0000-4000-8000-000000000011', '10000000-0000-4000-8000-000000000002', 'Bob published',     'Recording B', 'vid00000011', 200, '[]'::jsonb, '[]'::jsonb, 'public',  'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000012', '10000000-0000-4000-8000-000000000002', 'Bob pending',       'Recording B', 'vid00000012', 200, '[]'::jsonb, '[]'::jsonb, 'public',  'pending',   now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000013', '10000000-0000-4000-8000-000000000002', 'Bob rejected',      'Recording B', 'vid00000013', 200, '[]'::jsonb, '[]'::jsonb, 'public',  'rejected',  now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000014', '10000000-0000-4000-8000-000000000002', 'Bob private',       'Recording B', 'vid00000014', 200, '[]'::jsonb, '[]'::jsonb, 'private', 'pending',   now() - interval '1 hour'),
+
+  -- Trusted user (3 published public projects)
+  ('20000000-0000-4000-8000-000000000021', '10000000-0000-4000-8000-000000000003', 'Trusted 1',         'Recording T', 'vid00000021', 300, '[]'::jsonb, '[]'::jsonb, 'public',  'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000022', '10000000-0000-4000-8000-000000000003', 'Trusted 2',         'Recording T', 'vid00000022', 300, '[]'::jsonb, '[]'::jsonb, 'public',  'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000023', '10000000-0000-4000-8000-000000000003', 'Trusted 3',         'Recording T', 'vid00000023', 300, '[]'::jsonb, '[]'::jsonb, 'public',  'published', now() - interval '1 hour'),
+
+  -- Almost trusted user (2 published public projects — below threshold of 3)
+  ('20000000-0000-4000-8000-000000000031', '10000000-0000-4000-8000-000000000004', 'Almost 1',          'Recording M', 'vid00000031', 150, '[]'::jsonb, '[]'::jsonb, 'public',  'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000032', '10000000-0000-4000-8000-000000000004', 'Almost 2',          'Recording M', 'vid00000032', 150, '[]'::jsonb, '[]'::jsonb, 'public',  'published', now() - interval '1 hour'),
+
+  -- Banned user
+  ('20000000-0000-4000-8000-000000000041', '10000000-0000-4000-8000-000000000005', 'Banned published',  'Recording X', 'vid00000041', 120, '[]'::jsonb, '[]'::jsonb, 'public',  'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000042', '10000000-0000-4000-8000-000000000005', 'Banned private',    'Recording X', 'vid00000042', 120, '[]'::jsonb, '[]'::jsonb, 'private', 'pending',   now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000043', '10000000-0000-4000-8000-000000000005', 'Banned to private', 'Recording X', 'vid00000043', 120, '[]'::jsonb, '[]'::jsonb, 'public',  'pending',   now() - interval '1 hour'),
+
+  -- Doomed user (for delete_my_account)
+  ('20000000-0000-4000-8000-000000000051', '10000000-0000-4000-8000-000000000006', 'Doomed public',     'Recording D', 'vid00000051', 180, '[]'::jsonb, '[]'::jsonb, 'public',  'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000052', '10000000-0000-4000-8000-000000000006', 'Doomed private',    'Recording D', 'vid00000052', 180, '[]'::jsonb, '[]'::jsonb, 'private', 'pending',   now() - interval '1 hour'),
+
+  -- Dedicated row for moderation transitions (area 7)
+  ('20000000-0000-4000-8000-000000000061', '10000000-0000-4000-8000-000000000002', 'Moderate target',   'Recording Q', 'vid00000061', 210, '[]'::jsonb, '[]'::jsonb, 'public',  'pending',   now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000062', '10000000-0000-4000-8000-000000000002', 'Moderate private',  'Recording Q', 'vid00000062', 210, '[]'::jsonb, '[]'::jsonb, 'private', 'pending',   now() - interval '1 hour');
+
+-- ---------------------------------------------------------------------------
+-- 1. anon reads published public projects and nothing else; banned rows hidden
+-- ---------------------------------------------------------------------------
+
+select set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+set local role anon;
+
+select is(
+  (select count(*) from public.projects where id = '20000000-0000-4000-8000-000000000001'),
+  1::bigint,
+  'anon reads a published public project'
+);
+select is(
+  (select count(*) from public.projects where id = '20000000-0000-4000-8000-000000000002'),
+  0::bigint,
+  'anon does not read a pending public project'
+);
+select is(
+  (select count(*) from public.projects where id = '20000000-0000-4000-8000-000000000003'),
+  0::bigint,
+  'anon does not read a rejected public project'
+);
+select is(
+  (select count(*) from public.projects where id = '20000000-0000-4000-8000-000000000004'),
+  0::bigint,
+  'anon does not read a private project even if status is published'
+);
+select is(
+  (select count(*) from public.projects where id = '20000000-0000-4000-8000-000000000041'),
+  0::bigint,
+  'anon does not read a banned owner''s published public project'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Anon row', 'Recording Z', 'vid99999901', 10, '[]'::jsonb, '[]'::jsonb, 'public')$$,
+  '42501',
+  null,
+  'anon cannot insert into projects'
+);
+select throws_ok(
+  $$select id from public.banned_users$$,
+  '42501',
+  null,
+  'anon cannot read banned_users'
+);
+
+-- ---------------------------------------------------------------------------
+-- 2. Signed-in User reads own rows in every status + published public ones;
+--    cannot update or delete another User's
+-- ---------------------------------------------------------------------------
+
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select results_eq(
+  $$select id from public.projects
+    where id in (
+      '20000000-0000-4000-8000-000000000001',
+      '20000000-0000-4000-8000-000000000002',
+      '20000000-0000-4000-8000-000000000003',
+      '20000000-0000-4000-8000-000000000004',
+      '20000000-0000-4000-8000-000000000011',
+      '20000000-0000-4000-8000-000000000012',
+      '20000000-0000-4000-8000-000000000013',
+      '20000000-0000-4000-8000-000000000014',
+      '20000000-0000-4000-8000-000000000041'
+    )
+    order by id$$,
+  $$values
+    ('20000000-0000-4000-8000-000000000001'::uuid),
+    ('20000000-0000-4000-8000-000000000002'::uuid),
+    ('20000000-0000-4000-8000-000000000003'::uuid),
+    ('20000000-0000-4000-8000-000000000004'::uuid),
+    ('20000000-0000-4000-8000-000000000011'::uuid)$$,
+  'User reads own rows in every status plus unbanned published public rows only'
+);
+
+select results_eq(
+  $$update public.projects set name = 'Alice pending renamed'
+    where id = '20000000-0000-4000-8000-000000000002'
+    returning name$$,
+  $$values ('Alice pending renamed'::text)$$,
+  'User can update their own project'
+);
+
+select is_empty(
+  $$update public.projects set name = 'Hijacked'
+    where id = '20000000-0000-4000-8000-000000000011'
+    returning id$$,
+  'User updating another User''s project affects no rows'
+);
+
+select is_empty(
+  $$delete from public.projects
+    where id = '20000000-0000-4000-8000-000000000011'
+    returning id$$,
+  'User deleting another User''s project affects no rows'
+);
+
+select results_eq(
+  $$delete from public.projects
+    where id = '20000000-0000-4000-8000-000000000005'
+    returning id$$,
+  $$values ('20000000-0000-4000-8000-000000000005'::uuid)$$,
+  'User can delete their own project'
+);
+
+select throws_ok(
+  $$select id from public.banned_users$$,
+  '42501',
+  null,
+  'authenticated cannot read banned_users'
+);
+
+reset role;
+select is(
+  (select name from public.projects where id = '20000000-0000-4000-8000-000000000011'),
+  'Bob published',
+  'other User''s project name is unchanged after refused update'
+);
+select is(
+  (select count(*) from public.projects where id = '20000000-0000-4000-8000-000000000011'),
+  1::bigint,
+  'other User''s project still exists after refused delete'
+);
+
+-- ---------------------------------------------------------------------------
+-- 3. Client cannot set owner_id, publication_status, view_count,
+--    recording_title, or video_id
+-- ---------------------------------------------------------------------------
+
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select throws_ok(
+  $$insert into public.projects (owner_id, name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('10000000-0000-4000-8000-000000000002', 'Spoofed', 'Rec', 'vid99999902', 10, '[]'::jsonb, '[]'::jsonb, 'public')$$,
+  '42501',
+  null,
+  'client cannot set owner_id on insert'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility, publication_status)
+    values ('Self pub', 'Rec', 'vid99999903', 10, '[]'::jsonb, '[]'::jsonb, 'public', 'published')$$,
+  '42501',
+  null,
+  'client cannot set publication_status on insert'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility, view_count)
+    values ('Inflated', 'Rec', 'vid99999904', 10, '[]'::jsonb, '[]'::jsonb, 'public', 999)$$,
+  '42501',
+  null,
+  'client cannot set view_count on insert'
+);
+
+select results_eq(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Alice created', 'Rec New', 'vid99999905', 0, '[]'::jsonb, '[]'::jsonb, 'public')
+    returning owner_id, publication_status, view_count$$,
+  $$values ('10000000-0000-4000-8000-000000000001'::uuid, 'pending'::text, 0)$$,
+  'insert defaults owner_id to auth.uid(), publication_status to pending, view_count to 0'
+);
+
+select throws_ok(
+  $$update public.projects set owner_id = '10000000-0000-4000-8000-000000000002'
+    where id = '20000000-0000-4000-8000-000000000002'$$,
+  '42501',
+  null,
+  'client cannot update owner_id'
+);
+select throws_ok(
+  $$update public.projects set publication_status = 'published'
+    where id = '20000000-0000-4000-8000-000000000002'$$,
+  '42501',
+  null,
+  'client cannot update publication_status'
+);
+select throws_ok(
+  $$update public.projects set view_count = 42
+    where id = '20000000-0000-4000-8000-000000000002'$$,
+  '42501',
+  null,
+  'client cannot update view_count'
+);
+select throws_ok(
+  $$update public.projects set recording_title = 'Changed title'
+    where id = '20000000-0000-4000-8000-000000000002'$$,
+  '42501',
+  null,
+  'client cannot update recording_title'
+);
+select throws_ok(
+  $$update public.projects set video_id = 'vid99999999'
+    where id = '20000000-0000-4000-8000-000000000002'$$,
+  '42501',
+  null,
+  'client cannot update video_id'
+);
+
+select results_eq(
+  $$update public.projects
+    set name = 'Alice editable',
+        markers = '[{"id":"m1","time":12,"aliases":[],"createdAt":1}]'::jsonb,
+        movements = '[{"id":"mv1","name":"I","start":0}]'::jsonb,
+        visibility = 'public',
+        naming = 'numbers',
+        duration = 123.5
+    where id = '20000000-0000-4000-8000-000000000002'
+    returning naming, duration$$,
+  $$values ('numbers'::text, 123.5::double precision)$$,
+  'client can update name, markers, movements, visibility, naming, and duration'
+);
+
+-- ---------------------------------------------------------------------------
+-- 4. New public projects start pending, or published for a trusted User;
+--    private ones never enter review
+-- ---------------------------------------------------------------------------
+
+-- Alice (0 published)
+select results_eq(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Alice new public', 'Rec', 'vid99999906', 10, '[]'::jsonb, '[]'::jsonb, 'public')
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'new public project from untrusted User starts pending'
+);
+
+-- Almost trusted (2 published — below threshold of 3)
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000004', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select results_eq(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Almost new public', 'Rec', 'vid99999907', 10, '[]'::jsonb, '[]'::jsonb, 'public')
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'User with 2 published public projects is not yet trusted'
+);
+
+-- Trusted (3 published)
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000003', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select results_eq(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Trusted new public', 'Rec', 'vid99999908', 10, '[]'::jsonb, '[]'::jsonb, 'public')
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'new public project from trusted User starts published'
+);
+
+select results_eq(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Trusted new private', 'Rec', 'vid99999909', 10, '[]'::jsonb, '[]'::jsonb, 'private')
+    returning visibility, publication_status$$,
+  $$values ('private'::text, 'pending'::text)$$,
+  'trusted User''s new private project is not auto-published'
+);
+
+reset role;
+select set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+set local role anon;
+
+select is(
+  (select count(*) from public.projects where video_id = 'vid99999909'),
+  0::bigint,
+  'anon cannot see trusted User''s new private project'
+);
+
+-- ---------------------------------------------------------------------------
+-- 5. Content edits on published projects return to pending unless trusted;
+--    duration-only corrections do not, and do not move updated_at
+-- ---------------------------------------------------------------------------
+
+reset role;
+update public.projects
+set publication_status = 'published', updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000001';
+
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+-- Duration-only correction
+select results_eq(
+  $$update public.projects set duration = 104.2
+    where id = '20000000-0000-4000-8000-000000000001'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'duration-only correction keeps a published project published'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000001'),
+  now() - interval '1 hour',
+  'duration-only correction does not move updated_at'
+);
+
+-- Name edit
+select results_eq(
+  $$update public.projects set name = 'Alice renamed'
+    where id = '20000000-0000-4000-8000-000000000001'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'editing name on a published project returns it to pending'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000001'),
+  now(),
+  'editing name advances updated_at'
+);
+
+-- Reset and test markers edit
+reset role;
+update public.projects
+set publication_status = 'published', updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000001';
+set local role authenticated;
+
+select results_eq(
+  $$update public.projects set markers = '[{"id":"m1","time":5,"aliases":[],"createdAt":1}]'::jsonb
+    where id = '20000000-0000-4000-8000-000000000001'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'editing markers on a published project returns it to pending'
+);
+
+-- Reset and test movements edit
+reset role;
+update public.projects
+set publication_status = 'published', updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000001';
+set local role authenticated;
+
+select results_eq(
+  $$update public.projects set movements = '[{"id":"mv1","name":"I","start":0}]'::jsonb
+    where id = '20000000-0000-4000-8000-000000000001'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'editing movements on a published project returns it to pending'
+);
+
+-- Restore Alice's published row for later tests
+reset role;
+update public.projects
+set publication_status = 'published', updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000001';
+
+-- Trusted owner edits name, markers, movements
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000003', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select results_eq(
+  $$update public.projects
+    set name = 'Trusted edited',
+        markers = '[{"id":"m1","time":5,"aliases":[],"createdAt":1}]'::jsonb,
+        movements = '[{"id":"mv1","name":"I","start":0}]'::jsonb
+    where id = '20000000-0000-4000-8000-000000000021'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'trusted User editing name, markers, and movements stays published'
+);
+
+-- ---------------------------------------------------------------------------
+-- 6. Banned owner's public writes are refused and private ones succeed
+-- ---------------------------------------------------------------------------
+
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000005', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select throws_matching(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Banned insert', 'Rec', 'vid99999910', 10, '[]'::jsonb, '[]'::jsonb, 'public')$$,
+  '^BANNED:',
+  'banned owner cannot insert a public project'
+);
+select throws_matching(
+  $$update public.projects set name = 'Banned edit'
+    where id = '20000000-0000-4000-8000-000000000041'$$,
+  '^BANNED:',
+  'banned owner cannot update a public project'
+);
+select throws_matching(
+  $$update public.projects set visibility = 'public'
+    where id = '20000000-0000-4000-8000-000000000042'$$,
+  '^BANNED:',
+  'banned owner cannot flip a private project to public'
+);
+
+select results_eq(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Banned private insert', 'Rec', 'vid99999911', 10, '[]'::jsonb, '[]'::jsonb, 'private')
+    returning visibility$$,
+  $$values ('private'::text)$$,
+  'banned owner can insert a private project'
+);
+select results_eq(
+  $$update public.projects set name = 'Banned private edit'
+    where id = '20000000-0000-4000-8000-000000000042'
+    returning name$$,
+  $$values ('Banned private edit'::text)$$,
+  'banned owner can update a private project'
+);
+select results_eq(
+  $$update public.projects set visibility = 'private'
+    where id = '20000000-0000-4000-8000-000000000043'
+    returning visibility$$,
+  $$values ('private'::text)$$,
+  'banned owner can make their public project private'
+);
+
+-- ---------------------------------------------------------------------------
+-- 7. moderate_project performs only documented transitions; client roles cannot call it
+-- ---------------------------------------------------------------------------
+
+reset role;
+select set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+set local role anon;
+
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000061', 'publish')$$,
+  '42501',
+  null,
+  'anon cannot call moderate_project'
+);
+
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000061', 'publish')$$,
+  '42501',
+  null,
+  'authenticated cannot call moderate_project'
+);
+
+reset role;
+select is(
+  (public.moderate_project('20000000-0000-4000-8000-000000000061', 'publish')).publication_status,
+  'published',
+  'moderate_project publishes a pending public project'
+);
+select is(
+  (public.moderate_project('20000000-0000-4000-8000-000000000061', 'unpublish')).publication_status,
+  'pending',
+  'moderate_project unpublishes a published public project'
+);
+select is(
+  (public.moderate_project('20000000-0000-4000-8000-000000000061', 'reject')).publication_status,
+  'rejected',
+  'moderate_project rejects a pending public project'
+);
+select is(
+  (public.moderate_project('20000000-0000-4000-8000-000000000061', 'publish')).publication_status,
+  'published',
+  'moderate_project publishes a rejected public project'
+);
+
+-- Refused transitions (currently published)
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000061', 'publish')$$,
+  'P0001',
+  null,
+  'moderate_project refuses publish on an already published project'
+);
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000061', 'reject')$$,
+  'P0001',
+  null,
+  'moderate_project refuses reject on a published project'
+);
+
+-- Move to pending, then rejected, and test refused transitions
+select public.moderate_project('20000000-0000-4000-8000-000000000061', 'unpublish');
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000061', 'unpublish')$$,
+  'P0001',
+  null,
+  'moderate_project refuses unpublish on a pending project'
+);
+select public.moderate_project('20000000-0000-4000-8000-000000000061', 'reject');
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000061', 'reject')$$,
+  'P0001',
+  null,
+  'moderate_project refuses reject on an already rejected project'
+);
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000061', 'unpublish')$$,
+  'P0001',
+  null,
+  'moderate_project refuses unpublish on a rejected project'
+);
+
+-- Private projects never enter review
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000062', 'publish')$$,
+  'P0001',
+  null,
+  'moderate_project refuses publish on a private project'
+);
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000062', 'reject')$$,
+  'P0001',
+  null,
+  'moderate_project refuses reject on a private project'
+);
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000062', 'unpublish')$$,
+  'P0001',
+  null,
+  'moderate_project refuses unpublish on a private project'
+);
+
+-- Unknown action
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000061', 'archive')$$,
+  'P0001',
+  null,
+  'moderate_project refuses an unknown action'
+);
+
+-- ---------------------------------------------------------------------------
+-- 8. record_project_view counts only published public projects and changes
+--    neither updated_at nor publication_status
+-- ---------------------------------------------------------------------------
+
+update public.projects
+set view_count = 0, updated_at = now() - interval '1 hour'
+where id in (
+  '20000000-0000-4000-8000-000000000001',
+  '20000000-0000-4000-8000-000000000002',
+  '20000000-0000-4000-8000-000000000003',
+  '20000000-0000-4000-8000-000000000004'
+);
+
+select set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+set local role anon;
+
+select public.record_project_view('20000000-0000-4000-8000-000000000001');
+reset role;
+
+select is(
+  (select view_count from public.projects where id = '20000000-0000-4000-8000-000000000001'),
+  1,
+  'anon record_project_view increments view_count on a published public project'
+);
+select results_eq(
+  $$select publication_status, updated_at from public.projects
+    where id = '20000000-0000-4000-8000-000000000001'$$,
+  $$values ('published'::text, now() - interval '1 hour')$$,
+  'anon record_project_view leaves publication_status and updated_at unchanged'
+);
+
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select public.record_project_view('20000000-0000-4000-8000-000000000001');
+reset role;
+
+select is(
+  (select view_count from public.projects where id = '20000000-0000-4000-8000-000000000001'),
+  2,
+  'authenticated record_project_view increments view_count on a published public project'
+);
+select results_eq(
+  $$select publication_status, updated_at from public.projects
+    where id = '20000000-0000-4000-8000-000000000001'$$,
+  $$values ('published'::text, now() - interval '1 hour')$$,
+  'authenticated record_project_view leaves publication_status and updated_at unchanged'
+);
+
+select set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+set local role anon;
+
+select public.record_project_view('20000000-0000-4000-8000-000000000002');
+select public.record_project_view('20000000-0000-4000-8000-000000000003');
+select public.record_project_view('20000000-0000-4000-8000-000000000004');
+select lives_ok(
+  $$select public.record_project_view('20000000-0000-4000-8000-999999999999')$$,
+  'record_project_view on a nonexistent project is a silent no-op'
+);
+
+reset role;
+select results_eq(
+  $$select view_count, updated_at from public.projects
+    where id = '20000000-0000-4000-8000-000000000002'$$,
+  $$values (0, now() - interval '1 hour')$$,
+  'record_project_view does not count or stamp a pending public project'
+);
+select results_eq(
+  $$select view_count, updated_at from public.projects
+    where id = '20000000-0000-4000-8000-000000000003'$$,
+  $$values (0, now() - interval '1 hour')$$,
+  'record_project_view does not count or stamp a rejected public project'
+);
+select results_eq(
+  $$select view_count, updated_at from public.projects
+    where id = '20000000-0000-4000-8000-000000000004'$$,
+  $$values (0, now() - interval '1 hour')$$,
+  'record_project_view does not count or stamp a private project even if status is published'
+);
+
+-- ---------------------------------------------------------------------------
+-- 9. delete_my_account removes the caller and their projects only
+-- ---------------------------------------------------------------------------
+
+select set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+set local role anon;
+
+select throws_ok(
+  $$select public.delete_my_account()$$,
+  '42501',
+  null,
+  'anon cannot call delete_my_account'
+);
+
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000006', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select public.delete_my_account();
+
+reset role;
+select is(
+  (select count(*) from auth.users where id = '10000000-0000-4000-8000-000000000006'),
+  0::bigint,
+  'delete_my_account removes the caller from auth.users'
+);
+select is(
+  (select count(*) from public.projects where owner_id = '10000000-0000-4000-8000-000000000006'),
+  0::bigint,
+  'delete_my_account cascades to the caller''s public and private projects'
+);
+select is(
+  (select count(*) from auth.users where id = '10000000-0000-4000-8000-000000000002'),
+  1::bigint,
+  'delete_my_account leaves another User in auth.users'
+);
+select is(
+  (select count(*) from public.projects where owner_id = '10000000-0000-4000-8000-000000000002'),
+  6::bigint,
+  'delete_my_account leaves another User''s projects untouched'
+);
+
+select * from finish();
+rollback;

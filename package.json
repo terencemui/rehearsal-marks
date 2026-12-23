@@ -11,6 +11,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:db": "supabase test db --local",
     "test:watch": "vitest",
     "lint": "eslint .",
     "typecheck": "tsc -b"
