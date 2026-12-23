@@ -581,6 +581,48 @@ describe('App Projects workspace', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(await api.listMyProjects()).toHaveLength(1);
   });
+
+  it('shows another User’s published project in the gallery and not in My Projects', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      serverProject({
+        id: 'other-project',
+        name: 'Someone else’s take',
+        recordingTitle: 'Schubert: Piano Sonata D. 960',
+      }),
+      'u2',
+    );
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+
+    expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
+    expect(screen.queryByText('Someone else’s take')).not.toBeInTheDocument();
+
+    await user.click(wordmark());
+    expect(await screen.findByText('Schubert: Piano Sonata D. 960')).toBeInTheDocument();
+  });
+
+  it('treats deleting a project that is already gone as done, removing the card with no error', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    // Simulate the row being deleted in another tab before this tab acts.
+    await api.deleteProject('project-1');
+
+    const row = screen.getByRole('listitem');
+    await user.click(within(row).getByRole('button', { name: /^More/ }));
+    await user.click(within(row).getByRole('button', { name: 'Delete' }));
+    await user.click(within(row).getByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText('Save failed.')).not.toBeInTheDocument();
+  });
 });
 
 describe('App user sign-in', () => {
@@ -767,6 +809,24 @@ describe('App project visibility', () => {
     expect(api.get('project-1')!.visibility).toBe('public');
     expect(api.get('project-1')!.publicationStatus).toBe('pending');
   });
+
+  it('reports a failure and re-reads the list when changing visibility of an absent project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await api.deleteProject('project-1');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Make private' }));
+
+    expect(await screen.findByText('Save failed.')).toBeInTheDocument();
+    expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
+    expect(screen.queryByText('Brahms Op. 118 No. 2')).not.toBeInTheDocument();
+  });
 });
 
 describe('App project naming', () => {
@@ -806,6 +866,27 @@ describe('App project naming', () => {
     );
 
     expect(api.get('project-1')!.naming).toBe('numbers');
+  });
+
+  it('reports a failure and re-reads the list when changing naming of an absent project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await api.deleteProject('project-1');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Naming for Brahms Op. 118 No. 2' }),
+      'measures',
+    );
+
+    expect(await screen.findByText('Save failed.')).toBeInTheDocument();
+    expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
+    expect(screen.queryByText('Brahms Op. 118 No. 2')).not.toBeInTheDocument();
   });
 });
 
