@@ -2601,6 +2601,84 @@ describe('Sign-in restore, list loading, and OAuth error return (T123)', () => {
   });
 });
 
+describe('T137 — landing, legal, contributing copy and page type', () => {
+  it('links the landing page to the public gallery and drops the outdated copy', async () => {
+    renderApp({ initialEntry: '/projects' });
+
+    const welcome = await screen.findByRole('region', { name: 'Welcome' });
+    expect(welcome).not.toHaveTextContent(/on the way/i);
+    expect(welcome).not.toHaveTextContent(/link you're given/i);
+    expect(welcome).not.toHaveTextContent(/account.*(read|play)/i);
+    expect(within(welcome).getByRole('link', { name: /public gallery/i })).toHaveAttribute(
+      'href',
+      '/',
+    );
+  });
+
+  it('privacy policy discloses fonts, thumbnails, title lookup, player load, session storage, view counts, and trusted users', async () => {
+    renderApp({ initialEntry: '/privacy' });
+
+    const privacy = (await screen.findByRole('heading', { name: 'Privacy policy' })).closest(
+      'section',
+    )!;
+    expect(privacy).toHaveTextContent('Last updated: December 23, 2026');
+    expect(privacy).toHaveTextContent(/Google Fonts/i);
+    expect(privacy).toHaveTextContent(/thumbnails/i);
+    expect(privacy).toHaveTextContent(/i\.ytimg\.com/i);
+    expect(privacy).toHaveTextContent(/oEmbed/i);
+    expect(privacy).toHaveTextContent(/before you press Play/i);
+    expect(privacy).toHaveTextContent(/sign-in session.*browser storage/i);
+    expect(privacy).toHaveTextContent(/view count/i);
+    expect(privacy).toHaveTextContent(/no record of who opened it/i);
+    expect(privacy).toHaveTextContent(/trusted user/i);
+    expect(privacy).not.toHaveTextContent(/attributed to you/i);
+  });
+
+  it('terms mention trusted users and carry the updated date', async () => {
+    renderApp({ initialEntry: '/terms' });
+
+    const terms = (await screen.findByRole('heading', { name: 'Terms' })).closest('section')!;
+    expect(terms).toHaveTextContent('Last updated: December 23, 2026');
+    expect(terms).toHaveTextContent(/trusted user/i);
+    expect(terms).not.toHaveTextContent(/attributed to you/i);
+  });
+
+  it('CONTRIBUTING.md uses project vocabulary without retired terms', () => {
+    const contributing = readFileSync('CONTRIBUTING.md', 'utf8');
+    expect(contributing).not.toMatch(/label set/i);
+    expect(contributing).not.toMatch(/\bcommons\b/i);
+    expect(contributing).not.toMatch(/three per 7 days/i);
+    expect(contributing).toMatch(/public gallery/i);
+    expect(contributing).toMatch(/visibility/i);
+    expect(contributing).toMatch(/trusted user/i);
+  });
+
+  it('sets the shell sans face on body and removes raw teal, system-ui, and rounded borders from secondary surfaces', () => {
+    const appCss = readFileSync('src/ui/app.css', 'utf8');
+    expect(rulesOf(appCss)).toMatch(/body\s*\{[^}]*font-family:\s*var\(--sans\)/);
+
+    for (const path of [
+      'src/ui/landing.css',
+      'src/ui/legal.css',
+      'src/ui/createProject.css',
+      'src/ui/not-found.css',
+      'src/ui/public-project.css',
+    ]) {
+      const css = rulesOf(readFileSync(path, 'utf8'));
+      expect(css, path).not.toMatch(/system-ui/i);
+      expect(css, path).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
+      expect(
+        radiiDeclaredIn(css).filter((radius) => radius !== '0'),
+        path,
+      ).toEqual([]);
+    }
+
+    const createCss = rulesOf(readFileSync('src/ui/createProject.css', 'utf8'));
+    expect(createCss).toMatch(/button\[type='submit'\]/);
+    expect(createCss).toMatch(/button\[type='button'\]/);
+  });
+});
+
 describe('Workspace action queue, error reasons, and notice clearing (T128)', () => {
   const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
 

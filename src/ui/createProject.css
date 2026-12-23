@@ -32,25 +32,95 @@
   align-items: center;
   gap: 8px;
   margin-top: 8px;
+  font-family: var(--sans);
+  color: var(--ink);
 }
 
 .create-project-link input {
   flex: 1 1 22rem;
   min-width: 0;
-  padding: 6px 8px;
-  border: 1px solid #ddd;
-  border-radius: 6px;
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--ink-2);
+  border-radius: 0;
+  background: var(--paper);
   font: inherit;
+  color: var(--ink);
+}
+
+.create-project-link input:focus-visible {
+  border-color: var(--ink);
+  outline: 2px solid var(--pencil);
+  outline-offset: 1px;
 }
 
 .create-project-link input[aria-invalid='true'] {
-  border-color: #b91c1c;
+  border-color: var(--editorial);
+}
+
+.create-project-link button[type='submit'] {
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--pencil);
+  border-radius: 0;
+  background: var(--pencil);
+  font: 600 13px/1 var(--sans);
+  color: var(--paper);
+  cursor: pointer;
+}
+
+.create-project-link button[type='submit']:hover:not(:disabled),
+.create-project-link button[type='submit']:focus-visible {
+  border-color: var(--ink);
+  background: var(--ink);
+}
+
+.create-project-link button[type='submit']:focus-visible {
+  outline: 2px solid var(--pencil);
+  outline-offset: 2px;
+}
+
+.create-project-link button[type='submit']:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.create-project-link button[type='button'] {
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--ink);
+  border-radius: 0;
+  background: none;
+  font: 600 13px/1 var(--sans);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.create-project-link button[type='button']:hover:not(:disabled),
+.create-project-link button[type='button']:focus-visible {
+  border-color: var(--pencil);
+  color: var(--pencil);
+}
+
+.create-project-link button[type='button']:focus-visible {
+  outline: 2px solid var(--pencil);
+  outline-offset: 1px;
+}
+
+.create-project-link button[type='button']:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 /* The guidance line owns the full row, under the field it belongs to. */
 .create-project-link .upload-error {
   flex-basis: 100%;
   margin: 0;
+  font-size: 13px;
+  color: var(--editorial);
 }
 
 /* The count peek: a quiet line under the field, before any create is attempted. */
@@ -58,5 +128,5 @@
   flex-basis: 100%;
   margin: 0;
   font-size: 13px;
-  color: #666;
+  color: var(--ink-2);
 }

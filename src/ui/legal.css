@@ -3,6 +3,11 @@
 
 .legal {
   max-width: 70ch;
+  color: var(--ink);
+}
+
+.legal a {
+  color: var(--pencil);
 }
 
 .legal .legal-updated {
