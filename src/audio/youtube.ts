@@ -84,6 +84,13 @@ const METADATA_POLL_LIMIT = 40;
 /** How long the API script may take before the load fails honestly. */
 const API_SCRIPT_TIMEOUT_MS = 10_000;
 
+/**
+ * How long a constructed player may take to fire `onReady` or `onError` before
+ * the load fails honestly. Separate from the script deadline so a slow embed
+ * is not failed early, while a dead iframe never hangs the page forever.
+ */
+const PLAYER_READY_TIMEOUT_MS = 30_000;
+
 /** The IFrame API script; injected once per page. */
 const API_SCRIPT_URL = 'https://www.youtube.com/iframe_api';
 
@@ -140,8 +147,8 @@ interface YouTubeApi {
 
 declare global {
   interface Window {
-    /** The IFrame API surface, set by the injected script. */
-    YT?: YouTubeApi;
+    /** The IFrame API surface, set by the injected script (initially a loading stub). */
+    YT?: Partial<YouTubeApi>;
     /** The API's ready callback; every waiting load chains onto it. */
     onYouTubeIframeAPIReady?: () => void;
   }
@@ -182,9 +189,45 @@ export interface YouTubeSession {
   destroy(): void;
 }
 
+/**
+ * Whether `window.YT` is the finished IFrame API rather than `iframe_api`'s
+ * initial `{ loading, loaded }` stub.
+ */
+function isApiReady(yt: unknown): yt is YouTubeApi {
+  return (
+    typeof yt === 'object' &&
+    yt !== null &&
+    typeof (yt as Partial<YouTubeApi>).Player === 'function'
+  );
+}
+
+/**
+ * Drops the partial state left behind when the API script deadline fires:
+ * the `iframe_api` tag, any `www-widgetapi` tag it injected, and the
+ * incomplete `window.YT` stub (whose `loading: 1` flag would otherwise stop a
+ * re-injected `iframe_api` from fetching `www-widgetapi` again). A complete
+ * API (one carrying `YT.Player`) is never removed.
+ */
+function cleanupIncompleteApi(): void {
+  if (isApiReady(window.YT)) return;
+  document
+    .querySelectorAll(`script[src="${API_SCRIPT_URL}"], script[src*="www-widgetapi"]`)
+    .forEach((tag) => tag.remove());
+  try {
+    delete window.YT;
+  } catch {
+    // A global `var YT` from `iframe_api` is non-configurable in browsers, so
+    // strict-mode `delete` throws; clearing its value still makes
+    // `!window['YT']` true when the script is re-injected.
+  }
+  if (window.YT !== undefined) {
+    window.YT = undefined;
+  }
+}
+
 /** Resolves with the API surface, injecting the script the first time. */
 function whenApiReady(): Promise<YouTubeApi> {
-  if (window.YT !== undefined) return Promise.resolve(window.YT);
+  if (isApiReady(window.YT)) return Promise.resolve(window.YT);
   return new Promise((resolve) => {
     if (document.querySelector(`script[src="${API_SCRIPT_URL}"]`) === null) {
       const script = document.createElement('script');
@@ -197,8 +240,8 @@ function whenApiReady(): Promise<YouTubeApi> {
     const previous = window.onYouTubeIframeAPIReady;
     window.onYouTubeIframeAPIReady = () => {
       previous?.();
-      // The API assigns window.YT before calling back.
-      resolve(window.YT as YouTubeApi);
+      // The API assigns window.YT.Player before calling back.
+      if (isApiReady(window.YT)) resolve(window.YT);
     };
   });
 }
@@ -260,6 +303,7 @@ export function loadYouTubeSource({
     settle = resolve;
   });
   let apiTimeout: number | null = null;
+  let readyTimeout: number | null = null;
 
   /**
    * The duration the failure paths render from: the record's stored length.
@@ -271,10 +315,36 @@ export function loadYouTubeSource({
       ? storedDuration
       : 0;
 
+  function clearApiTimeout(): void {
+    if (apiTimeout !== null) {
+      window.clearTimeout(apiTimeout);
+      apiTimeout = null;
+    }
+  }
+
+  function clearReadyTimeout(): void {
+    if (readyTimeout !== null) {
+      window.clearTimeout(readyTimeout);
+      readyTimeout = null;
+    }
+  }
+
+  function destroyPlayer(): void {
+    if (player === null) return;
+    const instance = player;
+    player = null;
+    try {
+      instance.destroy();
+    } catch {
+      // A dead embed's teardown may throw; the session is already done with it.
+    }
+  }
+
   function finish(result: LoadResult): void {
     if (settled) return;
     settled = true;
-    if (apiTimeout !== null) window.clearTimeout(apiTimeout);
+    clearApiTimeout();
+    clearReadyTimeout();
     if (durationPollId !== null) {
       window.clearInterval(durationPollId);
       durationPollId = null;
@@ -301,7 +371,7 @@ export function loadYouTubeSource({
   }
 
   /** Settles a failed load, keeping any pre-failure seek clamped to knownDuration. */
-  function failLoad(code: number): void {
+  function failLoad(code: number, cause?: unknown): void {
     dead = true;
     seekHold = null;
     const preserved = pendingSeek !== null ? clampToDuration(pendingSeek, knownDuration) : 0;
@@ -311,18 +381,19 @@ export function loadYouTubeSource({
     // full ruler and a zero duration would clamp every seek against the wrong
     // length, and any seek requested before the failure stays in place.
     onState({ duration: knownDuration, currentTime: preserved, playing: false });
-    finish({ duration: knownDuration, error: new YouTubePlaybackError(code) });
+    finish({ duration: knownDuration, error: new YouTubePlaybackError(code, cause) });
   }
 
   // A load that never settles is a silent failure — the API script not
-  // arriving (offline, a blocked origin) surfaces as its own error result.
+  // arriving (offline, a blocked origin, or a blocked www-widgetapi) surfaces
+  // as its own error result.
   apiTimeout = window.setTimeout(() => {
-    if (settled) return;
-    // The dead script tag is why the API never arrived: drop it so the
-    // failure card's Retry re-injects a fresh one instead of waiting on the
-    // same corpse for another timeout. A retry that cannot recover is a
-    // false promise, and this one — an outage recovered — can.
-    document.querySelectorAll(`script[src="${API_SCRIPT_URL}"]`).forEach((tag) => tag.remove());
+    apiTimeout = null;
+    if (disposed || settled) return;
+    // Drop the dead script tags and any incomplete stub so the failure card's
+    // Retry starts clean instead of waiting on the same corpse or hitting
+    // YT.loading === 1 on re-injection.
+    cleanupIncompleteApi();
     failLoad(0);
   }, API_SCRIPT_TIMEOUT_MS);
 
@@ -468,11 +539,13 @@ export function loadYouTubeSource({
 
   function onReady(): void {
     if (disposed || settled || player === null) return;
+    clearReadyTimeout();
     const known = player.getDuration();
     if (typeof known === 'number' && Number.isFinite(known) && known > 0) {
       settleReady(known);
       return;
     }
+    if (durationPollId !== null) return;
     // The embed's metadata lands shortly after ready, not at it — a cued
     // video reports its duration a beat later. Poll for it, while onError
     // keeps its authority to fail the load first; a duration that never
@@ -518,7 +591,7 @@ export function loadYouTubeSource({
   }
 
   function onError(payload: number | YouTubeEvent<number>): void {
-    if (disposed || settled) return;
+    if (disposed || settled || dead) return;
     const code = eventData(payload);
     // The embed is dead: no later state event may report it as playing, and
     // the ruler and the store keep the stored duration — the last honest
@@ -530,7 +603,8 @@ export function loadYouTubeSource({
 
   function destroy(): void {
     disposed = true;
-    if (apiTimeout !== null) window.clearTimeout(apiTimeout);
+    clearApiTimeout();
+    clearReadyTimeout();
     if (durationPollId !== null) {
       window.clearInterval(durationPollId);
       durationPollId = null;
@@ -539,28 +613,39 @@ export function loadYouTubeSource({
       window.clearInterval(pollId);
       pollId = null;
     }
-    if (player !== null) {
-      player.destroy();
-      player = null;
-    }
+    destroyPlayer();
     // A destroyed load has no outcome to report — `ready` simply never
     // settles, and the disposed guards keep a late API from creating one.
   }
 
   void whenApiReady().then((api) => {
     if (disposed || settled) return;
-    // The API arrived — the timeout's only job. From here the API's own
-    // events (onReady, onError) settle the load, however long they take.
-    if (apiTimeout !== null) window.clearTimeout(apiTimeout);
-    player = new api.Player(playerHost, {
-      videoId,
-      playerVars: { origin: window.location.origin },
-      events: { onReady, onStateChange, onError },
-    });
     // Constructed with the video id, not cued after: the API negotiates the
     // player's method surface with the embed, and a player built empty has
     // no cue or play methods to call. Construction cues it — playback still
     // waits for the user's gesture, as browsers and the API require.
+    try {
+      player = new api.Player(playerHost, {
+        videoId,
+        playerVars: { origin: window.location.origin },
+        events: { onReady, onStateChange, onError },
+      });
+    } catch (error) {
+      failLoad(0, error);
+      return;
+    }
+    // The script deadline is cleared only once the player has been constructed.
+    clearApiTimeout();
+    if (disposed || settled) return;
+    // A separate deadline covers construction to readiness: a dead iframe that
+    // fires neither onReady nor onError fails honestly and is torn down.
+    readyTimeout = window.setTimeout(() => {
+      readyTimeout = null;
+      if (disposed || settled) return;
+      dead = true;
+      destroyPlayer();
+      failLoad(0);
+    }, PLAYER_READY_TIMEOUT_MS);
   });
 
   return {

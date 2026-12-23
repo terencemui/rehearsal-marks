@@ -126,6 +126,10 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const controller of created) controller.destroy();
+  document
+    .querySelectorAll('script[src="https://www.youtube.com/iframe_api"], script[src*="www-widgetapi"]')
+    .forEach((tag) => tag.remove());
+  delete window.onYouTubeIframeAPIReady;
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -1011,6 +1015,378 @@ describe('AudioController YouTube playback', () => {
 
       expect(api.controller.getPlaybackState().currentTime).toBe(90);
       expect(api.controller.getCurrentTime()).toBe(90);
+    });
+  });
+
+  describe('recording load terminal state (T117)', () => {
+    it('waits when an incomplete window.YT stub is in place and succeeds once YT.Player appears', async () => {
+      // Mirrors iframe_api having run (setting the loading stub) before
+      // www-widgetapi.js has attached YT.Player and invoked the ready callback.
+      const stub: Record<string, unknown> = { loading: 1, loaded: 0 };
+      vi.stubGlobal('YT', stub);
+
+      const container = document.createElement('div');
+      const controller = createAudioController();
+      created.push(controller);
+      const pending = controller.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container,
+        duration: 120,
+      });
+      await flush();
+
+      // No player built yet and no error thrown against the incomplete stub.
+      expect(players).toHaveLength(0);
+
+      // Once www-widgetapi finishes, YT.Player is attached and the callback runs.
+      stub.Player = FakeYouTubePlayer;
+      stub.loaded = 1;
+      window.onYouTubeIframeAPIReady?.();
+      await flush();
+
+      expect(players).toHaveLength(1);
+      const player = players[0];
+      player.duration = 120;
+      player.dispatch('onReady');
+
+      expect(await pending).toEqual({ duration: 120 });
+    });
+
+    it('removes the incomplete stub, iframe_api tag, and www-widgetapi tag on script deadline so Retry starts clean', async () => {
+      vi.useFakeTimers();
+      vi.unstubAllGlobals();
+      const container = document.createElement('div');
+      const controller = createAudioController();
+      created.push(controller);
+
+      const firstLoad = controller.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container,
+        duration: 604.2,
+      });
+      const firstScript = document.head.querySelector(
+        'script[src="https://www.youtube.com/iframe_api"]',
+      );
+      expect(firstScript).not.toBeNull();
+
+      // Simulate iframe_api having executed (installing its loading stub and
+      // injecting www-widgetapi.js) while www-widgetapi.js is blocked.
+      vi.stubGlobal('YT', { loading: 1, loaded: 0 });
+      const widgetScript = document.createElement('script');
+      widgetScript.src =
+        'https://www.youtube.com/s/player/abc123/www-widgetapi.vflset/www-widgetapi.js';
+      document.head.appendChild(widgetScript);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      const firstResult = await firstLoad;
+
+      expect(firstResult.error).toBeInstanceOf(YouTubePlaybackError);
+      expect(firstResult.error?.code).toBe(0);
+      expect(firstResult.duration).toBe(604.2);
+      expect(controller.getPlaybackState().duration).toBe(604.2);
+
+      // Every piece of the partial load is gone so a re-injected iframe_api
+      // fetches www-widgetapi fresh instead of seeing YT.loading === 1.
+      expect(window.YT).toBeUndefined();
+      expect(
+        document.querySelector('script[src="https://www.youtube.com/iframe_api"]'),
+      ).toBeNull();
+      expect(document.querySelector('script[src*="www-widgetapi"]')).toBeNull();
+
+      // Retry on the same controller injects a fresh script and succeeds.
+      const retryLoad = controller.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container,
+        duration: 604.2,
+      });
+      await flush();
+      const secondScript = document.head.querySelector(
+        'script[src="https://www.youtube.com/iframe_api"]',
+      );
+      expect(secondScript).not.toBeNull();
+      expect(secondScript).not.toBe(firstScript);
+
+      vi.stubGlobal('YT', { Player: FakeYouTubePlayer });
+      window.onYouTubeIframeAPIReady?.();
+      await flush();
+
+      const player = players.at(-1)!;
+      player.duration = 604.2;
+      player.dispatch('onReady');
+
+      expect(await retryLoad).toEqual({ duration: 604.2 });
+    });
+
+    it('never removes a complete window.YT API when a script deadline fires', async () => {
+      vi.useFakeTimers();
+      vi.unstubAllGlobals();
+      const container = document.createElement('div');
+      const { pending } = await loadYouTube(container, CANONICAL_URL, 120);
+
+      // A complete API appears without triggering this load's ready callback.
+      const completeApi = { Player: FakeYouTubePlayer };
+      vi.stubGlobal('YT', completeApi);
+      const widgetScript = document.createElement('script');
+      widgetScript.src =
+        'https://www.youtube.com/s/player/abc123/www-widgetapi.vflset/www-widgetapi.js';
+      document.head.appendChild(widgetScript);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await pending;
+
+      expect(result.error).toBeInstanceOf(YouTubePlaybackError);
+      expect(result.error?.code).toBe(0);
+      expect(window.YT).toBe(completeApi);
+      expect(
+        document.querySelector('script[src="https://www.youtube.com/iframe_api"]'),
+      ).not.toBeNull();
+      expect(document.querySelector('script[src*="www-widgetapi"]')).toBe(widgetScript);
+    });
+
+    it('settles as a failure with no unhandled rejection when YT.Player throws, keeping stored duration', async () => {
+      vi.useFakeTimers();
+      const boom = new Error('embed construction failed');
+      const brokenApi = {
+        Player: class ThrowingPlayer {
+          constructor() {
+            throw boom;
+          }
+        },
+      };
+      vi.stubGlobal('YT', brokenApi);
+
+      const container = document.createElement('div');
+      const controller = createAudioController();
+      created.push(controller);
+      const pending = controller.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container,
+        duration: 240,
+      });
+
+      const result = await pending;
+
+      expect(result.duration).toBe(240);
+      expect(result.error).toBeInstanceOf(YouTubePlaybackError);
+      expect(result.error?.code).toBe(0);
+      expect(result.error?.cause).toBe(boom);
+      expect(controller.getPlaybackState().duration).toBe(240);
+      expect(container.querySelectorAll('.rm-ruler-tick').length).toBeGreaterThan(1);
+      // A complete API is never removed, even when construction throws.
+      expect(window.YT).toBe(brokenApi);
+
+      // The script deadline was cancelled on failure — advancing past 10s is a no-op.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(window.YT).toBe(brokenApi);
+    });
+
+    it('fails 30s after construction when neither onReady nor onError fires, destroys the dead player, ignores late events, and lets Retry succeed', async () => {
+      vi.useFakeTimers();
+      vi.unstubAllGlobals();
+      const container = document.createElement('div');
+      const controller = createAudioController();
+      created.push(controller);
+
+      const firstLoad = controller.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container,
+        duration: 604.2,
+      });
+      let outcome: unknown = 'pending';
+      void firstLoad.then((result) => {
+        outcome = result;
+      });
+
+      // The API arrives 8s in — construction happens here, so the 30s deadline
+      // runs from t = 8s (expiring at t = 38s), not from load().
+      await vi.advanceTimersByTimeAsync(8_000);
+      const completeApi = { Player: FakeYouTubePlayer };
+      vi.stubGlobal('YT', completeApi);
+      window.onYouTubeIframeAPIReady?.();
+      await flush();
+
+      expect(players).toHaveLength(1);
+      const deadPlayer = players[0];
+      controller.seek(35);
+
+      // Just before 30s after construction: still waiting, player still alive.
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(outcome).toBe('pending');
+      expect(deadPlayer.destroy).not.toHaveBeenCalled();
+
+      // At 30s after construction: fails honestly, keeps stored duration and
+      // pre-failure seek, and destroys the dead player.
+      await vi.advanceTimersByTimeAsync(1);
+      const firstResult = await firstLoad;
+
+      expect(firstResult.duration).toBe(604.2);
+      expect(firstResult.error).toBeInstanceOf(YouTubePlaybackError);
+      expect(firstResult.error?.code).toBe(0);
+      expect(controller.getPlaybackState()).toMatchObject({
+        duration: 604.2,
+        currentTime: 35,
+        playing: false,
+      });
+      expect(deadPlayer.destroy).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('iframe')).toBeNull();
+      expect(window.YT).toBe(completeApi);
+
+      // Late events from the dead player are ignored.
+      deadPlayer.duration = 604.2;
+      deadPlayer.currentTime = 99;
+      deadPlayer.dispatch('onReady');
+      deadPlayer.dispatch('onStateChange', PLAYING);
+      deadPlayer.dispatch('onError', 150);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(controller.getPlaybackState()).toMatchObject({
+        duration: 604.2,
+        currentTime: 35,
+        playing: false,
+      });
+
+      // Retry builds a new player and succeeds.
+      const retryLoad = controller.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container,
+        duration: 604.2,
+      });
+      await flush();
+
+      expect(players).toHaveLength(2);
+      const freshPlayer = players[1];
+      expect(deadPlayer.destroy).toHaveBeenCalledTimes(1);
+      freshPlayer.duration = 604.2;
+      freshPlayer.dispatch('onReady');
+
+      expect(await retryLoad).toEqual({ duration: 604.2 });
+    });
+
+    it('loads normally when the player becomes ready 20s after construction', async () => {
+      vi.useFakeTimers();
+      vi.unstubAllGlobals();
+      const container = document.createElement('div');
+      const { pending } = await loadYouTube(container, CANONICAL_URL, 120);
+
+      await vi.advanceTimersByTimeAsync(9_000);
+      vi.stubGlobal('YT', { Player: FakeYouTubePlayer });
+      window.onYouTubeIframeAPIReady?.();
+      await flush();
+
+      const player = players.at(-1)!;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(player.destroy).not.toHaveBeenCalled();
+
+      player.duration = 42;
+      player.dispatch('onReady');
+      expect(await pending).toEqual({ duration: 42 });
+
+      // Advancing past 30s from construction does not touch the live player.
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(player.destroy).not.toHaveBeenCalled();
+    });
+
+    it('settles two overlapping loads started while the API is still arriving', async () => {
+      vi.unstubAllGlobals();
+      const firstContainer = document.createElement('div');
+      const secondContainer = document.createElement('div');
+
+      const first = createAudioController();
+      const second = createAudioController();
+      created.push(first, second);
+
+      const firstLoad = first.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container: firstContainer,
+        duration: 60,
+      });
+
+      // iframe_api has installed its stub, but www-widgetapi has not landed yet
+      // when the second load begins.
+      const stub: Record<string, unknown> = { loading: 1, loaded: 0 };
+      vi.stubGlobal('YT', stub);
+
+      const secondLoad = second.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container: secondContainer,
+        duration: 90,
+      });
+      await flush();
+
+      // Only one iframe_api tag is injected and neither load has thrown or built yet.
+      expect(
+        document.querySelectorAll('script[src="https://www.youtube.com/iframe_api"]'),
+      ).toHaveLength(1);
+      expect(players).toHaveLength(0);
+
+      // Once YT.Player appears and the ready callback fires, both loads construct
+      // their players and settle.
+      stub.Player = FakeYouTubePlayer;
+      stub.loaded = 1;
+      window.onYouTubeIframeAPIReady?.();
+      await flush();
+
+      expect(players).toHaveLength(2);
+      players[0].duration = 60;
+      players[0].dispatch('onReady');
+      players[1].duration = 90;
+      players[1].dispatch('onReady');
+
+      expect(await firstLoad).toEqual({ duration: 60 });
+      expect(await secondLoad).toEqual({ duration: 90 });
+    });
+
+    it('never builds a player for a load destroyed before the API arrives', async () => {
+      vi.useFakeTimers();
+      vi.unstubAllGlobals();
+
+      const firstContainer = document.createElement('div');
+      const secondContainer = document.createElement('div');
+
+      const first = createAudioController();
+      const second = createAudioController();
+      created.push(first, second);
+
+      void first.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container: firstContainer,
+        duration: 60,
+      });
+      const secondLoad = second.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container: secondContainer,
+        duration: 90,
+      });
+
+      // Destroy the first load before the API arrives.
+      first.destroy();
+
+      vi.stubGlobal('YT', { Player: FakeYouTubePlayer });
+      window.onYouTubeIframeAPIReady?.();
+      await flush();
+
+      // Only the surviving load constructed a player.
+      expect(players).toHaveLength(1);
+      expect(firstContainer.querySelector('iframe')).toBeNull();
+      expect(secondContainer.querySelector('iframe')).not.toBeNull();
+
+      players[0].duration = 90;
+      players[0].dispatch('onReady');
+      expect(await secondLoad).toEqual({ duration: 90 });
+
+      // Advancing past both deadlines causes no side effects from the destroyed load.
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(players).toHaveLength(1);
+      expect(players[0].destroy).not.toHaveBeenCalled();
     });
   });
 });
