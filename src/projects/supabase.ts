@@ -17,25 +17,48 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { ProjectsError } from './errors';
 import type { ProjectsApi } from './api';
 import { parseProjectRow, summarizeProject } from './types';
-import type { ProjectValues, ServerProject } from './types';
+import type { ProjectSummary, ProjectValues, ServerProject } from './types';
 import type { AuthEnv } from '../auth';
+
+/** Injectable options for `createSupabaseProjectsApi` — lets tests stub fetch. */
+export interface SupabaseProjectsApiOptions {
+  /** Custom fetch forwarded to supabase-js's `global.fetch`. */
+  fetch?: typeof globalThis.fetch;
+}
 
 /** The signed-in half of the `ProjectsApi` — the composed default in `api.ts`
  * adds the anonymous reads from `read.ts` to build the full interface. */
 export function createSupabaseProjectsApi(
   env: AuthEnv,
+  options?: SupabaseProjectsApiOptions,
 ): Omit<ProjectsApi, 'listPublishedProjects' | 'listPublishedForVideo' | 'getPublicProject' | 'recordView'> {
-  const client = createClient(env.url, env.anonKey);
+  const client = createClient(
+    env.url,
+    env.anonKey,
+    options?.fetch ? { global: { fetch: options.fetch } } : undefined,
+  );
 
   return {
     async listMyProjects() {
-      await requireSession(client);
+      const { id } = await requireSession(client);
       const { data, error } = await client
         .from('projects')
         .select('*')
+        .eq('owner_id', id)
         .order('updated_at', { ascending: false });
       if (error) throw postgrestErrorToProjectsError(error);
-      return data.map((row: unknown) => summarizeProject(parseProjectRow(row)));
+      // Tolerant list: a row the client cannot parse is skipped with a warning
+      // rather than emptying the rest of the workspace (mirrors read.ts's
+      // parseSummaryRows).
+      const summaries: ProjectSummary[] = [];
+      for (const row of data) {
+        try {
+          summaries.push(summarizeProject(parseProjectRow(row)));
+        } catch (parseError) {
+          console.warn('Skipping unreadable project row:', parseError);
+        }
+      }
+      return summaries;
     },
 
     async getProject(id) {
@@ -81,20 +104,37 @@ export function createSupabaseProjectsApi(
 
     async setVisibility(id, visibility) {
       await requireSession(client);
-      const { error } = await client.from('projects').update({ visibility }).eq('id', id);
+      // Select `id` back so a write matching no row (absent or another User's)
+      // rejects with `not-found` instead of succeeding silently.
+      const { data, error } = await client
+        .from('projects')
+        .update({ visibility })
+        .eq('id', id)
+        .select('id');
       if (error) throw postgrestErrorToProjectsError(error);
+      if (!Array.isArray(data) || data.length === 0) throw notFoundError();
     },
 
     async setNaming(id, naming) {
       await requireSession(client);
-      const { error } = await client.from('projects').update({ naming }).eq('id', id);
+      const { data, error } = await client
+        .from('projects')
+        .update({ naming })
+        .eq('id', id)
+        .select('id');
       if (error) throw postgrestErrorToProjectsError(error);
+      if (!Array.isArray(data) || data.length === 0) throw notFoundError();
     },
 
     async deleteProject(id) {
       await requireSession(client);
-      const { error } = await client.from('projects').delete().eq('id', id);
+      const { data, error } = await client
+        .from('projects')
+        .delete()
+        .eq('id', id)
+        .select('id');
       if (error) throw postgrestErrorToProjectsError(error);
+      if (!Array.isArray(data) || data.length === 0) throw notFoundError();
     },
   };
 }
@@ -150,12 +190,16 @@ export function postgrestErrorToProjectsError(error: unknown): ProjectsError {
     );
   }
   if (code === 'PGRST116' || code === '404') {
-    return new ProjectsError('This project was not found.', 'not-found');
+    return notFoundError();
   }
   return new ProjectsError(
     "The server couldn't save that change. Check your connection and try again.",
     'fetch-failed',
   );
+}
+
+function notFoundError(): ProjectsError {
+  return new ProjectsError('This project was not found.', 'not-found');
 }
 
 /** The type guard used by the adapter's row parsers. */

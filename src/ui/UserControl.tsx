@@ -45,7 +45,9 @@ export function LegalLine({ onNavigate }: { onNavigate?: () => void }) {
 
 /**
  * The account control: the navbar's one authentication surface (T86).
- * Anonymous visitors see the legal line to the left of Sign in — one 32px row,
+ * While auth is restoring it renders neither "Sign in" nor a name (only any
+ * startup sign-in failure notice). Anonymous visitors see the legal line to
+ * the left of Sign in — one 32px row,
  * so the bar keeps one height in both auth states. A signed-in user sees their
  * name and a chevron, opening a disclosure with My projects, the legal line,
  * Sign out, and the account-deletion path; Delete account replaces the items
@@ -124,6 +126,18 @@ export function UserControl({ state, onSignIn, onSignOut, onDeleteAccount }: Use
     if (confirmingDelete) cancelRef.current?.focus();
     else menuRef.current?.querySelector<HTMLElement>('a, button')?.focus();
   }, [open, confirmingDelete]);
+
+  if (state.kind === 'restoring') {
+    return (
+      <div className="user-control" ref={controlRef}>
+        {state.notice !== undefined && (
+          <p role="alert" className="user-notice">
+            {state.notice}
+          </p>
+        )}
+      </div>
+    );
+  }
 
   if (state.kind === 'signed-in') {
     return (

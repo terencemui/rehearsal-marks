@@ -1,6 +1,7 @@
 import { useNavigate, useSearchParams } from 'react-router';
 import type { Naming } from '../projects';
 import { validateProjectName } from '../projects/summary';
+import { ProjectsError } from '../projects/errors';
 import type { SaveStatus } from '../projects/autosave';
 import { returnsToReview } from '../projects/types';
 import type { ProjectSummary } from '../projects/types';
@@ -15,9 +16,10 @@ export interface WorkspaceScreenProps {
   projectsApi: ProjectsApi;
   /**
    * The workspace's rows, newest first — owned by the shell so the list
-   * survives this screen's unmounts (tab switches, player visits).
+   * survives this screen's unmounts (tab switches, player visits). Null until
+   * the first read succeeds.
    */
-  projects: ProjectSummary[];
+  projects: ProjectSummary[] | null;
   /** The save-state line for list mutations (rename, delete, visibility) — lifted for the same reason. */
   status: SaveStatus;
   /** A transient failure the user must see — lifted for the same reason. */
@@ -144,7 +146,7 @@ export function WorkspaceScreen({
     if (workingRef.current) return;
     workingRef.current = true;
     try {
-      const current = projects.find((project) => project.id === id);
+      const current = projects?.find((project) => project.id === id);
       if (current === undefined) {
         // A stale row (another tab deleted it) — quietly re-sync the list.
         await refreshProjects();
@@ -179,7 +181,13 @@ export function WorkspaceScreen({
       try {
         await projectsApi.deleteProject(id);
         onStatus('saved');
-      } catch {
+      } catch (error) {
+        if (error instanceof ProjectsError && error.code === 'not-found') {
+          // Already gone (e.g. deleted in another tab) — the owner's intent is
+          // met, so show no failure and let the trailing refresh remove the card.
+          onStatus('saved');
+          return;
+        }
         // A delete is not a save — report it as its own thing rather than
         // through the save vocabulary.
         onStatus('idle');

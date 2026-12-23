@@ -64,9 +64,12 @@ One dashboard configuration:
 1. **Authentication → Providers → Google**: enable and fill in the Google
    Cloud OAuth client (client ID and secret) from a Google Cloud project's
    **APIs & Services → Credentials**.
-2. **Authentication → URL Configuration**: add the app's origin to the
-   allowed redirect URLs (e.g. `http://localhost:5173` for dev, the deployed
-   origin for production) — supabase-js appends the auth callback path.
+2. **Authentication → URL Configuration**: add the app's origin and a path
+   wildcard to the allowed redirect URLs (e.g. `http://localhost:5173` and
+   `http://localhost:5173/**` for dev, the deployed origin and `<origin>/**`
+   for production) — sign-in requests a return to the current page (origin,
+   path, and query), and GoTrue honours only allow-listed addresses,
+   otherwise falling back to the Site URL.
 
 ### Local (`supabase start`)
 
@@ -108,7 +111,7 @@ docker exec supabase_auth_rehearsal-marks printenv GOTRUE_EXTERNAL_GOOGLE_CLIENT
 ```
 
 A value starting with `env(` means it never resolved. `site_url` is
-`http://localhost:5173`: vite's dev port, and the origin the browser has to
-be on, because `signInWithOAuth` is called without a `redirectTo` and GoTrue
-falls back to `SITE_URL`. `skip_nonce_check` is on for the local provider,
-which local Google sign-in requires.
+`http://localhost:5173`: vite's dev port, and the fallback GoTrue uses when
+a `redirectTo` address is not in `additional_redirect_urls`.
+`skip_nonce_check` is on for the local provider, which local Google sign-in
+requires.

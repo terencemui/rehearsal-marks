@@ -4,6 +4,16 @@ import { serverProject } from '../test/server-project-fixture';
 import { createAutosave, createProjectSave, type Autosave, type SaveStatus } from './autosave';
 import type { ProjectUpdate, ServerProject } from './types';
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 describe('createAutosave', () => {
   beforeEach(() => {
     // Fake only setTimeout — the save callback resolves on microtasks, which
@@ -303,6 +313,381 @@ describe('createAutosave', () => {
     await vi.advanceTimersByTimeAsync(5_000);
 
     expect(save).not.toHaveBeenCalled();
+  });
+
+  it('never overlaps saves when a debounce fires during a slow save, then writes the newest edit once', async () => {
+    const first = deferred<ServerProject>();
+    const second = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0].name).toBe('v1');
+
+    // Edit again and let the debounce elapse while v1 is still in flight.
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    await vi.advanceTimersByTimeAsync(500);
+    // At most one save in flight: no second request until the first settles.
+    expect(save).toHaveBeenCalledTimes(1);
+
+    // Another edit during the same slow save folds into that single follow-up.
+    autosave.mutate((c) => ({ ...c, name: 'v3' }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(save).toHaveBeenCalledTimes(1);
+
+    // Once v1 settles, exactly one follow-up save starts with the newest state.
+    first.resolve(serverProject({ name: 'v1' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0].name).toBe('v3');
+    expect(autosave.status()).toBe('saving');
+
+    second.resolve(serverProject({ name: 'v3' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(autosave.status()).toBe('saved');
+
+    // No stray timer fires afterwards.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it('flush waits for a save in flight, writes the newest edit once, and resolves only when confirmed', async () => {
+    const first = deferred<ServerProject>();
+    const second = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(save).toHaveBeenCalledTimes(1);
+
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    let flushed = false;
+    const flushing = autosave.flush().then(() => {
+      flushed = true;
+    });
+
+    // Flushing while v1 is in flight does not start an overlapping write.
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(flushed).toBe(false);
+
+    // Settling v1 is not enough: v2 is still pending.
+    first.resolve(serverProject({ name: 'v1' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0].name).toBe('v2');
+    expect(flushed).toBe(false);
+
+    // Only once v2 is confirmed does flush resolve.
+    second.resolve(serverProject({ name: 'v2' }));
+    await flushing;
+    expect(flushed).toBe(true);
+    expect(autosave.status()).toBe('saved');
+  });
+
+  it('flush during a save rejects if that newest write fails', async () => {
+    const first = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(save).toHaveBeenCalledTimes(1);
+
+    // No newer edits: v1 is the newest content, so flush shares its failure.
+    const flushing = autosave.flush();
+    expect(save).toHaveBeenCalledTimes(1);
+
+    first.reject(new Error('network down'));
+    await expect(flushing).rejects.toThrow('network down');
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(autosave.status()).toBe('error');
+  });
+
+  it('flush during a save rejects if the follow-up write for a newer edit fails', async () => {
+    const first = deferred<ServerProject>();
+    const second = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    const flushing = autosave.flush();
+
+    first.resolve(serverProject({ name: 'v1' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(save).toHaveBeenCalledTimes(2);
+
+    second.reject(new Error('v2 rejected'));
+    await expect(flushing).rejects.toThrow('v2 rejected');
+    expect(autosave.status()).toBe('error');
+    expect(autosave.error()?.message).toBe('v2 rejected');
+  });
+
+  it('two callers flushing together share the work and both see the same outcome', async () => {
+    const first = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    const a = autosave.flush();
+    const b = autosave.flush();
+    expect(save).toHaveBeenCalledTimes(1);
+
+    first.resolve(serverProject({ name: 'v1' }));
+    await Promise.all([a, b]);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(autosave.status()).toBe('saved');
+
+    // Both also see the same failure when the shared write rejects.
+    const second = deferred<ServerProject>();
+    save.mockImplementationOnce(() => second.promise);
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    const c = autosave.flush();
+    const d = autosave.flush();
+    expect(save).toHaveBeenCalledTimes(2);
+
+    second.reject(new Error('server rejected'));
+    await expect(c).rejects.toThrow('server rejected');
+    await expect(d).rejects.toThrow('server rejected');
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not flip status to error or set error() when a superseded save fails, and saves the newer edit', async () => {
+    const first = deferred<ServerProject>();
+    const second = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const autosave = createAutosave(serverProject(), { save });
+    const seen: SaveStatus[] = [];
+    autosave.subscribe((status) => seen.push(status));
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(save).toHaveBeenCalledTimes(1);
+
+    // Edit to v2 and let its debounce elapse while v1 is still in flight.
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    await vi.advanceTimersByTimeAsync(500);
+
+    // v1 fails, but v2 already superseded it: neither status nor error changes,
+    // and the queued v2 write starts immediately.
+    first.reject(new Error('stale failure'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(seen).not.toContain('error');
+    expect(autosave.error()).toBeNull();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0].name).toBe('v2');
+
+    second.resolve(serverProject({ name: 'v2' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(autosave.status()).toBe('saved');
+    expect(autosave.error()).toBeNull();
+  });
+
+  it('clears error() when Retry (flush) succeeds after a real failure', async () => {
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockRejectedValueOnce(new Error('temporary outage'))
+      .mockImplementationOnce(async (record) => record);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(autosave.status()).toBe('error');
+    expect(autosave.error()?.message).toBe('temporary outage');
+
+    // Retry via flush sends a request and clears the error on success.
+    await autosave.flush();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(autosave.status()).toBe('saved');
+    expect(autosave.error()).toBeNull();
+  });
+
+  it('flush writes the newer edit and resolves even when the superseded in-flight save fails', async () => {
+    const first = deferred<ServerProject>();
+    const second = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    const flushing = autosave.flush();
+
+    first.reject(new Error('stale failure'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(autosave.status()).not.toBe('error');
+    expect(autosave.error()).toBeNull();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0].name).toBe('v2');
+
+    second.resolve(serverProject({ name: 'v2' }));
+    await flushing;
+    expect(autosave.status()).toBe('saved');
+    expect(autosave.error()).toBeNull();
+  });
+
+  it('abandonPendingWrite drops edits made before it even when an in-flight save settles later', async () => {
+    const first = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise);
+    const autosave = createAutosave(serverProject(), { save, mode: 'manual' });
+
+    // Save v1, edit to v2 while v1 is in flight, then abandon.
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    const flushing = autosave.flush();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0].name).toBe('v1');
+
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    autosave.abandonPendingWrite();
+
+    // v1 completing must not lower savedVersion or trigger a write of v2.
+    first.resolve(serverProject({ name: 'v1' }));
+    await flushing;
+    await autosave.flush();
+
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0].name).toBe('v1');
+  });
+
+  it('does not retry or surface an error when an in-flight save fails after abandonPendingWrite', async () => {
+    const first = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(save).toHaveBeenCalledTimes(1);
+
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    autosave.abandonPendingWrite();
+
+    first.reject(new Error('dropped write failed'));
+    await Promise.resolve();
+    await Promise.resolve();
+    await autosave.flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(autosave.status()).not.toBe('error');
+    expect(autosave.error()).toBeNull();
+  });
+
+  it('saves a new edit made after abandonPendingWrite normally', async () => {
+    const first = deferred<ServerProject>();
+    const second = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    autosave.abandonPendingWrite();
+
+    // A brand-new edit after abandoning saves normally once v1 settles.
+    autosave.mutate((c) => ({ ...c, name: 'v3' }));
+    first.resolve(serverProject({ name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0].name).toBe('v3');
+
+    second.resolve(serverProject({ name: 'v3' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(autosave.status()).toBe('saved');
+  });
+
+  it('does not surface error or retry when the sole in-flight save fails after abandonPendingWrite', async () => {
+    const first = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise);
+    const autosave = createAutosave(serverProject(), { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(save).toHaveBeenCalledTimes(1);
+
+    // Owner discards while v1 itself is in flight (no newer edit).
+    autosave.abandonPendingWrite();
+
+    first.reject(new Error('network failed after discard'));
+    await Promise.resolve();
+    await Promise.resolve();
+    await autosave.flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(autosave.status()).not.toBe('error');
+    expect(autosave.error()).toBeNull();
+  });
+
+  it('tracks what an in-flight save actually persisted after abandonPendingWrite, so a later edit back to the initial value saves', async () => {
+    const first = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(async (record) => record);
+    const initial = serverProject({ name: 'Original' });
+    const autosave = createAutosave(initial, { save });
+
+    autosave.mutate((c) => ({ ...c, name: 'v1' }));
+    await vi.advanceTimersByTimeAsync(500);
+    autosave.mutate((c) => ({ ...c, name: 'v2' }));
+    autosave.abandonPendingWrite();
+
+    // v1 actually lands on the server (so the server now holds 'v1').
+    first.resolve(serverProject({ name: 'v1' }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // A new edit after abandoning back to 'Original' must be treated as a real
+    // change against the server's 'v1' and save normally.
+    autosave.mutate((c) => ({ ...c, name: 'Original' }));
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0].name).toBe('Original');
+    expect(autosave.status()).toBe('saved');
   });
 });
 

@@ -46,24 +46,43 @@ export function readAuthEnv(
   return { url, anonKey };
 }
 
+/** What GoTrue adds to the return address when a sign-in fails. */
+const OAUTH_ERROR_PARAMS = ['error', 'error_code', 'error_description'];
+
 /**
- * The failure markers Google's OAuth return leaves in the URL fragment when
- * consent is denied or the provider reports an error (e.g. `#error=access_denied`).
+ * Whether one part of the address — its query or its fragment — carries an
+ * OAuth error return: the provider sends the user back with these when consent
+ * is denied or the provider reports an error (e.g. `#error=access_denied`).
  */
-export function isOAuthErrorReturn(hash: string): boolean {
-  return /error(=|_)/.test(hash);
+export function isOAuthErrorReturn(part: string): boolean {
+  const params = new URLSearchParams(part.replace(/^[#?]/, ''));
+  return OAUTH_ERROR_PARAMS.some((name) => params.has(name));
 }
 
 /**
- * Strips an OAuth error return from the URL. supabase-js leaves `#error=...`
- * in place after a failed return and, seeing it, skips session recovery on
- * every later load — a denied consent would otherwise pin an already
- * signed-in user to anonymous indefinitely. Only the fragment is touched;
- * the page keeps its path and query.
+ * Strips an OAuth error return from the URL. GoTrue writes the error into the
+ * query and the fragment alike, and supabase-js reads both: seeing it in
+ * either during initialization, it aborts session recovery — a denied consent
+ * would otherwise pin an already signed-in user to anonymous — and, since
+ * sign-in returns to the current path and query, an error left in the query
+ * would come back with the next successful return and fail that one too. The
+ * page keeps its path, the rest of its query, and any unrelated fragment.
+ * Returns true when an error return was cleared.
  */
-export function clearOAuthErrorReturn(): void {
-  if (!isOAuthErrorReturn(window.location.hash)) return;
-  history.replaceState(null, '', window.location.pathname + window.location.search);
+export function clearOAuthErrorReturn(): boolean {
+  const { pathname, search, hash } = window.location;
+  const inQuery = isOAuthErrorReturn(search);
+  const inFragment = isOAuthErrorReturn(hash);
+  if (!inQuery && !inFragment) return false;
+  let query = search;
+  if (inQuery) {
+    const params = new URLSearchParams(search);
+    for (const name of OAUTH_ERROR_PARAMS) params.delete(name);
+    const kept = params.toString();
+    query = kept === '' ? '' : `?${kept}`;
+  }
+  history.replaceState(null, '', pathname + query + (inFragment ? '' : hash));
+  return true;
 }
 
 /**
@@ -83,15 +102,15 @@ function sessionUser(session: { user: AuthUser } | null): User | null {
 
 /** The `SupabaseAuth` the controller drives, backed by a real supabase-js client. */
 export function createSupabaseAuth(env: AuthEnv): SupabaseAuth {
+  // auth-js 2.112.3 absorbs URL OAuth errors during client init without
+  // returning them from getSession(), so strip them before constructing it.
+  clearOAuthErrorReturn();
   const client = createClient(env.url, env.anonKey);
 
   return {
     async getSession() {
       const { data, error } = await client.auth.getSession();
-      if (error) {
-        clearOAuthErrorReturn();
-        throw error;
-      }
+      if (error) throw error;
       return sessionUser(data.session);
     },
     onAuthStateChange(listener) {
@@ -103,8 +122,16 @@ export function createSupabaseAuth(env: AuthEnv): SupabaseAuth {
       return { unsubscribe: () => data.subscription.unsubscribe() };
     },
     async signInWithGoogle() {
-      // supabase-js reports failures in the result, not as rejections.
-      const { error } = await client.auth.signInWithOAuth({ provider: 'google' });
+      // Return to the page where sign-in began (origin, path, and query —
+      // without the fragment). GoTrue falls back to site_url if the address
+      // is not allow-listed. supabase-js reports failures in the result, not
+      // as rejections.
+      const redirectTo =
+        window.location.origin + window.location.pathname + window.location.search;
+      const { error } = await client.auth.signInWithOAuth({
+        provider: 'google',
+        options: { redirectTo },
+      });
       if (error) throw error;
     },
     async signOut() {
