@@ -34,19 +34,11 @@ const durationMigrationUrl = resolve(
 );
 
 /**
- * The baseline migration's contracts, pinned the way the seed test pins the
- * seed: what an actor can and cannot read or write is the database's own rule,
- * so this test holds the migration to the ticket's promises — the projects
- * table's columns, the RLS boundaries, and the moderation gate. The migration
- * is SQL, so these are text contracts — but each one is a promise the app's
- * behaviour depends on, and a drift here fails loudly in this suite instead of
- * silently in production.
- *
- * This file guards a squashed baseline, so it carries a second job: the
- * objects a squash can lose silently. `set_updated_at` and `delete_my_account`
- * were introduced by migrations the projects rewrite never touched, and the
- * bans table's `revoke` is invisible in the projects table's own grants — all
- * three are asserted below, because nothing else would have caught their loss.
+ * Text contracts for each migration file — what a file adds, revokes, or must
+ * not contain (for instance, baseline objects a squash can lose silently, or
+ * transition statements inside a migration). Behaviour across the applied
+ * chain is tested against real Postgres roles in `supabase/tests/` via
+ * `npm run test:db`.
  */
 describe('the baseline migration', () => {
   const migration = readFileSync(migrationUrl, 'utf8');
@@ -163,8 +155,9 @@ describe('the baseline migration', () => {
     expect(insertGrant?.[1]).not.toContain('owner_id');
     expect(insertGrant?.[1]).not.toContain('publication_status');
 
-    // The client edits name, content, and visibility — never ownership, the
-    // recording identity, or the review status.
+    // The client edits name, content, and visibility in the baseline — never
+    // ownership, the recording identity, or the review status. Later
+    // migrations add `naming` and `duration`.
     const updateGrant = migration.match(/grant update \(([^)]*)\)[\s\S]*?on public\.projects to authenticated;/);
     expect(updateGrant?.[1]).toBe('name, markers, movements, visibility');
     expect(updateGrant?.[1]).not.toContain('owner_id');
@@ -185,23 +178,9 @@ describe('the baseline migration', () => {
     expect(migration).not.toMatch(/create unique index/);
   });
 
-  it('returns an owner\'s edit of a published or rejected public project to the queue', () => {
-    expect(migration).toMatch(
-      /if old\.publication_status = 'published' then\s+if not public\.user_is_trusted\(new\.owner_id\) then\s+new\.publication_status = 'pending';/,
-    );
-    expect(migration).toMatch(
-      /if old\.publication_status = 'rejected' then[\s\S]*?when public\.user_is_trusted\(new\.owner_id\) then 'published'/,
-    );
-    // A private project made public enters the queue the same way.
-    expect(migration).toMatch(
-      /if old\.visibility = 'private' and new\.visibility = 'public' then[\s\S]*?else 'pending'/,
-    );
-  });
-
-  it('lets private-project writes bypass the moderation gate entirely', () => {
+  it('lets private-project writes bypass the submission gate', () => {
     // The gate's first branch passes every private write through before the
     // ban check and the trusted auto-publish.
-    expect(migration).toMatch(/if new\.visibility = 'private' then\s+return new;/);
     expect(migration).toMatch(
       /if current_user <> 'authenticated' then\s+return new;[\s\S]*?if new\.visibility = 'private' then\s+return new;/,
     );
@@ -231,9 +210,8 @@ describe('the baseline migration', () => {
  * from nothing, while this one is a single correct step on top of it. The
  * baseline's own exact-string grant assertions above are untouched by it.
  *
- * CI never executes this SQL, so these are the only automated check it gets —
- * the column, its constraint, and who may write it. Whether it *runs* is
- * checked locally, against the stack (see the ticket).
+ * Text contract for the naming migration (T72) — the column, its constraint,
+ * and its grant. Execution and role behaviour are verified by `npm run test:db`.
  */
 describe('the project naming migration', () => {
   const migration = readFileSync(namingMigrationUrl, 'utf8');
@@ -330,10 +308,10 @@ describe('the project views migration', () => {
     );
   });
 
-  it('does not stamp updated_at when only the count moves', () => {
-    expect(migration).toMatch(
-      /create or replace trigger projects_set_updated_at[\s\S]*?when \(old\.view_count is not distinct from new\.view_count\)/,
-    );
+  it('does not update updated_at inside record_project_view', () => {
+    // The trigger's current WHEN clause lives in
+    // 20261129000000_persist_measured_duration.sql (asserted below and tested
+    // in supabase/tests/).
     expect(migration).not.toMatch(/updated_at\s*=/);
   });
 
