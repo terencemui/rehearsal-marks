@@ -24,7 +24,12 @@ exist only on the page where a marker may be changed.
 
 Markers are labeled A, B, C… by time order, restarting at A within each
 movement. Jumping never selects a marker and never interrupts playback. Labels
-continue past `Z` (`AA`, `AB`, …), and the arrow keys reach every marker.
+continue past `Z` (`AA`, `AB`, …), and the arrow keys reach every marker. While
+playing, pressing `↑` within 1.5 seconds after a marker steps back to the marker
+before it (skipping markers that share its instant as a group and wrapping from
+the first to the last); beyond 1.5 seconds it returns to the marker just passed.
+While paused, `↑` jumps to the last marker more than 50ms before the playhead.
+Holding a handled playback key does not repeat its action or scroll the page.
 
 ## The Markings page
 
@@ -80,3 +85,17 @@ Play, pause, and volume come from the recording's own controls on both surfaces.
 `Alt`+arrows are the browser's again — the marker nudge that used to claim them
 is gone — and `Shift`+arrows stay the browser's too (scroll, selection). `M` is
 a plain chord for the same reason: `⌘M` minimises the window.
+
+## Clicking and tabbing into the recording
+
+Clicking the embedded recording with a pointer returns focus to the page so the
+app's shortcuts keep working with no further click: on a play/pause toggle
+focus returns at once, and after opening the settings menu, toggling captions,
+adjusting volume, or scrubbing it returns once the pointer leaves the recording
+so the click or drag is not interrupted.
+
+Tabbing into the recording with `Tab` or `Shift+Tab` leaves focus inside the
+embed so its own buttons remain keyboard-operable, and the app's shortcuts do
+not fire until focus tabs back out to the page. The embed is built with
+YouTube's own single-key shortcuts disabled (`disablekb: 1`), so a key that
+reaches the embed cannot mute or scrub the recording on its own.

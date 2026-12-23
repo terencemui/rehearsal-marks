@@ -301,6 +301,30 @@ describe('Player — playback-only (T39)', () => {
 
     unmount();
   });
+
+  it('gives up focus after clicking a movement header so Space toggles playback (T132)', async () => {
+    const user = userEvent.setup();
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 180 })) });
+    const record = serverProject({
+      duration: 180,
+      markers: [marker('m1', 10), marker('m2', 80)],
+      movements: [{ id: 'mv1', name: 'I. Allegro', start: 5 }],
+    });
+    const { autosave } = testAutosave(record);
+    const { unmount } = render(<Player autosave={autosave} controller={controller} />);
+    await waitForPlayerSettled();
+
+    const headerButton = screen.getByRole('button', { name: /I\. Allegro/ });
+    await user.click(headerButton);
+    expect(controller.seek).toHaveBeenCalledTimes(1);
+    expect(headerButton).not.toHaveFocus();
+
+    await user.keyboard(' ');
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+    expect(controller.seek).toHaveBeenCalledTimes(1);
+
+    unmount();
+  });
 });
 
 describe('Player — the practice console (T36)', () => {
@@ -1652,6 +1676,63 @@ describe('Player navigation — arrow jumps', () => {
     expect(fireEvent.keyDown(document.body, { key: 'ArrowUp' })).toBe(true);
     expect(controller.seek).not.toHaveBeenCalled();
   });
+
+  it('walks ↑ past the current mark while playing with 0.4s between presses, then wraps', async () => {
+    const user = userEvent.setup();
+    const { controller } = await renderLoadedPlayer(
+      serverProject({
+        duration: 40,
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      }),
+      40,
+    );
+    act(() => controller.emitPlayback({ currentTime: 35, duration: 40, playing: true }));
+
+    await user.keyboard('{ArrowUp}');
+    expect(controller.seek).toHaveBeenLastCalledWith(30);
+
+    act(() => controller.emitPlayback({ currentTime: 30.4 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.seek).toHaveBeenLastCalledWith(20);
+
+    act(() => controller.emitPlayback({ currentTime: 20.4 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.seek).toHaveBeenLastCalledWith(10);
+
+    act(() => controller.emitPlayback({ currentTime: 10.4 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.seek).toHaveBeenLastCalledWith(30);
+  });
+
+  it('returns ↑ to the mark just passed when playing past the grace period', async () => {
+    const user = userEvent.setup();
+    const { controller } = await renderLoadedPlayer(
+      serverProject({
+        duration: 40,
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      }),
+      40,
+    );
+    act(() => controller.emitPlayback({ currentTime: 32, duration: 40, playing: true }));
+
+    await user.keyboard('{ArrowUp}');
+    expect(controller.seek).toHaveBeenLastCalledWith(30);
+  });
+
+  it('keeps ↑ paused behaviour returning to the mark just passed beyond a frame', async () => {
+    const user = userEvent.setup();
+    const { controller } = await renderLoadedPlayer(
+      serverProject({
+        duration: 40,
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      }),
+      40,
+    );
+    act(() => controller.emitPlayback({ currentTime: 30.4, duration: 40, playing: false }));
+
+    await user.keyboard('{ArrowUp}');
+    expect(controller.seek).toHaveBeenLastCalledWith(30);
+  });
 });
 
 describe('Player navigation — letter keys are inert', () => {
@@ -1723,6 +1804,47 @@ describe('Player navigation — focus and gating', () => {
     fireEvent.keyDown(document.body, { key: 'm', repeat: true });
     expect(controller.seek).toHaveBeenCalledTimes(1);
     expect(markerRows(container)).toHaveLength(2);
+  });
+
+  it('prevents default on repeats of Space, ←, →, ↑, ↓ and toggles Space once', async () => {
+    const { controller } = await renderLoadedPlayer();
+    act(() => controller.emitPlayback({ currentTime: 15 }));
+
+    expect(fireEvent.keyDown(document.body, { key: ' ' })).toBe(false);
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+
+    for (const key of [' ', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']) {
+      expect(fireEvent.keyDown(document.body, { key, repeat: true })).toBe(false);
+    }
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+    expect(controller.seek).not.toHaveBeenCalled();
+  });
+
+  it('leaves repeats alone for keys the handler does not handle', async () => {
+    const { controller } = await renderLoadedPlayer(serverProject({ markers: [] }));
+    act(() => controller.emitPlayback({ currentTime: 5 }));
+
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowUp', repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowDown', repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true, repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowLeft', altKey: true, repeat: true })).toBe(true);
+    expect(controller.seek).not.toHaveBeenCalled();
+    expect(controller.togglePlay).not.toHaveBeenCalled();
+  });
+
+  it('leaves Space repeat alone when a button has focus', async () => {
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 0, error: new YouTubePlaybackError(150) })),
+    });
+    const record = serverProject();
+    const { autosave } = testAutosave(record);
+    render(<Player autosave={autosave} controller={controller} />);
+    await screen.findByRole('alert');
+
+    const retry = screen.getByRole('button', { name: 'Retry' });
+    retry.focus();
+    expect(fireEvent.keyDown(retry, { key: ' ', repeat: true })).toBe(true);
+    expect(controller.togglePlay).not.toHaveBeenCalled();
   });
 
   it('leaves Shift+arrows to the browser', async () => {

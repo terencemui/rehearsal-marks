@@ -44,8 +44,12 @@
 
 /* No default body margin (T134): on narrow phones the browser's 8px margin
    steals 16px from the navbar rail and pushes the page sideways. */
+/* Default body face from the existing chrome token, so secondary pages never
+   fall back to the browser's serif default. Pages that opt into `--serif`
+   keep declaring it explicitly. */
 body {
   margin: 0;
+  font-family: var(--sans);
 }
 
 /* The page's frame: a maximum width, centred, with fluid side padding,
@@ -163,4 +167,10 @@ body {
     border-top: 1px solid var(--rule);
     font-family: var(--sans);
   }
+}
+
+/* Route-change focus moves to the page heading (T136); a heading is not an
+   interactive control, so script-driven focus draws no ring. */
+.app-page h1[tabindex='-1']:focus {
+  outline: none;
 }

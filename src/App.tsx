@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import { Navigate, Route, Routes, useLocation } from 'react-router';
+import { Navigate, Route, Routes, ScrollRestoration, useLocation, useNavigate } from 'react-router';
 import { createAudioController } from './audio';
 import type { AudioController } from './audio';
 import { clearOAuthErrorReturn, createDefaultAuthController, readAuthEnv, SIGN_IN_FAILED } from './auth';
-import type { AuthController, AuthControllerOptions, AuthState } from './auth';
+import type { AuthController, AuthControllerOptions, AuthState, NewTabSignInResult } from './auth';
 import { createDefaultProjectsApi } from './projects/api';
 import type { ProjectsApi } from './projects/api';
 import type { SaveStatus } from './projects/autosave';
 import { ProjectsError } from './projects/errors';
 import type { ProjectSummary } from './projects/types';
-import { MARKINGS_ROUTE } from './routes';
+import { isOwnerProjectPath, MARKINGS_ROUTE, PROJECT_ROUTE } from './routes';
 import { fetchYouTubeTitle } from './youtube';
+import { DocumentTitle, SITE_NAME } from './ui/documentTitle';
 import { GalleryScreen } from './ui/GalleryScreen';
 import { LandingScreen } from './ui/LandingScreen';
 import { PrivacyPolicy, TermsOfService } from './ui/Legal';
@@ -21,6 +22,8 @@ import { NotWiredUpScreen } from './ui/NotWiredUpScreen';
 import { ProjectPage } from './ui/ProjectPage';
 import { PublicProjectView } from './ui/PublicProjectView';
 import { LegalLine } from './ui/UserControl';
+import type { ActiveSessionGuard } from './ui/useSessionAuth';
+import { useRouteFocus } from './ui/useRouteFocus';
 import { WorkspaceScreen } from './ui/WorkspaceScreen';
 import type { MutationQueueState } from './ui/WorkspaceScreen';
 import './ui/app.css';
@@ -117,6 +120,13 @@ function WiredApp({
    * navigation token that a slow create reads before it lands.
    */
   const location = useLocation();
+  const pageRef = useRef<HTMLDivElement>(null);
+  useRouteFocus(pageRef);
+  const navigate = useNavigate();
+  const pathnameRef = useRef(location.pathname);
+  pathnameRef.current = location.pathname;
+  /** The mounted owner-only project session's sign-out / delete guard (T127). */
+  const sessionGuardRef = useRef<ActiveSessionGuard | null>(null);
   const [notice, setNotice] = useState<WorkspaceNotice | null>(null);
   /** Durable alert for a Markings page write that failed after leaving (T125). */
   const [saveFailure, setSaveFailure] = useState<{ projectId: string; message: string } | null>(
@@ -289,14 +299,56 @@ function WiredApp({
     void authRef.current?.signInWithGoogle();
   }
 
-  /** Ends the session; the app returns to the anonymous landing. */
-  function handleSignOut(): void {
-    void authRef.current?.signOut();
+  /** Opens Google sign-in in a new tab without leaving an editing page (T127). */
+  function handleSignInInNewTab(): Promise<NewTabSignInResult> {
+    if (authRef.current === null) return Promise.resolve('failed');
+    return authRef.current.signInWithGoogleInNewTab();
   }
 
-  /** Deletes the signed-in user's account and its projects (T26). */
+  function handleRegisterSessionGuard(guard: ActiveSessionGuard | null): void {
+    sessionGuardRef.current = guard;
+  }
+
+  /** Performs the actual sign-out and leaves an owner-only route for `/projects` (T127). */
+  function performSignOut(): void {
+    const controller = authRef.current;
+    if (controller === null) return;
+    void controller.signOut().then(() => {
+      if (controller.getState().kind === 'anonymous') {
+        sessionGuardRef.current?.discardAfterSignOut();
+        if (isOwnerProjectPath(pathnameRef.current)) navigate('/projects', { replace: true });
+      } else {
+        sessionGuardRef.current?.cancelLeave();
+      }
+    });
+  }
+
+  /** Ends the session after settling or prompting on any open editing session (T127). */
+  function handleSignOut(): void {
+    const guard = sessionGuardRef.current;
+    if (guard !== null) {
+      guard.prepareSignOut(performSignOut);
+      return;
+    }
+    performSignOut();
+  }
+
+  /**
+   * Deletes the signed-in user's account and its projects (T26). Drops any
+   * pending editing work first without a second prompt so nothing is written
+   * during or after deletion (T127).
+   */
   function handleDeleteAccount(): void {
-    void authRef.current?.deleteAccount();
+    sessionGuardRef.current?.discardForAccountDelete();
+    const controller = authRef.current;
+    if (controller === null) return;
+    void controller.deleteAccount().then(() => {
+      if (controller.getState().kind === 'anonymous') {
+        if (isOwnerProjectPath(pathnameRef.current)) navigate('/projects', { replace: true });
+      } else {
+        sessionGuardRef.current?.cancelLeave();
+      }
+    });
   }
 
   /**
@@ -355,6 +407,7 @@ function WiredApp({
 
   return (
     <>
+      <ScrollRestoration />
       <main>
         <Navbar
           railClass={railClass}
@@ -363,7 +416,7 @@ function WiredApp({
           onSignOut={handleSignOut}
           onDeleteAccount={handleDeleteAccount}
         />
-        <div className={`${railClass} app-page`}>
+        <div className={`${railClass} app-page`} ref={pageRef}>
           <Routes>
             {/* The front door (T50): the public gallery. The api is created on
                 mount (T51's "first factory wins" rule); the null guard below is
@@ -383,7 +436,9 @@ function WiredApp({
             <Route
               path="/projects"
               element={
-                authState.kind === 'restoring' ? null : authState.kind === 'signed-in' ? (
+                authState.kind === 'restoring' ? (
+                  <DocumentTitle title={SITE_NAME} />
+                ) : authState.kind === 'signed-in' ? (
                   projectsApiRef.current === null ? null : (
                     <WorkspaceScreen
                       projectsApi={projectsApiRef.current}
@@ -417,7 +472,7 @@ function WiredApp({
             <Route path="/privacy" element={<PrivacyPolicy />} />
             <Route path="/terms" element={<TermsOfService />} />
             <Route
-              path="/projects/:id"
+              path={PROJECT_ROUTE}
               element={
                 projectsApiRef.current === null ? null : (
                   <ProjectPage
@@ -427,6 +482,8 @@ function WiredApp({
                     onNotice={handleOpenNotice}
                     authState={authState}
                     onSignIn={handleSignIn}
+                    onSignInInNewTab={handleSignInInNewTab}
+                    onRegisterSessionGuard={handleRegisterSessionGuard}
                   />
                 )
               }
@@ -448,6 +505,8 @@ function WiredApp({
                     onNotice={handleOpenNotice}
                     authState={authState}
                     onSignIn={handleSignIn}
+                    onSignInInNewTab={handleSignInInNewTab}
+                    onRegisterSessionGuard={handleRegisterSessionGuard}
                   />
                 )
               }

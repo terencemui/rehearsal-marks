@@ -29,6 +29,15 @@ import type { LabeledMarker } from './marker';
 export const FRAME_EPSILON = 0.05;
 
 /**
+ * Grace period in seconds for `↑` while playing: within this window after a
+ * mark, pressing `↑` steps back to the mark before it rather than restarting
+ * the one just reached, matching a music player's previous button. Kept
+ * separate from `FRAME_EPSILON`, which marks frame tolerance across practice,
+ * movement, and active-row rules.
+ */
+export const PREVIOUS_MARKER_GRACE_SECONDS = 1.5;
+
+/**
  * Where a marker can be reached on a recording of `duration` seconds: playback
  * clamps seeks to the recording's end, so a marker stored past it counts as
  * sitting at the end — letting ↓ wrap and ↑ walk back instead of stalling.
@@ -49,15 +58,43 @@ export function nextMarker(
   return target ?? markers[0] ?? null;
 }
 
-/** The previous marker before `time` in time order; wraps to the last. */
+/**
+ * The previous marker before `time` in time order; wraps to the last. When
+ * `playing`, landing within `PREVIOUS_MARKER_GRACE_SECONDS` after a mark walks
+ * past it (and any marks sharing its instant) to the mark before.
+ */
 export function previousMarker(
   markers: readonly LabeledMarker[],
   time: number,
   duration?: number,
+  playing = false,
 ): LabeledMarker | null {
+  if (markers.length === 0) return null;
+
+  if (playing) {
+    let passedIndex = -1;
+    for (let i = markers.length - 1; i >= 0; i--) {
+      if (reachableTime(markers[i].time, duration) <= time + FRAME_EPSILON) {
+        passedIndex = i;
+        break;
+      }
+    }
+    if (passedIndex === -1) return markers[markers.length - 1];
+    const passedTime = reachableTime(markers[passedIndex].time, duration);
+    if (time - passedTime > PREVIOUS_MARKER_GRACE_SECONDS) {
+      return markers[passedIndex];
+    }
+    for (let i = passedIndex - 1; i >= 0; i--) {
+      if (reachableTime(markers[i].time, duration) < passedTime - FRAME_EPSILON) {
+        return markers[i];
+      }
+    }
+    return markers[markers.length - 1];
+  }
+
   for (let i = markers.length - 1; i >= 0; i--) {
     const marker = markers[i];
     if (reachableTime(marker.time, duration) < time - FRAME_EPSILON) return marker;
   }
-  return markers[markers.length - 1] ?? null;
+  return markers[markers.length - 1];
 }

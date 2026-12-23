@@ -14,7 +14,7 @@
   gap: 12px;
 }
 
-.workspace h2 {
+.workspace h1 {
   margin: 0;
   font: 600 27px/1.12 var(--serif);
   letter-spacing: -0.015em;
@@ -214,6 +214,13 @@
   font: 400 13px/1 var(--sans);
   color: var(--ink);
   background: var(--paper);
+}
+
+.workspace-rename-error {
+  flex-basis: 100%;
+  margin: 0;
+  font: 400 13px/1.4 var(--sans);
+  color: var(--editorial);
 }
 
 .workspace-naming {

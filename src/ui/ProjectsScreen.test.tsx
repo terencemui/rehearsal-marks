@@ -345,21 +345,43 @@ describe('ProjectsScreen rename', () => {
     expect(visibility).toHaveFocus();
   });
 
-  it('keeps focus on the clicked control outside the menu when ending a rename', async () => {
+  it('saves a rename once, and keeps focus on the clicked control, when it ends with a press outside the menu', async () => {
     const user = userEvent.setup();
-    renderScreen({
+    const { props } = renderScreen({
       projects: [summary(), summary({ id: 'project-2', name: 'Chopin Op. 28' })],
     });
     await openMore(user);
     await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'Renamed');
     const otherMore = screen.getByRole('button', { name: 'More for Chopin Op. 28' });
 
     await user.click(otherMore);
 
+    expect(props.onRename).toHaveBeenCalledTimes(1);
+    expect(props.onRename).toHaveBeenCalledWith('project-1', 'Renamed');
     expect(otherMore).toHaveFocus();
     expect(
       screen.queryByRole('group', { name: 'More for Brahms Op. 118 No. 2' }),
     ).not.toBeInTheDocument();
+  });
+
+  it('caps the rename input at 200 characters and refuses an over-long name with a message', async () => {
+    const user = userEvent.setup();
+    const { props } = renderScreen();
+    await openMore(user);
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    expect(input).toHaveAttribute('maxlength', '200');
+
+    // Programmatic or pre-existing over-long values are still refused on commit.
+    fireEvent.change(input, { target: { value: 'a'.repeat(201) } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(props.onRename).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/200/);
   });
 });
 
@@ -485,6 +507,13 @@ describe('ProjectsScreen review and visibility', () => {
   ] as const)('shows the %s badge for a public project', (status, text) => {
     renderScreen({ projects: [summary({ publicationStatus: status })] });
     expect(screen.getByText(text)).toBeInTheDocument();
+  });
+
+  it('explains in the Published tooltip that the project is listed in the public gallery', () => {
+    renderScreen({ projects: [summary({ publicationStatus: 'published' })] });
+    const badge = screen.getByText('Published');
+    expect(badge).toHaveAttribute('title', expect.stringMatching(/public gallery/i));
+    expect(badge.getAttribute('title')).not.toMatch(/anyone who is given the project/i);
   });
 
   it('shows a Private tag instead of a review badge for a private project', () => {
@@ -663,7 +692,7 @@ describe('ProjectsScreen search (T112)', () => {
 
   it('filters the grid by a project’s own name or its recording title, and reports the count', () => {
     renderScreen({ projects: [brahms, chopin], query: 'chopin' });
-    expect(screen.getByText('1 project found.')).toBeInTheDocument();
+    expect(screen.getByText('1 project found for “chopin”.')).toBeInTheDocument();
     expect(screen.getAllByRole('listitem')).toHaveLength(1);
     expect(screen.getByText('Chopin Op. 28')).toBeInTheDocument();
     expect(screen.queryByText('Brahms Op. 118 No. 2')).not.toBeInTheDocument();
@@ -671,7 +700,7 @@ describe('ProjectsScreen search (T112)', () => {
 
   it('reports a zero count, distinct from the "no projects at all" empty state, when nothing matches', () => {
     renderScreen({ projects: [brahms, chopin], query: 'nothing like this' });
-    expect(screen.getByText('0 projects found.')).toBeInTheDocument();
+    expect(screen.getByText('0 projects found for “nothing like this”.')).toBeInTheDocument();
     expect(screen.queryByText('No projects yet.')).not.toBeInTheDocument();
     expect(screen.queryByRole('listitem')).not.toBeInTheDocument();
   });

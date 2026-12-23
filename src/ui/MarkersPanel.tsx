@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { MouseEvent, ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import type { MouseEvent, ReactNode, RefObject } from 'react';
 import { Link } from 'react-router';
 import type { LabeledMarker } from '../domain';
 import type { Movement, Naming } from '../domain';
@@ -110,7 +110,7 @@ export interface MarkersAuthoring {
    */
   aliasError: { markerId: string; message: string } | null;
   /** Removes the marker. */
-  onDelete(marker: LabeledMarker): void;
+  onDelete(marker: LabeledMarker, options?: { fromKeyboard?: boolean }): void;
   /**
    * The caret entered one of a row's own fields (T64) — its time, or the name
    * beside its label (T69). That row holds the block — it becomes `blockRowId` —
@@ -322,13 +322,24 @@ export function MarkingsAddControls({
 }: MarkingsAddControlsProps) {
   return (
     <div className="markings-add-controls">
-      <button type="button" className="markings-add" onClick={onAddMarker} disabled={addDisabled}>
+      <button
+        type="button"
+        className="markings-add"
+        onClick={(event) => {
+          onAddMarker();
+          if (event.detail !== 0) event.currentTarget.blur();
+        }}
+        disabled={addDisabled}
+      >
         Add marker
       </button>
       <button
         type="button"
         className="markings-add-movement"
-        onClick={onAddMovement}
+        onClick={(event) => {
+          onAddMovement();
+          if (event.detail !== 0) event.currentTarget.blur();
+        }}
         disabled={addDisabled}
       >
         Add movement
@@ -371,7 +382,9 @@ function TrashGlyph() {
 interface DeleteControlProps {
   /** What this control destroys, in words — its accessible name, and its title. */
   label: string;
-  onDelete(): void;
+  onDelete(event: MouseEvent<HTMLButtonElement>): void;
+  /** Optional ref so a cancelled inline confirmation can return focus here. */
+  buttonRef?: RefObject<HTMLButtonElement | null>;
 }
 
 /**
@@ -387,9 +400,10 @@ interface DeleteControlProps {
  * still reads `Delete` — the glyph replaces the control that asks, not the one
  * that answers.
  */
-function DeleteControl({ label, onDelete }: DeleteControlProps) {
+function DeleteControl({ label, onDelete, buttonRef }: DeleteControlProps) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       className="markings-delete"
       aria-label={label}
@@ -479,6 +493,31 @@ function groupMarkers(
     (group ?? leading).markers.push(marker);
   }
   return leading.markers.length > 0 ? [leading, ...groups] : groups;
+}
+
+/**
+ * The position of `revealId` among the rendered headers and marker rows, or -1
+ * when absent. Passed as a dep to the reveal effect so a re-timed mark that
+ * keeps its id but jumps across the list is still scrolled into view (T132).
+ */
+function rowPosition(
+  groups: readonly MarkerGroup[],
+  hasMovements: boolean,
+  revealId: string | null,
+): number {
+  if (revealId === null) return -1;
+  let index = 0;
+  for (const group of groups) {
+    if (hasMovements) {
+      if (group.movement !== null && group.movement.id === revealId) return index;
+      index += 1;
+    }
+    for (const marker of group.markers) {
+      if (marker.id === revealId) return index;
+      index += 1;
+    }
+  }
+  return -1;
 }
 
 /**
@@ -670,22 +709,23 @@ export function MarkersPanel({
   // own controls, which nothing in this app sees as a jump. That row moves when
   // a caret takes or gives up the block as well, so taking the caret out of a
   // field hands the list back to the playhead through the same key.
+  const hasMovements = movements.length > 0;
+  const groups = groupMarkers(markers, movements);
   const revealId = blockId ?? passedId;
+  const revealIndex = rowPosition(groups, hasMovements, revealId);
   useLayoutEffect(() => {
     scheduleReveal();
     return () => {
       window.clearTimeout(pendingRevealRef.current);
       pendingRevealRef.current = undefined;
     };
-  }, [revealId, scheduleReveal]);
+  }, [revealId, revealIndex, scheduleReveal]);
 
   // An empty column paints nothing — unless it holds movements, which are the
   // column's content in their own right (T58): a recording with its boundaries
   // laid out and nothing marked inside them yet is a project being filled, not
   // an empty one.
   if (markers.length === 0 && movements.length === 0) return null;
-  const hasMovements = movements.length > 0;
-  const groups = groupMarkers(markers, movements);
 
   return (
     // The panel is one component on every surface that hosts a recording
@@ -737,6 +777,7 @@ export function MarkersPanel({
             hasMovements && (
               <li
                 key={movement ? `movement-${movement.id}` : 'before-first-movement'}
+                data-movement-id={movement?.id}
                 className="player-marker-movement"
               >
                 <MovementHeader
@@ -890,6 +931,19 @@ function MovementHeader({
    * answered or abandoned long before any record changes.
    */
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const confirmQuestionId = useId();
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
+  const trashButtonRef = useRef<HTMLButtonElement>(null);
+  const returnFocusToTrashRef = useRef(false);
+
+  useEffect(() => {
+    if (confirmingDelete) {
+      cancelButtonRef.current?.focus();
+    } else if (returnFocusToTrashRef.current) {
+      returnFocusToTrashRef.current = false;
+      trashButtonRef.current?.focus();
+    }
+  }, [confirmingDelete]);
 
   if (movement === null) {
     // The leading group's header names no movement, so it carries nothing a row
@@ -913,7 +967,10 @@ function MovementHeader({
       <button
         type="button"
         className="player-movement-header"
-        onClick={() => onSeek(movement)}
+        onClick={(event) => {
+          onSeek(movement);
+          if (event.detail !== 0) event.currentTarget.blur();
+        }}
         title={`Jump to ${movement.name}`}
       >
         <span className="player-movement-name">{movement.name}</span>
@@ -1023,6 +1080,7 @@ function MovementHeader({
         {!confirmingDelete && (
           <DeleteControl
             label={`Delete movement ${movement.name}`}
+            buttonRef={trashButtonRef}
             onDelete={() => setConfirmingDelete(true)}
           />
         )}
@@ -1042,12 +1100,25 @@ function MovementHeader({
         // actually holds, so the answer is informed: the marks stay, and the
         // labels they carry are not the labels they will keep. The control that
         // raised it gives way to it, as the workspace's Delete does.
-        <p className="markings-movement-confirm">
-          {movementDeleteQuestion(movement, markCount, fallsTo)}
+        <div
+          className="markings-movement-confirm"
+          role="group"
+          aria-labelledby={confirmQuestionId}
+        >
+          <span id={confirmQuestionId}>
+            {movementDeleteQuestion(movement, markCount, fallsTo)}
+          </span>
           {/* Cancel first, as the workspace's own delete question has it: a
               keyboard reaching into the question lands on the answer that keeps
               the movement, not on the one that does not. */}
-          <button type="button" onClick={() => setConfirmingDelete(false)}>
+          <button
+            ref={cancelButtonRef}
+            type="button"
+            onClick={() => {
+              returnFocusToTrashRef.current = true;
+              setConfirmingDelete(false);
+            }}
+          >
             Cancel
           </button>
           <button
@@ -1060,7 +1131,7 @@ function MovementHeader({
           >
             Delete
           </button>
-        </p>
+        </div>
       )}
     </>
   );
@@ -1267,7 +1338,10 @@ function NudgeDeck({ side, controls, onNudgeStart, onNudge }: NudgeDeckProps) {
           className="markings-nudge"
           onPointerDown={onNudgeStart}
           onMouseDown={onNudgeStart}
-          onClick={() => onNudge(control.delta)}
+          onClick={(event) => {
+            onNudge(control.delta);
+            if (event.detail !== 0) event.currentTarget.blur();
+          }}
         >
           {control.label}
         </button>
@@ -1488,6 +1562,7 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
 
   return (
     <li
+      data-marker-id={marker.id}
       className={classes === '' ? undefined : classes}
       aria-current={carrying ? 'true' : undefined}
       // The caret leaving the row's own fields is what hands the row back to
@@ -1649,7 +1724,11 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
           )}
           <DeleteControl
             label={`Delete marker ${identity}`}
-            onDelete={() => authoring.onDelete(marker)}
+            onDelete={(event) => {
+              const fromKeyboard = event.detail === 0;
+              if (!fromKeyboard) event.currentTarget.blur();
+              authoring.onDelete(marker, { fromKeyboard });
+            }}
           />
         </div>
       )}

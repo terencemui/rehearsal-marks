@@ -14,9 +14,10 @@
  * live in `read.ts`.
  */
 
-import { createClient } from '@supabase/supabase-js';
+import { createClient, isAuthRetryableFetchError } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { ProjectsError } from './errors';
+import { PROJECT_ROW_CHECK_CONSTRAINTS, ProjectsError } from './errors';
+import { PROJECT_NAME_MAX_LENGTH, RECORDING_TITLE_MAX_LENGTH } from './summary';
 import type { ProjectsApi } from './api';
 import { isUuid, parseProjectRow, summarizeProject } from './types';
 import type { ProjectRead, ProjectSummary, ProjectValues, ServerProject } from './types';
@@ -142,7 +143,7 @@ export function createSupabaseProjectsApi(
     async getProject(id): Promise<ProjectRead> {
       if (!isUuid(id)) return { kind: 'missing' };
       const { data: sessionData, error: sessionError } = await client.auth.getSession();
-      if (sessionError) throw postgrestErrorToProjectsError(sessionError, { operation: 'read' });
+      if (sessionError) throw sessionErrorToProjectsError(sessionError);
       const userId = sessionData.session?.user.id ?? null;
 
       if (userId === null) {
@@ -180,7 +181,7 @@ export function createSupabaseProjectsApi(
       return parseProjectRow(data);
     },
 
-    async saveProject(id, update) {
+    async saveProject(id, update, options) {
       await requireSession(client);
       // The update grant only: name, markers, movements, duration. Anything
       // the caller did not set stays absent, so a partial edit never resets
@@ -193,14 +194,22 @@ export function createSupabaseProjectsApi(
       // Return the row the server holds after the write — the review trigger
       // may have demoted a published edit to pending, and the caller surfaces
       // that (T52). The owner's own select grant covers the returned row.
-      const { data, error, status } = await client
-        .from('projects')
-        .update(row)
-        .eq('id', id)
-        .select()
-        .single();
+      let query = client.from('projects').update(row).eq('id', id);
+      if (options?.expectedVersion !== undefined) {
+        query = query.eq('updated_at', options.expectedVersion);
+      }
+      const { data, error, status } = await query.select();
       if (error) throw postgrestErrorToProjectsError(error, { status, operation: 'write' });
-      return parseProjectRow(data);
+      if (!Array.isArray(data) || data.length === 0) {
+        if (options?.expectedVersion !== undefined) {
+          throw new ProjectsError(
+            'This project was changed in another tab or device.',
+            'version-mismatch',
+          );
+        }
+        throw notFoundError();
+      }
+      return parseProjectRow(data[0]);
     },
 
     async setVisibility(id, visibility) {
@@ -259,11 +268,23 @@ function projectValuesToRow(values: ProjectValues): Record<string, unknown> {
  */
 async function requireSession(client: SupabaseClient): Promise<{ id: string }> {
   const { data, error } = await client.auth.getSession();
-  if (error) throw postgrestErrorToProjectsError(error, { operation: 'read' });
+  if (error) throw sessionErrorToProjectsError(error);
   if (data.session === null) {
     throw new ProjectsError('You need to sign in to do that.', 'not-signed-in');
   }
   return { id: data.session.user.id };
+}
+
+/**
+ * Why the stored session could not be used (T127). supabase-js reports a session
+ * the server will no longer renew — expired, revoked, signed out elsewhere — as
+ * an error, not as an absent one; only an unreachable server is worth a retry.
+ */
+function sessionErrorToProjectsError(error: unknown): ProjectsError {
+  if (isAuthRetryableFetchError(error)) {
+    return postgrestErrorToProjectsError(error, { operation: 'read' });
+  }
+  return new ProjectsError('Your session expired. Sign in again to do that.', 'not-signed-in');
 }
 
 export interface PostgrestErrorContext {
@@ -274,12 +295,43 @@ export interface PostgrestErrorContext {
 }
 
 /**
+ * Postgres check-constraint names on `public.projects` mapped to plain-language
+ * explanations. Includes both the T141 named constraints and the baseline
+ * blank-check names so the adapter works the same against databases with or
+ * without the T141 migration.
+ */
+const CHECK_CONSTRAINT_MESSAGES: ReadonlyArray<readonly [string, string]> = [
+  [
+    PROJECT_ROW_CHECK_CONSTRAINTS.nameLength,
+    `Project name must be at most ${PROJECT_NAME_MAX_LENGTH} characters.`,
+  ],
+  [PROJECT_ROW_CHECK_CONSTRAINTS.nameNonBlank, 'Project name must not be blank.'],
+  ['projects_name_check', 'Project name must not be blank.'],
+  [
+    PROJECT_ROW_CHECK_CONSTRAINTS.recordingTitleLength,
+    `Recording title must be at most ${RECORDING_TITLE_MAX_LENGTH} characters.`,
+  ],
+  [PROJECT_ROW_CHECK_CONSTRAINTS.recordingTitleNonBlank, 'Recording title must not be blank.'],
+  ['projects_recording_title_check', 'Recording title must not be blank.'],
+  [
+    PROJECT_ROW_CHECK_CONSTRAINTS.markersValid,
+    'Markers exceed the project size limit or contain an invalid entry.',
+  ],
+  [
+    PROJECT_ROW_CHECK_CONSTRAINTS.movementsValid,
+    'Movements exceed the project size limit or contain an invalid entry.',
+  ],
+];
+
+/**
  * A PostgREST rejection, translated into the app's own vocabulary. The
  * moderation-gate trigger's `BANNED` prefix (pinned by the migration contract
  * test) is the suspension; HTTP 401 or `PGRST301`–`PGRST303` is an expired or
- * invalid session; a missing row is the 404; timeouts and everything else —
- * network trouble, an RLS refusal, a constraint that should not have fired —
- * become `fetch-failed` with read- or write-specific wording.
+ * invalid session; a missing row is the 404; a Postgres check violation
+ * (`23514`) is an `invalid-project` refusal whose message explains what broke
+ * instead of blaming the connection; timeouts and everything else — network
+ * trouble, an RLS refusal, an unexpected 5xx — become `fetch-failed` with
+ * read- or write-specific wording.
  */
 export function postgrestErrorToProjectsError(
   error: unknown,
@@ -314,6 +366,17 @@ export function postgrestErrorToProjectsError(
   }
   if (code === 'PGRST116' || code === '404') {
     return notFoundError();
+  }
+  if (code === '23514') {
+    for (const [constraint, reason] of CHECK_CONSTRAINT_MESSAGES) {
+      if (message.includes(constraint)) {
+        return new ProjectsError(reason, 'invalid-project');
+      }
+    }
+    return new ProjectsError(
+      'This project could not be saved because its data is outside the allowed limits.',
+      'invalid-project',
+    );
   }
   if (message === `AbortError: ${TIMEOUT_MESSAGE}`) {
     return new ProjectsError(

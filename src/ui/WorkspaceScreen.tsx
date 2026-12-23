@@ -9,6 +9,7 @@ import type { ProjectsApi } from '../projects/api';
 import { markingsPath } from '../routes';
 import { createProjectFromYouTubeLink } from '../youtube';
 import { CreateProject } from './CreateProject';
+import { pageTitle, useDocumentTitle } from './documentTitle';
 import { ProjectsScreen } from './ProjectsScreen';
 
 type MutationOutcome = 'saved' | 'saved-review' | 'error' | 'notice' | 'skipped';
@@ -25,7 +26,10 @@ export interface MutationQueueState {
 function isDirectReasonError(error: unknown): error is ProjectsError {
   return (
     error instanceof ProjectsError &&
-    (error.code === 'banned' || error.code === 'not-signed-in' || error.code === 'not-found')
+    (error.code === 'banned' ||
+      error.code === 'not-signed-in' ||
+      error.code === 'not-found' ||
+      error.code === 'invalid-project')
   );
 }
 
@@ -110,6 +114,7 @@ export function WorkspaceScreen({
   creatingFromLink,
   onCreatingFromLink,
 }: WorkspaceScreenProps) {
+  useDocumentTitle(pageTitle('My Projects'));
   /** The workspace is the routed home page — navigation opens a project. */
   const navigate = useNavigate();
   /** The navbar's workspace-scoped search (T112) — the same `?q=` the gallery reads. */

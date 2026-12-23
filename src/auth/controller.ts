@@ -40,6 +40,9 @@ export interface AuthControllerOptions {
   signInFailed?: boolean;
 }
 
+/** Outcome of opening Google sign-in in a new tab without leaving the page (T127). */
+export type NewTabSignInResult = 'opened' | 'popup-blocked' | 'failed';
+
 export interface AuthController {
   /** The current snapshot — read at mount, so the first paint is already honest. */
   getState(): AuthState;
@@ -51,6 +54,12 @@ export interface AuthController {
    * a failure lands in state as anonymous + notice, never as a rejection.
    */
   signInWithGoogle(): Promise<void>;
+  /**
+   * Opens Google sign-in in a new tab without leaving the current page (T127).
+   * Resolves with `'opened'`, `'popup-blocked'`, or `'failed'` — never rejects
+   * and never falls back to a redirect.
+   */
+  signInWithGoogleInNewTab(): Promise<NewTabSignInResult>;
   /** Ends the session; a failure lands in state as a notice, never a rejection. */
   signOut(): Promise<void>;
   /**
@@ -77,6 +86,13 @@ export interface SupabaseAuth {
   };
   /** Starts the Google OAuth flow (the full-page redirect). */
   signInWithGoogle(): Promise<void>;
+  /**
+   * Opens the Google OAuth flow in a new tab without leaving the current page
+   * (T127). Must open the tab synchronously before any `await`; returns
+   * `'popup-blocked'` if the browser blocks the tab, never falling back to a
+   * redirect.
+   */
+  signInWithGoogleInNewTab(): Promise<NewTabSignInResult>;
   signOut(): Promise<void>;
   /** Deletes the signed-in account and, by cascade, its projects. */
   deleteAccount(): Promise<void>;
@@ -205,6 +221,13 @@ export function createAuthController(
             ? { ...state, notice: SIGN_IN_FAILED }
             : { kind: state.kind, notice: SIGN_IN_FAILED },
         );
+      }
+    },
+    signInWithGoogleInNewTab: async () => {
+      try {
+        return await backend.signInWithGoogleInNewTab();
+      } catch {
+        return 'failed';
       }
     },
     signOut: async () => {

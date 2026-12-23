@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { MemoryRouter } from 'react-router';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { LoadOptions } from './audio';
 import { ProjectsError } from './projects/errors';
 import { renderApp, VIDEO_ID, VIDEO_TITLE, YOUTUBE_CANONICAL } from './test/app-fixture';
@@ -533,6 +533,48 @@ describe('App Projects workspace', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Save failed.');
   });
 
+  it('shows the server refusal message instead of "Save failed." when a rename hits invalid-project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(
+      new ProjectsError('Project name must be at most 200 characters.', 'invalid-project'),
+    );
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    const row = screen.getByRole('listitem');
+    await user.click(within(row).getByRole('button', { name: /^More/ }));
+    await user.click(within(row).getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'New Name{enter}');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Project name must be at most 200 characters.',
+    );
+    expect(screen.queryByText('Save failed.')).not.toBeInTheDocument();
+  });
+
+  it('shows the server refusal message without asking to try again when create hits invalid-project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    vi.spyOn(api, 'createProject').mockRejectedValueOnce(
+      new ProjectsError('Recording title must be at most 500 characters.', 'invalid-project'),
+    );
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+
+    await user.click(screen.getByRole('button', { name: '+ New project' }));
+    await user.type(screen.getByLabelText(/paste a YouTube link/i), YOUTUBE_CANONICAL);
+    await user.click(screen.getByRole('button', { name: 'Create from link' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Recording title must be at most 500 characters.');
+    expect(alert).not.toHaveTextContent(/try again/i);
+  });
+
   it('navigates between the gallery and the workspace through the wordmark and the account menu', async () => {
     const user = userEvent.setup();
     const { auth } = renderApp();
@@ -972,7 +1014,6 @@ describe('App pages and the persistent navbar (T44)', () => {
     const { auth } = renderApp();
     await signIn(user, auth);
 
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
     expect(wordmark()).toBeInTheDocument();
     expect(accountTrigger()).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Gallery' })).not.toBeInTheDocument();
@@ -986,7 +1027,7 @@ describe('App pages and the persistent navbar (T44)', () => {
 
     await navigateTo('/privacy');
     expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(wordmark()).toBeInTheDocument();
 
     // The deletion warning is the paragraph this slice moved off "the header";
     // it keeps its promise and no longer names a location that will change.
@@ -997,7 +1038,7 @@ describe('App pages and the persistent navbar (T44)', () => {
 
     await navigateTo('/terms');
     expect(await screen.findByRole('heading', { name: 'Terms' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(wordmark()).toBeInTheDocument();
   });
 
   it('sends the retired Help URL to the gallery through the catch-all', async () => {
@@ -1046,7 +1087,7 @@ describe('The navbar wears the direction (T76)', () => {
     // same name the app announces itself by.
     const home = screen.getByRole('link', { name: 'Rehearsal Marks' });
     expect(home).toHaveAttribute('href', '/');
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Rehearsal Marks' })).not.toBeInTheDocument();
 
     // And it goes home from wherever the session is, as a link must.
     await user.click(home);
@@ -1452,7 +1493,7 @@ describe('The gallery search (T87)', () => {
 
     // A recording-title match keeps that recording's one card.
     await user.type(gallerySearch(), 'HONECK');
-    expect(await screen.findByText('1 recording found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 recording found for “HONECK”.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Daniel Harding/ })).not.toBeInTheDocument();
     expect(screen.queryByText('Honeck Tchaikovsky 5')).not.toBeInTheDocument();
@@ -1462,7 +1503,7 @@ describe('The gallery search (T87)', () => {
     // A project-name match still finds the recording, whose card names it.
     await user.clear(gallerySearch());
     await user.type(gallerySearch(), 'first read');
-    expect(await screen.findByText('2 recordings found.')).toBeInTheDocument();
+    expect(await screen.findByText('2 recordings found for “first read”.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Daniel Harding/ })).toBeInTheDocument();
     expect(screen.queryByText('First read')).not.toBeInTheDocument();
@@ -1501,7 +1542,7 @@ describe('The gallery search (T87)', () => {
     await user.keyboard('{Enter}');
     await waitFor(() => expect(currentPath()).toBe('/'));
     expect(currentSearch()).toBe('?q=first+read');
-    expect(await screen.findByText('2 recordings found.')).toBeInTheDocument();
+    expect(await screen.findByText('2 recordings found for “first read”.')).toBeInTheDocument();
     expect(gallerySearch()).toHaveValue('first read');
   });
 
@@ -1531,7 +1572,7 @@ describe('The gallery search (T87)', () => {
 
     await waitFor(() => expect(currentPath()).toBe('/'));
     expect(currentSearch()).toBe('?q=first+read');
-    expect(await screen.findByText('2 recordings found.')).toBeInTheDocument();
+    expect(await screen.findByText('2 recordings found for “first read”.')).toBeInTheDocument();
   });
 
   it('submits the trimmed draft in place on the gallery, so Back still leaves', async () => {
@@ -1580,9 +1621,11 @@ describe('The gallery search (T87)', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('closes the narrow search when its submit is pressed', async () => {
+  it('closes the narrow search when its submit is pressed, returns focus to the trigger, and names the query', async () => {
     const user = userEvent.setup();
-    renderApp({ initialEntry: '/' });
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
 
     const trigger = navButton('Open search');
     await user.click(trigger);
@@ -1592,6 +1635,42 @@ describe('The gallery search (T87)', () => {
     await user.click(navButton('Search'));
 
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '1 recording found for “bruckner”.',
+    );
+  });
+
+  it('closes the narrow search on Enter and returns focus to the trigger', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
+
+    const trigger = navButton('Open search');
+    await user.click(trigger);
+    await user.type(gallerySearch(), 'bruckner{Enter}');
+
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '1 recording found for “bruckner”.',
+    );
+  });
+
+  it('keeps focus in the search field when submitting on a wide navbar', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
+
+    const input = gallerySearch();
+    await user.type(input, 'bruckner{Enter}');
+
+    expect(input).toHaveFocus();
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '1 recording found for “bruckner”.',
+    );
   });
 
   it('closes the narrow search on a click outside the form', async () => {
@@ -1613,7 +1692,9 @@ describe('The gallery search (T87)', () => {
     renderApp({ api, initialEntry: '/?q=nothing like this' });
 
     // Zero is still a result count, and the live region announces it.
-    expect(await screen.findByRole('status')).toHaveTextContent('0 recordings found.');
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '0 recordings found for “nothing like this”.',
+    );
     expect(screen.queryByRole('link', { name: /Manfred Honeck/ })).not.toBeInTheDocument();
   });
 
@@ -1782,7 +1863,7 @@ describe('The workspace search override (T112)', () => {
 
     await user.type(workspaceSearch(), 'bruckner');
 
-    expect(await screen.findByText('1 project found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 project found for “bruckner”.')).toBeInTheDocument();
     expect(screen.getByText('Bruckner 7, first read')).toBeInTheDocument();
     expect(screen.queryByText('Honeck Tchaikovsky 5')).not.toBeInTheDocument();
     expect(currentSearch()).toBe('?q=bruckner');
@@ -1790,7 +1871,7 @@ describe('The workspace search override (T112)', () => {
     // A recording-title match keeps the card too, not only a name match.
     await user.clear(workspaceSearch());
     await user.type(workspaceSearch(), 'Harding');
-    expect(await screen.findByText('1 project found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 project found for “Harding”.')).toBeInTheDocument();
     expect(screen.getByText('Bruckner 7, first read')).toBeInTheDocument();
   });
 
@@ -1799,7 +1880,7 @@ describe('The workspace search override (T112)', () => {
     seedWorkspace(api);
     renderApp({ api, auth: mockAuth(owner), initialEntry: '/projects?q=bruckner' });
 
-    expect(await screen.findByText('1 project found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 project found for “bruckner”.')).toBeInTheDocument();
     expect(screen.getByText('Bruckner 7, first read')).toBeInTheDocument();
     expect(screen.queryByText('Honeck Tchaikovsky 5')).not.toBeInTheDocument();
     expect(workspaceSearch()).toHaveValue('bruckner');
@@ -1841,11 +1922,138 @@ describe('The workspace search override (T112)', () => {
   });
 });
 
+describe('Gallery scroll restoration (T135)', () => {
+  function stubWindowScroll() {
+    let scrollY = 0;
+    const originalScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      get: () => scrollY,
+    });
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation((...args: unknown[]) => {
+      const first = args[0];
+      scrollY =
+        typeof first === 'number'
+          ? ((args[1] as number | undefined) ?? 0)
+          : ((first as ScrollToOptions | undefined)?.top ?? 0);
+    });
+    onTestFinished(() => {
+      scrollTo.mockRestore();
+      if (originalScrollY) {
+        Object.defineProperty(window, 'scrollY', originalScrollY);
+      } else {
+        delete (window as { scrollY?: number }).scrollY;
+      }
+    });
+    return {
+      getY: () => scrollY,
+      setY: (y: number) => {
+        scrollY = y;
+      },
+      scrollTo,
+    };
+  }
+
+  function seedGallery(api: FakeProjectsApi) {
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'Honeck Tchaikovsky 5',
+        recordingTitle: 'Tschaikowsky: 5. Sinfonie — hr-Sinfonieorchester, Manfred Honeck',
+        videoId: 'aaa',
+        createdAt: 2_000,
+      }),
+    );
+    api.seed(
+      serverProject({
+        id: 'p2',
+        name: 'Bruckner 7',
+        recordingTitle: 'Bruckner: 7. Sinfonie — hr-Sinfonieorchester, Daniel Harding',
+        videoId: 'bbb',
+        createdAt: 1_000,
+      }),
+    );
+  }
+
+  it('starts a card page at the top and restores the gallery scroll position and query on Back and Forward', async () => {
+    const scroll = stubWindowScroll();
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    const { currentPath, currentSearch, go } = renderApp({ api, initialEntry: '/?q=sinfonie' });
+
+    const card = await screen.findByRole('link', { name: /Manfred Honeck/ });
+    scroll.setY(480);
+
+    await user.click(card);
+    await waitFor(() => expect(currentPath()).toBe('/gallery/p1'));
+    expect(scroll.getY()).toBe(0);
+
+    // Move down on the project page so Forward has its own offset to restore.
+    scroll.setY(120);
+
+    // Hold the background refresh open: Back must paint immediately and restore scrollY.
+    let resolveRefresh!: (rows: Awaited<ReturnType<FakeProjectsApi['listPublishedProjects']>>) => void;
+    const realList = api.listPublishedProjects;
+    api.listPublishedProjects = () =>
+      new Promise((resolve) => {
+        resolveRefresh = resolve;
+      });
+
+    await go(-1);
+    expect(currentPath()).toBe('/');
+    expect(currentSearch()).toBe('?q=sinfonie');
+    expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('2 recordings found for “sinfonie”.');
+    expect(scroll.getY()).toBe(480);
+
+    resolveRefresh(await realList());
+    await go(1);
+    expect(currentPath()).toBe('/gallery/p1');
+    expect(scroll.getY()).toBe(120);
+  });
+
+  it('starts the gallery at the top when followed via the wordmark link', async () => {
+    const scroll = stubWindowScroll();
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    const { currentPath } = renderApp({ api, initialEntry: '/gallery/p1' });
+
+    await screen.findByRole('heading', { name: 'Honeck Tchaikovsky 5' });
+    scroll.setY(300);
+
+    await user.click(wordmark());
+    await waitFor(() => expect(currentPath()).toBe('/'));
+    expect(scroll.getY()).toBe(0);
+  });
+
+  it('does not scroll the page while typing in the search field', async () => {
+    const scroll = stubWindowScroll();
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
+
+    await screen.findByRole('link', { name: /Manfred Honeck/ });
+    scroll.setY(420);
+    scroll.scrollTo.mockClear();
+
+    const search = within(screen.getByRole('navigation')).getByRole('searchbox', {
+      name: 'Search the gallery',
+    });
+    await user.type(search, 'honeck');
+
+    expect(scroll.scrollTo).not.toHaveBeenCalled();
+    expect(scroll.getY()).toBe(420);
+  });
+});
+
 describe('The gallery wears the player’s direction (T88, T90)', () => {
   it('sets the title, card titles, and prose in the serif', () => {
     // The gallery is the front door and where the search lives, so its content
     // takes the document's face as the player's does.
-    expect(galleryCss).toMatch(/\.gallery h2\s*\{[^}]*var\(--serif\)/);
+    expect(galleryCss).toMatch(/\.gallery h1\s*\{[^}]*var\(--serif\)/);
     expect(galleryCss).toMatch(/\.gallery-card-title\s*\{[^}]*var\(--serif\)/);
     expect(galleryCss).toMatch(/\.gallery-empty\s*\{[^}]*var\(--serif\)/);
     expect(galleryCss).toMatch(/\.gallery-error\s*\{[^}]*var\(--serif\)/);
@@ -1949,7 +2157,7 @@ describe('App route-as-session project page (T45)', () => {
     expect(await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeInTheDocument();
     // The player is shell chrome under the persistent navbar — the wordmark
     // and the signed-out account control frame it.
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(wordmark()).toBeInTheDocument();
     expect(navSignIn()).toBeInTheDocument();
     expect(container.querySelector('.player-ruler')).toBeInTheDocument();
     await waitForPlayerSettled();
@@ -2601,6 +2809,84 @@ describe('Sign-in restore, list loading, and OAuth error return (T123)', () => {
   });
 });
 
+describe('T137 — landing, legal, contributing copy and page type', () => {
+  it('links the landing page to the public gallery and drops the outdated copy', async () => {
+    renderApp({ initialEntry: '/projects' });
+
+    const welcome = await screen.findByRole('region', { name: 'Welcome' });
+    expect(welcome).not.toHaveTextContent(/on the way/i);
+    expect(welcome).not.toHaveTextContent(/link you're given/i);
+    expect(welcome).not.toHaveTextContent(/account.*(read|play)/i);
+    expect(within(welcome).getByRole('link', { name: /public gallery/i })).toHaveAttribute(
+      'href',
+      '/',
+    );
+  });
+
+  it('privacy policy discloses fonts, thumbnails, title lookup, player load, session storage, view counts, and trusted users', async () => {
+    renderApp({ initialEntry: '/privacy' });
+
+    const privacy = (await screen.findByRole('heading', { name: 'Privacy policy' })).closest(
+      'section',
+    )!;
+    expect(privacy).toHaveTextContent('Last updated: December 23, 2026');
+    expect(privacy).toHaveTextContent(/Google Fonts/i);
+    expect(privacy).toHaveTextContent(/thumbnails/i);
+    expect(privacy).toHaveTextContent(/i\.ytimg\.com/i);
+    expect(privacy).toHaveTextContent(/oEmbed/i);
+    expect(privacy).toHaveTextContent(/before you press Play/i);
+    expect(privacy).toHaveTextContent(/sign-in session.*browser storage/i);
+    expect(privacy).toHaveTextContent(/view count/i);
+    expect(privacy).toHaveTextContent(/no record of who opened it/i);
+    expect(privacy).toHaveTextContent(/trusted user/i);
+    expect(privacy).not.toHaveTextContent(/attributed to you/i);
+  });
+
+  it('terms mention trusted users and carry the updated date', async () => {
+    renderApp({ initialEntry: '/terms' });
+
+    const terms = (await screen.findByRole('heading', { name: 'Terms' })).closest('section')!;
+    expect(terms).toHaveTextContent('Last updated: December 23, 2026');
+    expect(terms).toHaveTextContent(/trusted user/i);
+    expect(terms).not.toHaveTextContent(/attributed to you/i);
+  });
+
+  it('CONTRIBUTING.md uses project vocabulary without retired terms', () => {
+    const contributing = readFileSync('CONTRIBUTING.md', 'utf8');
+    expect(contributing).not.toMatch(/label set/i);
+    expect(contributing).not.toMatch(/\bcommons\b/i);
+    expect(contributing).not.toMatch(/three per 7 days/i);
+    expect(contributing).toMatch(/public gallery/i);
+    expect(contributing).toMatch(/visibility/i);
+    expect(contributing).toMatch(/trusted user/i);
+  });
+
+  it('sets the shell sans face on body and removes raw teal, system-ui, and rounded borders from secondary surfaces', () => {
+    const appCss = readFileSync('src/ui/app.css', 'utf8');
+    expect(rulesOf(appCss)).toMatch(/body\s*\{[^}]*font-family:\s*var\(--sans\)/);
+
+    for (const path of [
+      'src/ui/landing.css',
+      'src/ui/legal.css',
+      'src/ui/createProject.css',
+      'src/ui/not-found.css',
+      'src/ui/public-project.css',
+    ]) {
+      const css = rulesOf(readFileSync(path, 'utf8'));
+      expect(css, path).not.toMatch(/system-ui/i);
+      expect(css, path).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
+      expect(
+        radiiDeclaredIn(css).filter((radius) => radius !== '0'),
+        path,
+      ).toEqual([]);
+    }
+
+    const createCss = rulesOf(readFileSync('src/ui/createProject.css', 'utf8'));
+    expect(createCss).toMatch(/button\[type='submit'\]/);
+    expect(createCss).toMatch(/button\[type='button'\]/);
+  });
+});
+
 describe('Workspace action queue, error reasons, and notice clearing (T128)', () => {
   const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
 
@@ -3206,6 +3492,394 @@ describe('Owner-only project pages and non-owner redirect (T124)', () => {
   });
 });
 
+describe('Per-page titles, heading hierarchy, and navigation focus (T136)', () => {
+  const OWNER = { id: 'owner-1', name: 'Clara', email: 'clara@example.com' };
+  const OTHER = { id: 'other-1', name: 'Other', email: 'other@example.com' };
+  const PROJECT_A_ID = '550e8400-e29b-41d4-a716-446655440001';
+  const PROJECT_B_ID = '550e8400-e29b-41d4-a716-446655440002';
+  const MISSING_ID = '550e8400-e29b-41d4-a716-446655440099';
+
+  afterEach(() => {
+    document.title = 'Rehearsal Marks';
+  });
+
+  function singleH1(): HTMLElement {
+    const headings = screen.getAllByRole('heading', { level: 1 });
+    expect(headings).toHaveLength(1);
+    return headings[0];
+  }
+
+  function seedProjectPair(api: FakeProjectsApi) {
+    api.seed(
+      serverProject({
+        id: PROJECT_A_ID,
+        name: 'Alpha Symphony',
+        recordingTitle: 'Alpha Recording',
+        videoId: 'aaaaaaaaaaa',
+        visibility: 'public',
+        publicationStatus: 'published',
+        createdAt: 2_000,
+      }),
+      OWNER.id,
+    );
+    api.seed(
+      serverProject({
+        id: PROJECT_B_ID,
+        name: 'Beta Quartet',
+        recordingTitle: 'Beta Recording',
+        videoId: 'bbbbbbbbbbb',
+        visibility: 'public',
+        publicationStatus: 'published',
+        createdAt: 1_000,
+      }),
+      OWNER.id,
+    );
+  }
+
+  it('sets the expected title and exactly one h1 on every route, including after Back', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { go, navigateTo } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OWNER),
+      initialEntry: '/',
+    });
+
+    // Gallery
+    expect(await screen.findByRole('heading', { level: 1, name: 'Gallery' })).toBeInTheDocument();
+    expect(document.title).toBe('Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Gallery');
+    expect(screen.queryByRole('heading', { name: 'Rehearsal Marks' })).not.toBeInTheDocument();
+
+    // Privacy
+    await navigateTo('/privacy');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Privacy policy' })).toBeInTheDocument();
+    expect(document.title).toBe('Privacy policy · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Privacy policy');
+
+    // Back to Gallery restores the gallery title
+    await go(-1);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Gallery' })).toBeInTheDocument();
+    expect(document.title).toBe('Rehearsal Marks');
+
+    // Terms
+    await navigateTo('/terms');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Terms' })).toBeInTheDocument();
+    expect(document.title).toBe('Terms · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Terms');
+
+    // My Projects (via account menu link)
+    await user.click(accountTrigger(OWNER.name));
+    await user.click(screen.getByRole('link', { name: 'My projects' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'My Projects' })).toBeInTheDocument();
+    expect(document.title).toBe('My Projects · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('My Projects');
+
+    // Practice page
+    await navigateTo(`/projects/${PROJECT_A_ID}`);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Alpha Symphony · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Alpha Symphony');
+
+    // Markings page
+    await navigateTo(`/projects/${PROJECT_A_ID}/markings`);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Markings: Alpha Symphony · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Alpha Symphony');
+
+    // Back to practice page restores its title
+    await go(-1);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Alpha Symphony · Rehearsal Marks');
+
+    // Public view
+    await navigateTo(`/gallery/${PROJECT_B_ID}`);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Beta Quartet' })).toBeInTheDocument();
+    expect(document.title).toBe('Beta Quartet · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Beta Quartet');
+
+    // Not found on owner URL
+    await navigateTo(`/projects/${MISSING_ID}`);
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Not found · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('This project could not be found');
+
+    // Not found on public URL
+    await navigateTo(`/gallery/${MISSING_ID}`);
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Not found · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('This project could not be found');
+  });
+
+  it('titles the signed-out /projects landing as Sign in and resets to the site name while auth restores', async () => {
+    const auth = mockAuth(null, { holdRestore: true });
+    const { navigateTo } = renderApp({ auth, initialEntry: '/privacy' });
+    expect(await screen.findByRole('heading', { level: 1, name: 'Privacy policy' })).toBeInTheDocument();
+    expect(document.title).toBe('Privacy policy · Rehearsal Marks');
+
+    await navigateTo('/projects');
+    expect(document.title).toBe('Rehearsal Marks');
+
+    act(() => auth.backend.resolveRestore(null));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /Mark your rehearsal/ }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Sign in · Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent(/Mark your rehearsal/);
+  });
+
+  it('keeps one h1 on the public view error card with the plain site title', async () => {
+    const api = fakeProjectsApi();
+    api.failNext('getPublicProject');
+    renderApp({ api, initialEntry: `/gallery/${PROJECT_A_ID}` });
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Couldn’t open that project' }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Rehearsal Marks');
+    expect(singleH1()).toHaveTextContent('Couldn’t open that project');
+  });
+
+  it('never shows project A’s title while project B is loading on /projects/:id', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OWNER),
+      initialEntry: `/projects/${PROJECT_A_ID}`,
+    });
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Alpha Symphony · Rehearsal Marks');
+
+    const realGetProject = api.getProject;
+    type GetProjectResult = Awaited<ReturnType<FakeProjectsApi['getProject']>>;
+    let resolveB!: (result: GetProjectResult) => void;
+    api.getProject = vi.fn((id: string) =>
+      id === PROJECT_B_ID
+        ? new Promise<GetProjectResult>((resolve) => {
+            resolveB = resolve;
+          })
+        : realGetProject(id),
+    );
+
+    await navigateTo(`/projects/${PROJECT_B_ID}`);
+    expect(currentPath()).toBe(`/projects/${PROJECT_B_ID}`);
+    expect(document.title).toBe('Rehearsal Marks');
+
+    resolveB({ kind: 'owned', project: api.get(PROJECT_B_ID)! });
+    expect(await screen.findByRole('heading', { level: 1, name: 'Beta Quartet' })).toBeInTheDocument();
+    expect(document.title).toBe('Beta Quartet · Rehearsal Marks');
+  });
+
+  it('never shows project A’s title or a stale Not found while project B is loading on /gallery/:id', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: `/gallery/${PROJECT_A_ID}`,
+    });
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' })).toBeInTheDocument();
+    expect(document.title).toBe('Alpha Symphony · Rehearsal Marks');
+
+    const realGetPublic = api.getPublicProject;
+    type PublicProjectResult = Awaited<ReturnType<FakeProjectsApi['getPublicProject']>>;
+    let resolveB!: (project: PublicProjectResult) => void;
+    api.getPublicProject = vi.fn((id: string) =>
+      id === PROJECT_B_ID
+        ? new Promise<PublicProjectResult>((resolve) => {
+            resolveB = resolve;
+          })
+        : realGetPublic(id),
+    );
+
+    await navigateTo(`/gallery/${PROJECT_B_ID}`);
+    expect(currentPath()).toBe(`/gallery/${PROJECT_B_ID}`);
+    expect(document.title).toBe('Rehearsal Marks');
+
+    resolveB(await realGetPublic(PROJECT_B_ID));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Beta Quartet' })).toBeInTheDocument();
+    expect(document.title).toBe('Beta Quartet · Rehearsal Marks');
+
+    // Also verify missing A -> loading B never flashes "Not found".
+    await navigateTo(`/gallery/${MISSING_ID}`);
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'This project could not be found' }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Not found · Rehearsal Marks');
+
+    await navigateTo(`/gallery/${PROJECT_B_ID}`);
+    expect(currentPath()).toBe(`/gallery/${PROJECT_B_ID}`);
+    expect(document.title).toBe('Rehearsal Marks');
+
+    resolveB(await realGetPublic(PROJECT_B_ID));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Beta Quartet' })).toBeInTheDocument();
+    expect(document.title).toBe('Beta Quartet · Rehearsal Marks');
+  });
+
+  it('does not move focus on first load, moves focus to the new page’s h1 on link navigation, and keeps Space working', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const togglePlay = vi.fn();
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 120 })),
+      togglePlay,
+    });
+    const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus');
+
+    try {
+      renderApp({ api, controller, initialEntry: '/' });
+
+      const galleryHeading = await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+      expect(galleryHeading).toHaveAttribute('tabindex', '-1');
+      expect(document.activeElement).toBe(document.body);
+
+      // Following a gallery card link moves focus to the project's h1 once loaded.
+      const card = await screen.findByRole('link', { name: /Alpha Recording/ });
+      await user.click(card);
+      const projectHeading = await screen.findByRole('heading', {
+        level: 1,
+        name: 'Alpha Symphony',
+      });
+      await waitFor(() => expect(document.activeElement).toBe(projectHeading));
+      expect(projectHeading).toHaveAttribute('tabindex', '-1');
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+
+      // Space plays right after opening a project with focus on the heading.
+      await waitForPlayerSettled();
+      await user.keyboard(' ');
+      expect(togglePlay).toHaveBeenCalledTimes(1);
+
+      // Clicking the wordmark returns focus to the gallery h1.
+      await user.click(wordmark());
+      const galleryHeadingAfter = await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+      await waitFor(() => expect(document.activeElement).toBe(galleryHeadingAfter));
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
+
+  it('keeps focus in the search field when typing in gallery search and workspace search', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    const { navigateTo } = renderApp({ api, auth: mockAuth(OWNER), initialEntry: '/' });
+
+    await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+    const galleryInput = within(screen.getByRole('navigation')).getByRole('searchbox', {
+      name: 'Search the gallery',
+    });
+    await user.type(galleryInput, 'alpha');
+    expect(galleryInput).toHaveFocus();
+
+    await navigateTo('/projects');
+    await screen.findByRole('heading', { level: 1, name: 'My Projects' });
+    const workspaceInput = within(screen.getByRole('navigation')).getByRole('searchbox', {
+      name: 'Search your projects',
+    });
+    await user.type(workspaceInput, 'beta');
+    expect(workspaceInput).toHaveFocus();
+  });
+
+  it('does not move focus when a redirect replaces the address', async () => {
+    const api = fakeProjectsApi(OTHER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { currentPath } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OTHER),
+      initialEntry: `/projects/${PROJECT_A_ID}`,
+    });
+
+    await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' });
+    expect(currentPath()).toBe(`/gallery/${PROJECT_A_ID}`);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('does not move focus after a PUSH that immediately redirects via replace', async () => {
+    const api = fakeProjectsApi(OTHER.id);
+    seedProjectPair(api);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 120 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OTHER),
+      initialEntry: '/',
+    });
+
+    await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+    await navigateTo(`/projects/${PROJECT_A_ID}`);
+    const heading = await screen.findByRole('heading', { level: 1, name: 'Alpha Symphony' });
+    expect(currentPath()).toBe(`/gallery/${PROJECT_A_ID}`);
+    expect(document.activeElement).not.toBe(heading);
+  });
+
+  it('moves focus to the target h1 when following NotFoundPage’s Back to Gallery link', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    renderApp({ api, initialEntry: `/gallery/${MISSING_ID}` });
+
+    await screen.findByRole('heading', { level: 1, name: 'This project could not be found' });
+    await user.click(screen.getByRole('link', { name: 'Back to Gallery' }));
+
+    const galleryHeading = await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+    await waitFor(() => expect(document.activeElement).toBe(galleryHeading));
+  });
+
+  it('leaves focus alone if something on the new page has already taken focus while loading', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    seedProjectPair(api);
+    type PublishedList = Awaited<ReturnType<FakeProjectsApi['listPublishedProjects']>>;
+    let resolveList!: (rows: PublishedList) => void;
+    api.listPublishedProjects = vi.fn(
+      () =>
+        new Promise<PublishedList>((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+
+    renderApp({ api, initialEntry: '/privacy' });
+    await screen.findByRole('heading', { level: 1, name: 'Privacy policy' });
+
+    await user.click(wordmark());
+    // While the gallery loads, the user clicks into the navbar search box.
+    const search = within(screen.getByRole('navigation')).getByRole('searchbox', {
+      name: 'Search the gallery',
+    });
+    await user.click(search);
+    expect(search).toHaveFocus();
+
+    resolveList([]);
+    await screen.findByRole('heading', { level: 1, name: 'Gallery' });
+    expect(search).toHaveFocus();
+  });
+
+  it('suppresses the focus outline on script-focused headings and preserves heading sizes', () => {
+    const landingCss = readFileSync('src/ui/landing.css', 'utf8');
+    const legalCss = readFileSync('src/ui/legal.css', 'utf8');
+
+    expect(appCss).toMatch(/\.app-page h1\[tabindex='-1'\]:focus\s*\{[^}]*outline:\s*none/);
+    expect(landingCss).toMatch(/\.landing h1\s*\{[^}]*font-size:\s*1\.5em/);
+    expect(legalCss).toMatch(/\.legal h1\s*\{[^}]*font-size:\s*1\.5em/);
+    expect(legalCss).toMatch(/\.legal h2\s*\{[^}]*font-size:\s*1\.17em/);
+  });
+});
+
 describe('Leaving the Markings page reports a failed save and refreshes My Projects (T125)', () => {
   const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
 
@@ -3629,5 +4303,44 @@ describe('Leaving the Markings page reports a failed save and refreshes My Proje
     await navigateTo('/privacy');
     await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
     expect(api.listMyProjects).not.toHaveBeenCalled();
+  });
+});
+
+describe('signing out from owner-only vs public routes (T127)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+
+  it('goes to /projects after signing out from the project page', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(serverProject({ id: 'p1', name: 'Brahms Op. 118 No. 2' }), OWNER.id);
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1',
+    });
+    await waitForPlayerSettled();
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(await screen.findByRole('heading', { name: /Mark your rehearsal/ })).toBeInTheDocument();
+  });
+
+  it('keeps the user on the gallery after signing out from /', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    const auth = mockAuth(OWNER);
+    const { currentPath } = renderApp({ api, auth, initialEntry: '/' });
+
+    await screen.findByRole('button', { name: OWNER.name });
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() => expect(navSignIn()).toBeInTheDocument());
+    expect(currentPath()).toBe('/');
   });
 });

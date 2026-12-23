@@ -3,7 +3,12 @@ import type { ReactNode } from 'react';
 import { filterProjects, NAMINGS } from '../projects';
 import type { Naming } from '../projects';
 import type { ProjectSummary, ProjectVisibility, PublicationStatus } from '../projects/types';
-import { countLabel, formatUpdatedAt, validateProjectName } from '../projects/summary';
+import {
+  countLabel,
+  formatUpdatedAt,
+  PROJECT_NAME_MAX_LENGTH,
+  validateProjectName,
+} from '../projects/summary';
 import { formatRulerTime } from '../playback/ruler';
 import type { SaveStatus } from '../projects/autosave';
 import { STATUS_TEXT } from './status';
@@ -19,7 +24,7 @@ const PUBLIC_STATUS: Record<PublicationStatus, { text: string; title: string }> 
   },
   published: {
     text: 'Published',
-    title: 'Public — anyone who is given the project can read it',
+    title: 'Public — listed on the public gallery for anyone to read and play',
   },
   rejected: {
     text: 'Rejected',
@@ -146,6 +151,9 @@ export function ProjectsScreen({
   onSetNaming,
 }: ProjectsScreenProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [renameError, setRenameError] = useState<{ projectId: string; message: string } | null>(
+    null,
+  );
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   /** Which card's "More" disclosure is open — at most one at a time (T111). */
   const [moreOpenId, setMoreOpenId] = useState<string | null>(null);
@@ -158,6 +166,7 @@ export function ProjectsScreen({
   const headingRef = useRef<HTMLHeadingElement>(null);
   const openActionsRef = useRef<HTMLDivElement>(null);
   const moreButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const renameButtonRef = useRef<HTMLButtonElement>(null);
   const deleteButtonRef = useRef<HTMLButtonElement>(null);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
@@ -174,6 +183,7 @@ export function ProjectsScreen({
   } | null>(null);
   const cardRefs = useRef(new Map<string, HTMLLIElement>());
   const idPrefix = useId();
+  const trimmedQuery = query.trim();
   const matching = useMemo(
     () => (projects === null ? [] : filterProjects(projects, query)),
     [projects, query],
@@ -187,6 +197,10 @@ export function ProjectsScreen({
     const openId = moreOpenId;
     function onPointerDown(event: PointerEvent) {
       if (openActionsRef.current?.contains(event.target as Node)) return;
+      // Closing the menu removes a rename field before the browser's own blur,
+      // and React drops the blur of a node it is removing — so blur it here,
+      // or the typed name is lost.
+      renameInputRef.current?.blur();
       setMoreOpenId(null);
       setEditingId(null);
       setConfirmingId(null);
@@ -263,6 +277,7 @@ export function ProjectsScreen({
   function beginRename(id: string): void {
     renameEditRef.current = { committed: false, cancelled: false };
     setConfirmingId(null);
+    setRenameError(null);
     setEditingId(id);
   }
 
@@ -276,6 +291,7 @@ export function ProjectsScreen({
   function toggleMore(id: string): void {
     setMoreOpenId((current) => (current === id ? null : id));
     setEditingId(null);
+    setRenameError(null);
     setConfirmingId(null);
   }
 
@@ -291,7 +307,12 @@ export function ProjectsScreen({
     if (edit.committed) return; // Enter's commit followed by blur-on-unmount
     edit.committed = true;
     const validation = validateProjectName(raw, project.name);
-    if (validation.ok) onRename(project.id, validation.name);
+    if (validation.ok) {
+      setRenameError(null);
+      onRename(project.id, validation.name);
+    } else if (validation.message !== undefined) {
+      setRenameError({ projectId: project.id, message: validation.message });
+    }
     if (returnFocus) pendingFocusRef.current = { kind: 'rename', id: project.id };
     setEditingId(null);
     renameEditRef.current = null;
@@ -300,9 +321,7 @@ export function ProjectsScreen({
   return (
     <section aria-label="Projects" className="workspace">
       <div className="workspace-header">
-        <h2 ref={headingRef} tabIndex={-1}>
-          My Projects
-        </h2>
+        <h1 ref={headingRef} tabIndex={-1}>My Projects</h1>
         {createControl}
       </div>
       {/* The plain "Saved" state is dropped (T114 follow-up) — it only ever
@@ -334,9 +353,9 @@ export function ProjectsScreen({
               "empty server" vs "query matches nothing" split: it only
               appears once a query is present, since the owner already has
               at least one project in this branch. */}
-          {query.trim() !== '' && (
+          {trimmedQuery !== '' && (
             <p className="workspace-search-status" role="status">
-              {countLabel(matching.length, 'project')} found.
+              {countLabel(matching.length, 'project')} found for “{trimmedQuery}”.
             </p>
           )}
           <ol className="gallery-grid">
@@ -438,8 +457,10 @@ export function ProjectsScreen({
                       </button>
                       {editingId === project.id ? (
                         <input
+                          ref={renameInputRef}
                           className="workspace-rename-input"
                           aria-label="Project name"
+                          maxLength={PROJECT_NAME_MAX_LENGTH}
                           defaultValue={project.name}
                           disabled={busy}
                           autoFocus
@@ -471,6 +492,11 @@ export function ProjectsScreen({
                         >
                           Rename
                         </button>
+                      )}
+                      {renameError !== null && renameError.projectId === project.id && (
+                        <p role="alert" className="workspace-rename-error">
+                          {renameError.message}
+                        </p>
                       )}
                       <button
                         type="button"
@@ -554,6 +580,7 @@ export function ProjectsScreen({
                           disabled={busy}
                           onClick={() => {
                             setEditingId(null);
+                            setRenameError(null);
                             pendingFocusRef.current = { kind: 'confirm-cancel', id: project.id };
                             setConfirmingId(project.id);
                           }}

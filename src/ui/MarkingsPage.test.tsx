@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createAudioController, YouTubePlaybackError } from '../audio';
 import type { LoadOptions } from '../audio';
 import { canonicalYouTubeUrl } from '../domain';
+import { ProjectsError } from '../projects/errors';
 import type { ServerProject } from '../projects/types';
 import { renderApp } from '../test/app-fixture';
 import { mockAuth } from '../test/auth-fixture';
@@ -374,7 +375,7 @@ describe('the markings page opens on a project and plays it (T55)', () => {
       await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' }),
     ).toBeInTheDocument();
     // The page is shell chrome: the persistent navbar frames it.
-    expect(screen.getByRole('heading', { name: 'Rehearsal Marks' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Rehearsal Marks' })).toBeInTheDocument();
     expect(container.querySelector('.player-ruler')).toBeInTheDocument();
 
     await waitForPlayerSettled();
@@ -1116,13 +1117,10 @@ describe('a mark can be corrected: nudge and typed time (T57)', () => {
     await user.click(markerRows(container)[0]);
     await user.click(nudgeControl('+0.1s'));
 
-    // The button has the focus, and still does not hold the block: a button
-    // held down is not a row being given a time. Only the caret in the time
-    // field pins — a pin armed by any interaction would arm here in Chrome and
-    // not in Safari, which does not focus a button on click, and it has nothing
-    // to buy now that a nudge takes the playhead with it. So the playhead
-    // moving on takes the block with it, as it always would.
-    expect(document.activeElement).toBe(nudgeControl('+0.1s'));
+    // A pointer click on a nudge gives focus up so Space stays play/pause
+    // (T132), and never holds the block: only the caret in a row field pins.
+    // The playhead moving on takes the block with it, as it always would.
+    expect(document.activeElement).not.toBe(nudgeControl('+0.1s'));
     act(() => controller.emitPlayback({ currentTime: 25 }));
     expect(within(correctingRow(container)!).getByText('B')).toBeInTheDocument();
   });
@@ -3660,6 +3658,63 @@ describe('leaving with unsaved changes (T60)', () => {
     expect(currentPath()).toBe('/privacy');
   });
 
+  it('shows the server refusal message without offering Retry when a save breaks row limits', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }));
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(
+      new ProjectsError(
+        'Markers exceed the project size limit or contain an invalid entry.',
+        'invalid-project',
+      ),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(
+      'Markers exceed the project size limit or contain an invalid entry.',
+    );
+    expect(alert).not.toHaveTextContent(/check your connection/i);
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('disables Save changes after an invalid-project refusal in manual mode until another edit', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'public', publicationStatus: 'published', markers: [marker('m1', 10)] }));
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(
+      new ProjectsError(
+        'Markers exceed the project size limit or contain an invalid entry.',
+        'invalid-project',
+      ),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(
+      'Markers exceed the project size limit or contain an invalid entry.',
+    );
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+  });
+
   it('discards a failed save when the owner says so — the teardown does not write it (T83)', async () => {
     const user = userEvent.setup();
     const api = fakeProjectsApi();
@@ -5112,5 +5167,1438 @@ describe('a correction made while the recording plays is applied or explained (T
 
     await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('MarkingsPage — partial saves and cross-tab conflicts (T126)', () => {
+  it('preserves a rename made in My Projects when an already-open Markings page edits a marker, with no conflict', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Another tab renames the project in My Projects (unconditional write).
+    await api.saveProject('p1', { name: 'Brahms — Renamed in Workspace' });
+
+    // Edit a marker on the already-open Markings page.
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(api.get('p1')?.name).toBe('Brahms — Renamed in Workspace');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+  });
+
+  it('causes no conflict when a maintainer changes publication status during an edit', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'pending',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Maintainer publishes the project while the owner is editing it.
+    api.moderate('p1', 'published');
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows the conflict alert when another tab edited markers, keeps further edits local, and arms both leave guards', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 45),
+    });
+    const { container, currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    // Tab 1 adds a marker and saves.
+    const tab1Markers = [marker('m1', 10), marker('m2', 20), marker('tab1', 80, ['Other tab'])];
+    await api.saveProject('p1', { markers: tab1Markers });
+
+    // Tab 2 (this page) deletes marker A; autosave hits the conflict.
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('This project was changed in another tab or device.');
+    expect(within(alert).getByRole('button', { name: 'Load that version' })).toBeInTheDocument();
+    expect(within(alert).getByRole('button', { name: 'Keep this version' })).toBeInTheDocument();
+    // Server still holds tab 1's work.
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+
+    const callsAtConflict = vi.mocked(api.saveProject).mock.calls.length;
+
+    // Further edits stay on the page and trigger no write.
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    expect(markerRows(container)).toHaveLength(2);
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsAtConflict);
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+
+    // Both leave guards are armed.
+    expect(closeTheTab()).toBe(true);
+    await navigateTo('/privacy');
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Stay' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'This project was changed in another tab or device.',
+    );
+  });
+
+  it('Load that version drops local edits, shows the server’s markings with a clean status, and disarms both leave guards', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    const tab1Markers = [
+      marker('m1', 10, ['Server A']),
+      marker('m2', 20),
+      marker('tab1', 80, ['Server C']),
+    ];
+    await api.saveProject('p1', { name: 'Renamed elsewhere', markers: tab1Markers });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+
+    await user.click(screen.getByRole('button', { name: 'Load that version' }));
+
+    await waitFor(() => expect(markerRows(container)).toHaveLength(3));
+    expect(screen.getByText('Server A')).toBeInTheDocument();
+    expect(document.title).toBe('Markings: Renamed elsewhere · Rehearsal Marks');
+    expect(screen.getByText('Server C')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+    expect(closeTheTab()).toBe(false);
+
+    // Navigating away no longer prompts.
+    await navigateTo('/privacy');
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/privacy');
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+  });
+
+  it('Keep this version writes only this page’s changed fields (preserving a concurrent rename) and disarms both leave guards', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await api.saveProject('p1', {
+      name: 'Renamed Elsewhere',
+      markers: [marker('m1', 10), marker('m2', 20), marker('tab1', 80)],
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Keep this version' });
+
+    await user.click(screen.getByRole('button', { name: 'Keep this version' }));
+
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(api.get('p1')?.name).toBe('Renamed Elsewhere');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+    expect(closeTheTab()).toBe(false);
+
+    await navigateTo('/privacy');
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/privacy');
+  });
+
+  it('in manual mode, pressing Save hits the same conflict alert, disables Save until resolved, and resolves via Load or Keep', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'published',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    const tab1Markers = [marker('m1', 10), marker('m2', 20), marker('tab1', 80)];
+    await api.saveProject('p1', { markers: tab1Markers });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('This project was changed in another tab or device.');
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(closeTheTab()).toBe(true);
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+
+    await user.click(within(alert).getByRole('button', { name: 'Keep this version' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(closeTheTab()).toBe(false);
+  });
+
+  it('commits an active field draft on Keep this version and drops one on Load that version', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // First conflict: type a draft alias while in conflict and click Keep this version.
+    await api.saveProject('p1', {
+      markers: [marker('m1', 10), marker('m2', 20), marker('tab1', 80)],
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Keep this version' });
+
+    await user.click(markerRows(container)[0]);
+    await user.type(aliasField(container), 'Coda');
+    await user.click(screen.getByRole('button', { name: 'Keep this version' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20, ['Coda'])]));
+
+    // Second conflict: type a draft alias while in conflict and click Load that version.
+    const serverAfter = [marker('m2', 20, ['From Server'])];
+    await api.saveProject('p1', { markers: serverAfter });
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+    await user.click(markerRows(container)[0]);
+    await user.type(aliasField(container), 'Dropped Draft');
+    await user.click(screen.getByRole('button', { name: 'Load that version' }));
+
+    await waitFor(() => expect(markerRows(container)).toHaveLength(1));
+    expect(aliasField(container)).toHaveValue('From Server');
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+    expect(closeTheTab()).toBe(false);
+  });
+
+  it('discarding from the leave prompt while in conflict leaves without writing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    const tab1Markers = [marker('m1', 10), marker('m2', 20), marker('tab1', 80)];
+    await api.saveProject('p1', { markers: tab1Markers });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+
+    const callsBeforeLeave = vi.mocked(api.saveProject).mock.calls.length;
+    await navigateTo('/privacy');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+
+    expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/privacy');
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsBeforeLeave);
+    expect(api.get('p1')?.markers).toEqual(tab1Markers);
+  });
+});
+
+describe('MarkingsPage — signing out and session loss (T127)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+  const OTHER = { id: 'u2', name: 'Ben Violist', email: 'ben@example.com' };
+
+  async function openAccountMenu(user: ReturnType<typeof userEvent.setup>, name = OWNER.name) {
+    await user.click(await screen.findByRole('button', { name }));
+  }
+
+  it('prompts before signing out with unsaved manual work; Stay keeps session and edits; Discard signs out, goes to /projects, and writes nothing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'published',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(markerRows(container)).toHaveLength(1);
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveTextContent(/signing out/i);
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+
+    // Stay keeps the session and edits intact.
+    await user.click(within(dialog).getByRole('button', { name: 'Stay' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(markerRows(container)).toHaveLength(1);
+    expect(screen.getByRole('button', { name: OWNER.name })).toBeInTheDocument();
+
+    // Discard drops the work, signs out, goes to /projects, and writes nothing.
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    await user.click(screen.getByRole('button', { name: /discard/i }));
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(await screen.findByRole('heading', { name: /Mark your rehearsal/ })).toBeInTheDocument();
+    expect(auth.backend.signOut).toHaveBeenCalledOnce();
+    await pastDebounce();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(api.get('p1')?.markers).toEqual([marker('m1', 10), marker('m2', 20)]);
+  });
+
+  it('settles a pending debounced save before signing out in autosave mode, then goes to /projects', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    // Delete within the debounce window, then sign out immediately.
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(api.saveProject).not.toHaveBeenCalled();
+
+    const order: string[] = [];
+    const origSave = api.saveProject;
+    vi.mocked(api.saveProject).mockImplementationOnce(async (...args) => {
+      const saved = await origSave(...args);
+      order.push('saved');
+      return saved;
+    });
+    const origSignOut = auth.backend.signOut;
+    vi.mocked(auth.backend.signOut).mockImplementationOnce(async () => {
+      order.push('signOut');
+      return origSignOut();
+    });
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(order).toEqual(['saved', 'signOut']);
+    expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]);
+  });
+
+  it('waits for an in-flight autosave before signing out', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    let releaseSave!: () => void;
+    const origSave = api.saveProject;
+    vi.mocked(api.saveProject).mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+      return origSave(...args);
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+
+    await act(async () => {
+      releaseSave();
+    });
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(auth.backend.signOut).toHaveBeenCalledOnce();
+    expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]);
+  });
+
+  it('opens the sign-out prompt instead of signing out when settling an autosave fails', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }), OWNER.id);
+    api.failNext('saveProject');
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent(/signing out/i);
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(screen.getByRole('alert')).toHaveTextContent('Save failed.');
+  });
+
+  it('prompts before signing out with an open conflict; Stay keeps both conflict choices; Discard signs out without writing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    const otherTabMarkers = [marker('m1', 10), marker('m2', 20), marker('other', 80)];
+    await api.saveProject('p1', { markers: otherTabMarkers });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+    const callsAtConflict = vi.mocked(api.saveProject).mock.calls.length;
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveTextContent(/signing out/i);
+    await user.click(within(dialog).getByRole('button', { name: 'Stay' }));
+    expect(screen.getByRole('button', { name: 'Load that version' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Keep this version' })).toBeInTheDocument();
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    await user.click(screen.getByRole('button', { name: /discard/i }));
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(auth.backend.signOut).toHaveBeenCalledOnce();
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsAtConflict);
+    expect(api.get('p1')?.markers).toEqual(otherTabMarkers);
+  });
+
+  it('prompts before signing out after a failed save in autosave mode', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }), OWNER.id);
+    api.failNext('saveProject');
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Save failed.');
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(/signing out/i);
+    expect(auth.backend.signOut).not.toHaveBeenCalled();
+  });
+
+  it('discards without a second prompt on Delete forever and writes nothing afterwards', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Delete account' }));
+    await user.click(screen.getByRole('button', { name: 'Delete forever' }));
+
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(auth.backend.deleteAccount).toHaveBeenCalledOnce();
+    await pastDebounce();
+    expect(api.saveProject).not.toHaveBeenCalled();
+  });
+
+  it('stays on the markings page when sign-out fails without clearing the local session', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }), OWNER.id);
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    vi.mocked(auth.backend.signOut).mockRejectedValueOnce(new Error('network error'));
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/didn't work/i);
+    expect(currentPath()).toBe('/projects/p1/markings');
+  });
+
+  it.each([
+    {
+      code: 'not-signed-in' as const,
+      expectedText: "You've been signed out. Sign in to save your changes.",
+      buttonName: 'Sign in',
+    },
+    {
+      code: 'banned' as const,
+      expectedText: 'This account is suspended from editing projects.',
+      buttonName: null,
+    },
+    {
+      code: 'not-found' as const,
+      expectedText: "This project no longer exists, or isn't yours to edit.",
+      buttonName: null,
+    },
+    {
+      code: 'fetch-failed' as const,
+      expectedText: 'Save failed.',
+      buttonName: 'Retry',
+    },
+  ])('shows the right message and action for save error $code', async ({ code, expectedText, buttonName }) => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(new ProjectsError('server error', code));
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(expectedText);
+    if (buttonName === null) {
+      expect(within(alert).queryByRole('button')).toBeNull();
+    } else {
+      expect(within(alert).getByRole('button', { name: buttonName })).toBeInTheDocument();
+    }
+    expect(within(alert).queryByRole('button', { name: buttonName === 'Retry' ? 'Sign in' : 'Retry' })).toBeNull();
+  });
+
+  it('signs in from the save line in a new tab, keeps the page intact, and reports popup blocking without redirecting', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    vi.mocked(auth.backend.signInWithGoogleInNewTab).mockResolvedValueOnce('popup-blocked');
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("You've been signed out. Sign in to save your changes.");
+
+    await user.click(within(alert).getByRole('button', { name: 'Sign in' }));
+
+    expect(auth.backend.signInWithGoogleInNewTab).toHaveBeenCalledTimes(1);
+    expect(auth.backend.signInWithGoogle).not.toHaveBeenCalled();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/blocked/i);
+    expect(within(screen.getByRole('alert')).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(markerRows(container)).toHaveLength(1);
+  });
+
+  it('saves pending autosave work without another click when the same User returns after session expiry', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    // Session expires mid-edit.
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("You've been signed out. Sign in to save your changes.");
+
+    // Owner clicks Sign in on the save line; new tab completes sign-in for the same User.
+    await user.click(within(alert).getByRole('button', { name: 'Sign in' }));
+    expect(auth.backend.signInWithGoogleInNewTab).toHaveBeenCalledTimes(1);
+    expect(auth.backend.signInWithGoogle).not.toHaveBeenCalled();
+
+    act(() => {
+      api.setCurrentUser(OWNER.id);
+      auth.backend.setUser(OWNER);
+    });
+
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(markerRows(container)).toHaveLength(1);
+  });
+
+  it('re-enables Save changes in manual mode without auto-writing when the same User returns', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'published',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "You've been signed out. Sign in to save your changes.",
+    );
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    const callsAfterFail = vi.mocked(api.saveProject).mock.calls.length;
+
+    act(() => {
+      api.setCurrentUser(OWNER.id);
+      auth.backend.setUser(OWNER);
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled(),
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('Unsaved changes');
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsAfterFail);
+
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+  });
+
+  it('shows not-found wording and writes nothing when a different User signs in', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "You've been signed out. Sign in to save your changes.",
+    );
+    const callsBeforeOtherUser = vi.mocked(api.saveProject).mock.calls.length;
+
+    act(() => {
+      api.setCurrentUser(OTHER.id);
+      auth.backend.setUser(OTHER);
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("This project no longer exists, or isn't yours to edit.");
+    expect(within(alert).queryByRole('button')).toBeNull();
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsBeforeOtherUser);
+    expect(api.get('p1')?.markers).toEqual([marker('m1', 10), marker('m2', 20)]);
+  });
+
+  it('hides the project from a different User, and saves the kept work when its owner returns', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByText(/You've been signed out/);
+
+    act(() => {
+      api.setCurrentUser(OTHER.id);
+      auth.backend.setUser(OTHER);
+    });
+    expect(screen.queryByRole('region', { name: 'Markers' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Brahms Op. 118 No. 2' })).toBeNull();
+    expect(document.title).toBe('Rehearsal Marks');
+
+    // Straight from the other User back to the owner, with no signed-out gap.
+    act(() => {
+      api.setCurrentUser(OWNER.id);
+      auth.backend.setUser(OWNER);
+    });
+    expect(screen.getByRole('region', { name: 'Markers' })).toBeInTheDocument();
+    expect(document.title).toBe('Markings: Brahms Op. 118 No. 2 · Rehearsal Marks');
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+  });
+
+  it('keeps the unsaved work when the sign-out it was discarded for fails', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ markers: [marker('m1', 10), marker('m2', 20)] }), OWNER.id);
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    // The failure that leaves the session standing: it could not even be read.
+    vi.mocked(auth.backend.signOut).mockRejectedValueOnce(new Error('storage unavailable'));
+    await user.click(screen.getByRole('button', { name: OWNER.name }));
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    await user.click(screen.getByRole('button', { name: 'Discard and sign out' }));
+
+    expect(await screen.findByText(/Signing out didn't work/)).toBeInTheDocument();
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.get('p1')?.markers).toEqual([marker('m2', 20)]));
+  });
+
+  it('counts the edits as unsaved again when the account deletion that dropped them fails', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(project({ markers: [marker('m1', 10), marker('m2', 20)] }), OWNER.id);
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    auth.backend.failNextAccountDelete();
+    await user.click(screen.getByRole('button', { name: OWNER.name }));
+    await user.click(screen.getByRole('button', { name: 'Delete account' }));
+    await user.click(screen.getByRole('button', { name: 'Delete forever' }));
+
+    expect(await screen.findByText(/Deleting your account didn't work/)).toBeInTheDocument();
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+  });
+
+  it('disables Save changes in manual mode after banned and not-found save errors', async () => {
+    const user = userEvent.setup();
+    for (const code of ['banned', 'not-found'] as const) {
+      const api = fakeProjectsApi(OWNER.id);
+      api.seed(
+        project({
+          visibility: 'public',
+          publicationStatus: 'published',
+          markers: [marker('m1', 10), marker('m2', 20)],
+        }),
+        OWNER.id,
+      );
+      vi.spyOn(api, 'saveProject').mockRejectedValueOnce(new ProjectsError('refused', code));
+      const auth = mockAuth(OWNER);
+      const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+      const { unmount } = renderApp({
+        api,
+        auth,
+        controller,
+        initialEntry: '/projects/p1/markings',
+      });
+      await waitForPlayerSettled();
+
+      await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+      await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled(),
+      );
+      unmount();
+    }
+  });
+
+  it('keeps navbar Sign in using the redirect even when the save line offers new-tab Sign in', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({ api, auth, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByText("You've been signed out. Sign in to save your changes.");
+
+    const nav = screen.getByRole('navigation');
+    await user.click(within(nav).getByRole('button', { name: 'Sign in' }));
+
+    expect(auth.backend.signInWithGoogle).toHaveBeenCalledTimes(1);
+    expect(auth.backend.signInWithGoogleInNewTab).not.toHaveBeenCalled();
+  });
+
+  it('leaves work and Sign in in place when new-tab OAuth fails to open', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    vi.mocked(auth.backend.signInWithGoogleInNewTab).mockResolvedValueOnce('failed');
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    act(() => {
+      auth.backend.setUser(null);
+      api.setCurrentUser(null);
+    });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    await user.click(within(alert).getByRole('button', { name: 'Sign in' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/didn't open/i);
+    expect(within(screen.getByRole('alert')).getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(auth.backend.signInWithGoogle).not.toHaveBeenCalled();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(markerRows(container)).toHaveLength(1);
+  });
+
+  it('discards unsaved manual work and an open conflict on Delete forever without a second prompt', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({
+        visibility: 'public',
+        publicationStatus: 'published',
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Delete account' }));
+    await user.click(screen.getByRole('button', { name: 'Delete forever' }));
+
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(auth.backend.deleteAccount).toHaveBeenCalledOnce();
+  });
+
+  it('discards an open conflict on Delete forever without a second prompt and writes nothing', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }),
+      OWNER.id,
+    );
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await api.saveProject('p1', { markers: [marker('m1', 10), marker('m2', 20), marker('other', 80)] });
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await screen.findByRole('button', { name: 'Load that version' });
+    const callsAtConflict = vi.mocked(api.saveProject).mock.calls.length;
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Delete account' }));
+    await user.click(screen.getByRole('button', { name: 'Delete forever' }));
+
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    await pastDebounce();
+    expect(vi.mocked(api.saveProject).mock.calls.length).toBe(callsAtConflict);
+    expect(auth.backend.deleteAccount).toHaveBeenCalledOnce();
+  });
+});
+
+describe('keyboard playback fixes (T119, #290)', () => {
+  it('walks ↑ past the current mark while playing with 0.4s between presses, and lands on it beyond 1.5s', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 40,
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 40 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    act(() => controller.emitPlayback({ currentTime: 35, duration: 40, playing: true }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(30);
+
+    act(() => controller.emitPlayback({ currentTime: 30.4 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(20);
+
+    act(() => controller.emitPlayback({ currentTime: 20.4 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(10);
+
+    act(() => controller.emitPlayback({ currentTime: 10.4 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(30);
+
+    act(() => controller.emitPlayback({ currentTime: 32 }));
+    await user.keyboard('{ArrowUp}');
+    expect(controller.getCurrentTime()).toBe(30);
+  });
+
+  it('prevents default on repeats of Space and arrows without running their action again', async () => {
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 40,
+        markers: [marker('m1', 10), marker('m2', 20)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 40 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ currentTime: 15, duration: 40 }));
+
+    expect(fireEvent.keyDown(document.body, { key: ' ' })).toBe(false);
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+
+    for (const key of [' ', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']) {
+      expect(fireEvent.keyDown(document.body, { key, repeat: true })).toBe(false);
+    }
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+    expect(controller.seek).not.toHaveBeenCalled();
+  });
+
+  it('leaves repeats alone in a text field, on a focused button, with modifiers, and when there are no marks', async () => {
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 40,
+        movements: [{ id: 'mv1', name: 'I. Allegro', start: 0 }],
+        markers: [],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 40 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ currentTime: 15, duration: 40 }));
+
+    const nameInput = movementNameFields(container)[0];
+    nameInput.focus();
+    expect(fireEvent.keyDown(nameInput, { key: ' ', repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(nameInput, { key: 'ArrowDown', repeat: true })).toBe(true);
+
+    const addButton = screen.getByRole('button', { name: 'Add marker' });
+    addButton.focus();
+    expect(fireEvent.keyDown(addButton, { key: ' ', repeat: true })).toBe(true);
+
+    document.body.focus();
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowUp', repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowDown', repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true, repeat: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'ArrowLeft', altKey: true, repeat: true })).toBe(true);
+
+    expect(controller.togglePlay).not.toHaveBeenCalled();
+    expect(controller.seek).not.toHaveBeenCalled();
+  });
+});
+
+describe('the Markings page keeps the keyboard where the work is (T132)', () => {
+  it('gives up focus on pointer clicks to Add marker, Add movement, and every nudge so Space toggles playback', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 1800,
+        markers: [marker('m1', 10)],
+        movements: [],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 1800 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    act(() => controller.emitPlayback({ currentTime: 20, duration: 1800 }));
+
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    expect(markerRows(container)).toHaveLength(2);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Add marker' }));
+    await user.keyboard(' ');
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+    expect(markerRows(container)).toHaveLength(2);
+
+    act(() => controller.emitPlayback({ currentTime: 30 }));
+    await user.click(screen.getByRole('button', { name: 'Add movement' }));
+    expect(movementNameFields(container)).toHaveLength(1);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Add movement' }));
+    await user.keyboard(' ');
+    expect(controller.togglePlay).toHaveBeenCalledTimes(2);
+    expect(movementNameFields(container)).toHaveLength(1);
+
+    await user.click(markerRows(container)[0]);
+    const steps: Array<[string, number]> = [
+      ['−0.5s', 9.5],
+      ['−0.1s', 9.4],
+      ['+0.1s', 9.5],
+      ['+0.5s', 10.0],
+    ];
+    let plays = 2;
+    for (const [label, expected] of steps) {
+      const button = nudgeControl(label);
+      await user.click(button);
+      expect(button).not.toHaveFocus();
+      expect(controller.getCurrentTime()).toBeCloseTo(expected);
+      await user.keyboard(' ');
+      plays += 1;
+      expect(controller.togglePlay).toHaveBeenCalledTimes(plays);
+      expect(controller.getCurrentTime()).toBeCloseTo(expected);
+    }
+  });
+
+  it('keeps focus on a nudge button activated from the keyboard so Enter twice nudges twice', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    const plus = nudgeControl('+0.1s');
+    plus.focus();
+    expect(plus).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(plus).toHaveFocus();
+    expect(controller.getCurrentTime()).toBeCloseTo(10.1);
+
+    await user.keyboard('{Enter}');
+    expect(plus).toHaveFocus();
+    expect(controller.getCurrentTime()).toBeCloseTo(10.2);
+    await waitFor(() => expect(api.get('p1')?.markers[0].time).toBeCloseTo(10.2));
+  });
+
+  it('scrolls a followed mark into view when re-timing moves it from row 2 to row 28 of 30', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    const thirty = Array.from({ length: 30 }, (_, index) =>
+      marker(`m${index + 1}`, (index + 1) * 10),
+    );
+    api.seed(project({ visibility: 'private', duration: 600, markers: thirty }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 600 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[1]);
+    const list = container.querySelector('.player-marker-list') as HTMLElement;
+    const movedRow = markerRows(container)[1].closest('li') as HTMLElement;
+    stubRevealGeometry(list, movedRow, {
+      scrollTop: 0,
+      clientHeight: 320,
+      scrollHeight: 1500,
+      listTop: 100,
+      listBottom: 420,
+      rowTop: 140,
+      rowBottom: 170,
+    });
+
+    const field = timeField(container);
+    await user.clear(field);
+    await user.type(field, '285');
+
+    // Simulate the re-sorted row landing near the bottom of the 30-row list.
+    stubRevealGeometry(list, movedRow, {
+      scrollTop: 0,
+      clientHeight: 320,
+      scrollHeight: 1500,
+      listTop: 100,
+      listBottom: 420,
+      rowTop: 1200,
+      rowBottom: 1230,
+    });
+    await user.keyboard('{Enter}');
+
+    expect(markerRows(container)[27].closest('li')).toBe(movedRow);
+    expect(list.scrollTop).toBe(1100);
+  });
+
+  it('still honours the manual-scroll grace period when a re-timed mark changes position', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const api = fakeProjectsApi();
+      const thirty = Array.from({ length: 30 }, (_, index) =>
+        marker(`m${index + 1}`, (index + 1) * 10),
+      );
+      api.seed(project({ visibility: 'private', duration: 600, markers: thirty }));
+      const controller = mockController({ load: vi.fn(async () => ({ duration: 600 })) });
+      const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+      await waitForPlayerSettled();
+
+      await user.click(markerRows(container)[1]);
+      const list = container.querySelector('.player-marker-list') as HTMLElement;
+      const movedRow = markerRows(container)[1].closest('li') as HTMLElement;
+      stubRevealGeometry(list, movedRow, {
+        scrollTop: 50,
+        clientHeight: 320,
+        scrollHeight: 1500,
+        listTop: 100,
+        listBottom: 420,
+        rowTop: 140,
+        rowBottom: 170,
+      });
+      // Reader scrolls by hand before committing the time change.
+      fireEvent.scroll(list);
+
+      const field = timeField(container);
+      await user.clear(field);
+      await user.type(field, '285');
+      stubRevealGeometry(list, movedRow, {
+        scrollTop: 50,
+        clientHeight: 320,
+        scrollHeight: 1500,
+        listTop: 100,
+        listBottom: 420,
+        rowTop: 1200,
+        rowBottom: 1230,
+      });
+      await user.keyboard('{Enter}');
+
+      // Still inside the grace period: the list stays where the reader left it.
+      expect(list.scrollTop).toBe(50);
+
+      // Once the grace period elapses, the deferred reveal scrolls to the mark.
+      act(() => vi.advanceTimersByTime(3000));
+      expect(list.scrollTop).toBe(1150);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('focuses Cancel inside a labelled group for movement delete, and returns focus on Cancel', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(multiMovement());
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 1800 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    const trash = screen.getByRole('button', { name: 'Delete movement II. Adagio' });
+    trash.focus();
+    await user.keyboard('{Enter}');
+
+    const group = screen.getByRole('group', {
+      name: 'Delete “II. Adagio”? Its marker stays — it falls to “I. Allegro”, and its label renumbers.',
+    });
+    const cancel = within(group).getByRole('button', { name: 'Cancel' });
+    expect(cancel).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Delete movement II. Adagio' })).toHaveFocus();
+  });
+
+  it('moves focus after movement Delete: previous trash, else next trash, else Add movement', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        duration: 1800,
+        markers: [],
+        movements: [
+          { id: 'mv1', name: 'I. Allegro', start: 15 },
+          { id: 'mv2', name: 'II. Adagio', start: 500 },
+          { id: 'mv3', name: 'III. Finale', start: 1000 },
+        ],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 1800 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Delete middle movement -> previous movement's trash.
+    screen.getByRole('button', { name: 'Delete movement II. Adagio' }).focus();
+    await user.keyboard('{Enter}');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(screen.getByRole('button', { name: 'Delete movement I. Allegro' })).toHaveFocus();
+
+    // Delete first movement -> next movement's trash.
+    await user.keyboard('{Enter}');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(screen.getByRole('button', { name: 'Delete movement III. Finale' })).toHaveFocus();
+
+    // Delete last remaining movement (entering empty state) -> Add movement.
+    await user.keyboard('{Enter}');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(screen.getByRole('button', { name: 'Add movement' })).toHaveFocus();
+  });
+
+  it('moves focus after keyboard marker delete to replacement seek, previous seek, or Add marker — never delete', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        markers: [marker('m1', 10), marker('m2', 20), marker('m3', 30)],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Delete middle mark (B at 20s) from keyboard -> seek control of row taking its place (now B at 30s).
+    screen.getByRole('button', { name: 'Delete marker B' }).focus();
+    await user.keyboard('{Enter}');
+    let rows = markerRows(container);
+    expect(rows).toHaveLength(2);
+    expect(rows[1].querySelector('.player-marker-title')).toHaveFocus();
+    expect(document.activeElement).not.toHaveClass('markings-delete');
+
+    // Delete last mark (B at 30s) from keyboard -> previous row's seek control (A at 10s).
+    screen.getByRole('button', { name: 'Delete marker B' }).focus();
+    await user.keyboard('{Enter}');
+    rows = markerRows(container);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].querySelector('.player-marker-title')).toHaveFocus();
+
+    // Delete only mark (A at 10s) from keyboard -> Add marker in the empty state.
+    screen.getByRole('button', { name: 'Delete marker A' }).focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Add marker' })).toHaveFocus();
+  });
+
+  it('never lands focus on a delete button after keyboard delete in measures naming', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        naming: 'measures',
+        markers: [marker('m1', 10, ['1']), marker('m2', 20, ['5'])],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Delete first mark (non-carrying) -> second mark's clock seek control.
+    screen.getByRole('button', { name: 'Delete marker 1' }).focus();
+    await user.keyboard('{Enter}');
+    expect(markerRows(container)[0].querySelector('.player-marker-time')).toHaveFocus();
+
+    // Click remaining mark so it is carrying (no seek button left under measures), then delete via add-and-delete.
+    act(() => controller.emitPlayback({ currentTime: 25 }));
+    screen.getByRole('button', { name: 'Add marker' }).focus();
+    await user.keyboard('{Enter}');
+    screen.getByRole('button', { name: 'Delete marker B' }).focus();
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).not.toHaveClass('markings-delete');
+    expect(screen.getByRole('button', { name: 'Add marker' })).toHaveFocus();
+  });
+
+  it('gives up focus after a pointer delete on a marker so Space toggles playback', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10), marker('m2', 20)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    expect(markerRows(container)).toHaveLength(1);
+    expect(document.activeElement).toBe(document.body);
+
+    await user.keyboard(' ');
+    expect(controller.togglePlay).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats Escape in the unsaved-changes prompt as Stay, keeping work and returning focus', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ markers: [marker('m1', 10)] }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container, currentPath, go, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/privacy',
+    });
+    await navigateTo('/projects/p1/markings');
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[0]);
+    await user.type(aliasField(container), 'Recap');
+
+    await go(-1);
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(currentPath()).toBe('/projects/p1/markings');
+    expect(aliasField(container)).toHaveValue('Recap');
+    expect(aliasField(container)).toHaveFocus();
+  });
+
+  it('sizes the trash hit area to at least 24x24 and 32x32 on coarse pointers without moving rows', () => {
+    const body = ruleBody('.markings-delete');
+    expect(body).toMatch(/box-sizing:\s*border-box;/);
+    expect(body).toMatch(/min-width:\s*24px;/);
+    expect(body).toMatch(/min-height:\s*24px;/);
+    expect(markingsCss).toMatch(
+      /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.markings-delete\s*\{[^}]*min-width:\s*32px;[^}]*min-height:\s*32px;[^}]*margin:\s*-4px -3px;/,
+    );
   });
 });

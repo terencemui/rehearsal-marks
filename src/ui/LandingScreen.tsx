@@ -1,3 +1,5 @@
+import { Link } from 'react-router';
+import { pageTitle, useDocumentTitle } from './documentTitle';
 import './landing.css';
 
 export interface LandingScreenProps {
@@ -12,13 +14,13 @@ export interface LandingScreenProps {
 }
 
 /**
- * The anonymous home (T51): the read side of the app is coming, so a signed-
- * out visitor lands on a short page that says what this is, that creating and
- * saving projects needs sign-in, and that a public gallery of projects is
- * coming. There is deliberately no create surface here — creating is a
- * signed-in act now.
+ * The signed-out workspace landing (T51): explains what Rehearsal Marks is,
+ * notes that creating and saving projects requires signing in, and points
+ * visitors who only want to read and play to the public gallery at `/`. There
+ * is deliberately no create surface here — creating is a signed-in act now.
  */
 export function LandingScreen({ onSignIn, notice = null }: LandingScreenProps) {
+  useDocumentTitle(pageTitle('Sign in'));
   return (
     <section className="landing" aria-label="Welcome">
       {notice !== null && (
@@ -26,14 +28,14 @@ export function LandingScreen({ onSignIn, notice = null }: LandingScreenProps) {
           {notice}
         </p>
       )}
-      <h2>Mark your rehearsal, save it, come back to it.</h2>
+      <h1 tabIndex={-1}>Mark your rehearsal, save it, come back to it.</h1>
       <p>
-        Rehearsal Marks is a practice tool for musicians: you pin labeled markers to a YouTube
+        Rehearsal Marks is a practice tool for musicians: you place labeled markers on a YouTube
         recording and jump between them as you play.
       </p>
       <p>
-        Creating and saving projects requires signing in with Google. A public gallery of
-        projects is on the way — until then, reading projects works from a link you're given.
+        Creating and saving projects requires signing in with Google. Anyone can read and play
+        published projects in the <Link to="/">public gallery</Link>.
       </p>
       <button type="button" className="landing-sign-in" onClick={onSignIn}>
         Sign in with Google

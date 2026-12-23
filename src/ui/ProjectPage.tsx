@@ -1,17 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import { Navigate, useParams } from 'react-router';
 import type { AudioController } from '../audio';
-import type { AuthState } from '../auth';
+import type { AuthState, NewTabSignInResult } from '../auth';
 import { createAutosave, createDurationSave, createProjectSave } from '../projects/autosave';
 import type { Autosave } from '../projects/autosave';
 import type { ProjectsApi } from '../projects/api';
+import { ProjectsError } from '../projects/errors';
 import type { SaveStatus } from '../projects/autosave';
 import { galleryPath, markingsPath } from '../routes';
+import { DocumentTitle, pageTitle, SITE_NAME, useDocumentTitle } from './documentTitle';
 import { NotFoundPage } from './NotFoundPage';
 import { Player } from './Player';
 import { SaveStatusLine } from './SaveStatusLine';
+import { UnsavedChangesDialog } from './UnsavedChangesDialog';
 import { useOwnedProject } from './useOwnedProject';
 import { tearDownProjectSession } from './useRecordingSession';
+import { useSessionAuth } from './useSessionAuth';
+import type { ActiveSessionGuard } from './useSessionAuth';
 
 /** One project page session: the autosave over the loaded project and its controller. */
 interface ProjectSession {
@@ -19,6 +24,8 @@ interface ProjectSession {
   projectId: string;
   autosave: Autosave;
   controller: AudioController;
+  ownerUserIdRef: { current: string | null };
+  wrongUserRef: { current: boolean };
 }
 
 export interface ProjectPageProps {
@@ -38,6 +45,10 @@ export interface ProjectPageProps {
   authState: AuthState;
   /** Starts Google sign-in from the signed-out not-found page. */
   onSignIn: () => void;
+  /** Opens Google sign-in in a new tab from the save line without leaving (T127). */
+  onSignInInNewTab?: () => Promise<NewTabSignInResult>;
+  /** Registers this page's sign-out / account-delete guard with the app shell (T127). */
+  onRegisterSessionGuard?: (guard: ActiveSessionGuard | null) => void;
 }
 
 /**
@@ -69,6 +80,8 @@ export function ProjectPage({
   onNotice,
   authState,
   onSignIn,
+  onSignInInNewTab,
+  onRegisterSessionGuard,
 }: ProjectPageProps) {
   const { id } = useParams();
   const read = useOwnedProject({ id, projectsApi, authState, onNotice });
@@ -79,18 +92,36 @@ export function ProjectPage({
   // mount-only rule the shell applies to its inline controller factories.
   const onExitStatusRef = useRef(onExitStatus);
   onExitStatusRef.current = onExitStatus;
+  const authUserIdRef = useRef<string | null>(
+    authState.kind === 'signed-in' ? authState.user.id : null,
+  );
+  authUserIdRef.current = authState.kind === 'signed-in' ? authState.user.id : null;
 
   useEffect(() => {
     if (ownedProject === null) {
       setSession(null);
       return;
     }
+    const ownerUserIdRef = { current: authUserIdRef.current };
+    const wrongUserRef = { current: false };
+    const baseSave = createProjectSave(projectsApi, ownedProject);
+    const save = Object.assign(
+      async (record: Parameters<typeof baseSave>[0], options?: Parameters<typeof baseSave>[1]) => {
+        if (wrongUserRef.current) {
+          throw new ProjectsError('This project was not found.', 'not-found');
+        }
+        return baseSave(record, options);
+      },
+      { adopt: baseSave.adopt },
+    );
     const built: ProjectSession = {
       projectId: ownedProject.id,
+      ownerUserIdRef,
+      wrongUserRef,
       autosave: createAutosave(ownedProject, {
         // Content saves never carry `duration`; the measured length is sent
         // separately as a best-effort duration-only correction (T122).
-        save: createProjectSave(projectsApi, ownedProject),
+        save,
         correctDuration: createDurationSave(projectsApi, ownedProject.id),
       }),
       controller: controllerFactory(),
@@ -112,14 +143,19 @@ export function ProjectPage({
     return <Navigate to={galleryPath(read.id)} replace />;
   }
   if (read.kind === 'missing') {
-    return <NotFoundPage onSignIn={read.showSignIn ? onSignIn : undefined} />;
+    return (
+      <>
+        <DocumentTitle title={pageTitle('Not found')} />
+        <NotFoundPage onSignIn={read.showSignIn ? onSignIn : undefined} />
+      </>
+    );
   }
   if (read.kind === 'failed') {
     return <Navigate to="/projects" replace />;
   }
   if (ownedProject === null || session === null || session.projectId !== ownedProject.id) {
     // The record read or session setup is in flight — paint nothing until ready.
-    return null;
+    return <DocumentTitle title={SITE_NAME} />;
   }
 
   // Keyed by project: a fresh recording must start a fresh player — the zoom
@@ -127,17 +163,64 @@ export function ProjectPage({
   // recordings. The save-status line rides above the player, a live
   // subscription to the session's autosave.
   return (
+    <ProjectSessionView
+      key={session.projectId}
+      session={session}
+      authState={authState}
+      onSignInInNewTab={onSignInInNewTab}
+      onRegisterSessionGuard={onRegisterSessionGuard}
+    />
+  );
+}
+
+interface ProjectSessionViewProps {
+  session: ProjectSession;
+  authState: AuthState;
+  onSignInInNewTab?: () => Promise<NewTabSignInResult>;
+  onRegisterSessionGuard?: (guard: ActiveSessionGuard | null) => void;
+}
+
+function ProjectSessionView({
+  session,
+  authState,
+  onSignInInNewTab,
+  onRegisterSessionGuard,
+}: ProjectSessionViewProps) {
+  const { wrongUser, signOutPromptOpen, stayFromSignOut, discardAndSignOut } = useSessionAuth({
+    autosave: session.autosave,
+    authState,
+    ownerUserIdRef: session.ownerUserIdRef,
+    wrongUserRef: session.wrongUserRef,
+    onRegisterGuard: onRegisterSessionGuard,
+  });
+  // A project hidden from another User (T127) is not named in their tab either.
+  useDocumentTitle(wrongUser ? SITE_NAME : pageTitle(session.autosave.get().name));
+
+  return (
     <>
-      <SaveStatusLine autosave={session.autosave} />
-      <Player
-        key={session.projectId}
+      {signOutPromptOpen && (
+        <UnsavedChangesDialog
+          intent="sign-out"
+          onStay={stayFromSignOut}
+          onDiscard={discardAndSignOut}
+        />
+      )}
+      <SaveStatusLine
         autosave={session.autosave}
-        controller={session.controller}
-        // The markings page's address (T55): the practice surface's one way
-        // through to where the marks are authored. It navigates — this surface
-        // itself stays playback-only (ADR-0003).
-        markingsHref={markingsPath(session.projectId)}
+        onSignInInNewTab={onSignInInNewTab}
+        wrongUser={wrongUser}
       />
+      {/* Not another User's to see (T127); mounted still, for its owner's return. */}
+      <div hidden={wrongUser}>
+        <Player
+          autosave={session.autosave}
+          controller={session.controller}
+          // The markings page's address (T55): the practice surface's one way
+          // through to where the marks are authored. It navigates — this surface
+          // itself stays playback-only (ADR-0003).
+          markingsHref={markingsPath(session.projectId)}
+        />
+      </div>
     </>
   );
 }

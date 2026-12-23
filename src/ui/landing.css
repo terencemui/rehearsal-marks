@@ -1,27 +1,46 @@
-/* The anonymous home: a short page that points at sign-in and the future gallery. */
+/* The signed-out workspace landing: a short page pointing at sign-in and the public gallery. */
 
 .landing {
   max-width: 36em;
+  color: var(--ink);
 }
 
-.landing-notice {
-  color: #9f1239;
+.landing a {
+  color: var(--pencil);
 }
 
 .landing p {
-  color: #444;
+  color: var(--ink-2);
+}
+
+.landing .landing-notice {
+  color: var(--editorial);
 }
 
 .landing-sign-in {
-  padding: 8px 16px;
-  border: 1px solid #0f766e;
-  border-radius: 6px;
-  background: #0f766e;
-  color: #fff;
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--pencil);
+  border-radius: 0;
+  background: var(--pencil);
+  font: 600 13px/1 var(--sans);
+  color: var(--paper);
   cursor: pointer;
-  font-size: 15px;
 }
 
-.landing-sign-in:hover {
-  background: #0d6259;
+.landing-sign-in:hover,
+.landing-sign-in:focus-visible {
+  border-color: var(--ink);
+  background: var(--ink);
+}
+
+.landing-sign-in:focus-visible {
+  outline: 2px solid var(--pencil);
+  outline-offset: 2px;
+}
+
+/* Preserve the previous h2 sizing after promoting the page heading to h1 (T136). */
+.landing h1 {
+  font-size: 1.5em;
+  margin-block: 0.83em;
 }

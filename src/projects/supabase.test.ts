@@ -143,6 +143,53 @@ describe('createSupabaseProjectsApi.listMyProjects', () => {
 describe('createSupabaseProjectsApi writes', () => {
   const projectId = 'a5cff0b4-0000-4000-8000-000000000001';
 
+  it('saveProject sends only the provided fields and an exact updated_at filter (microseconds included) when conditional', async () => {
+    const rawVersion = '2026-08-28T12:00:00.123456+00:00';
+    const nextVersion = '2026-08-28T12:00:05.654321+00:00';
+    const markers = [{ id: 'm1', time: 15, aliases: [], createdAt: 1 }];
+    const { api, requests } = setupAdapter(() =>
+      jsonResponse([projectRow({ id: projectId, markers, updated_at: nextVersion })]),
+    );
+
+    const saved = await api.saveProject(projectId, { markers }, { expectedVersion: rawVersion });
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0].method).toBe('PATCH');
+    expect(requests[0].url.searchParams.get('id')).toBe(`eq.${projectId}`);
+    expect(requests[0].url.searchParams.get('updated_at')).toBe(`eq.${rawVersion}`);
+    expect(requests[0].headers.get('prefer')).toContain('return=representation');
+    expect(JSON.parse(requests[0].body!)).toEqual({ markers });
+    expect(saved.version).toBe(nextVersion);
+    expect(saved.markers).toEqual(markers);
+  });
+
+  it('saveProject rejects with version-mismatch when a conditional write matches no row', async () => {
+    const rawVersion = '2026-08-28T12:00:00.123456+00:00';
+    const { api, requests } = setupAdapter(() => jsonResponse([]));
+
+    await expect(
+      api.saveProject(projectId, { markers: [] }, { expectedVersion: rawVersion }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof ProjectsError && err.code === 'version-mismatch',
+    );
+    expect(requests[0].url.searchParams.get('updated_at')).toBe(`eq.${rawVersion}`);
+  });
+
+  it('saveProject sends no updated_at filter when unconditional, and rejects with not-found when no row matched', async () => {
+    const ok = setupAdapter(() => jsonResponse([projectRow({ id: projectId, name: 'Renamed' })]));
+    const saved = await ok.api.saveProject(projectId, { name: 'Renamed' });
+    expect(ok.requests).toHaveLength(1);
+    expect(ok.requests[0].url.searchParams.get('id')).toBe(`eq.${projectId}`);
+    expect(ok.requests[0].url.searchParams.get('updated_at')).toBeNull();
+    expect(JSON.parse(ok.requests[0].body!)).toEqual({ name: 'Renamed' });
+    expect(saved.name).toBe('Renamed');
+
+    const missing = setupAdapter(() => jsonResponse([]));
+    await expect(missing.api.saveProject(projectId, { name: 'Renamed' })).rejects.toSatisfy(
+      (err: unknown) => err instanceof ProjectsError && err.code === 'not-found',
+    );
+  });
+
   it('setVisibility resolves when a row changed and rejects with not-found when no row matched', async () => {
     const ok = setupAdapter(() => jsonResponse([{ id: projectId }]));
     await ok.api.setVisibility(projectId, 'private');
@@ -218,6 +265,34 @@ describe('createSupabaseProjectsApi writes', () => {
         code: 'not-signed-in',
       });
     }
+  });
+
+  it('tells a session the server will not renew from a server it cannot reach', async () => {
+    const expire = (): void => {
+      const key = Object.keys(localStorage).find((name) => name.endsWith('-auth-token'))!;
+      const session = JSON.parse(localStorage.getItem(key)!) as Record<string, unknown>;
+      localStorage.setItem(key, JSON.stringify({ ...session, expires_at: 1 }));
+    };
+
+    const refused = setupAdapter(() =>
+      jsonResponse({ code: 'refresh_token_not_found', message: 'Invalid Refresh Token' }, 400),
+    );
+    expire();
+    await expect(refused.api.setNaming(projectId, 'letters')).rejects.toMatchObject({
+      code: 'not-signed-in',
+    });
+
+    localStorage.clear();
+    vi.useFakeTimers();
+    const unreachable = setupAdapter(() => {
+      throw new TypeError('Failed to fetch');
+    });
+    expire();
+    const outcome = expect(unreachable.api.setNaming(projectId, 'letters')).rejects.toMatchObject({
+      code: 'fetch-failed',
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await outcome;
   });
 
   it('uses distinct read and write fetch-failed wording, and reads never mention saving', async () => {
@@ -340,6 +415,61 @@ describe('createSupabaseProjectsApi timeout', () => {
     expect(seenSignal?.aborted).toBe(true);
     expect(err).toBe(callerReason);
   });
+});
+
+describe('createSupabaseProjectsApi check constraint errors', () => {
+  const projectId = 'a5cff0b4-0000-4000-8000-000000000001';
+
+  it.each([
+    ['projects_name_length_check', /200/],
+    ['projects_name_non_blank_check', /blank/i],
+    ['projects_name_check', /blank/i],
+    ['projects_recording_title_length_check', /500/],
+    ['projects_recording_title_non_blank_check', /blank/i],
+    ['projects_recording_title_check', /blank/i],
+    ['projects_markers_valid_check', /marker/i],
+    ['projects_movements_valid_check', /movement/i],
+    ['projects_other_check', /limit|valid|saved/i],
+  ])(
+    'translates PostgREST check violation %s into invalid-project without blaming the connection',
+    async (constraint, expectedMessage) => {
+      const response = () =>
+        jsonResponse(
+          {
+            code: '23514',
+            message: `new row for relation "projects" violates check constraint "${constraint}"`,
+          },
+          400,
+        );
+
+      const onSave = setupAdapter(response);
+      await expect(onSave.api.saveProject(projectId, { name: 'x' })).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ProjectsError &&
+          err.code === 'invalid-project' &&
+          expectedMessage.test(err.message) &&
+          !/check your connection/i.test(err.message),
+      );
+
+      const onCreate = setupAdapter(response);
+      await expect(
+        onCreate.api.createProject({
+          name: 'x',
+          recordingTitle: 'r',
+          videoId: 'dQw4w9WgXcQ',
+          duration: 0,
+          markers: [],
+          movements: [],
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ProjectsError &&
+          err.code === 'invalid-project' &&
+          expectedMessage.test(err.message) &&
+          !/check your connection/i.test(err.message),
+      );
+    },
+  );
 });
 
 describe('createSupabaseProjectsApi.getProject', () => {

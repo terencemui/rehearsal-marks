@@ -4,9 +4,9 @@ import { defineConfig } from 'vitest/config';
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
-  // No publicDir override: the app ships no static assets. The `library/`
-  // catalog this once pointed at was deleted with the rest of the Library
-  // (ADR-0002).
+  // No publicDir override: Vite's default `public/` holds the icon, link
+  // preview and robots.txt. The `library/` catalog this once pointed at was
+  // deleted with the rest of the Library (ADR-0002).
   test: {
     // Globals let @testing-library/react auto-cleanup the DOM between tests.
     globals: true,
