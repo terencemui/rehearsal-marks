@@ -16,6 +16,13 @@ import { revealDelay, revealScroll } from './revealScroll';
  */
 const MANUAL_SCROLL_GRACE_MS = 3000;
 
+/** Key identifying an uncommitted text draft for one editable row field (T131). */
+export type DraftFieldKey =
+  | `marker-alias:${string}`
+  | `marker-time:${string}`
+  | `movement-name:${string}`
+  | `movement-time:${string}`;
+
 /**
  * The panel's editing surface (T56, T57, T58, T59). Supplied only by the
  * markings page, where a mark can be placed, named, corrected and removed and a
@@ -71,8 +78,8 @@ export interface MarkersAuthoring {
   onMovementTime(movement: Movement, text: string): string;
   /**
    * The movement time the domain refused and the guidance it gave, for the
-   * field that caused it. The block it names shows the message; every other
-   * movement's is quiet.
+   * field that caused it. The header it names shows the message whether or not
+   * it still carries the block; every other movement's is quiet.
    */
   movementTimeError: { movementId: string; message: string } | null;
   /**
@@ -152,10 +159,30 @@ export interface MarkersAuthoring {
   onTime(marker: LabeledMarker, text: string): string;
   /**
    * The time the domain refused and the guidance it gave, for the field that
-   * caused it. The row it names shows the message inside the block holding that
-   * field; every other row is quiet.
+   * caused it. The row it names shows the message whether or not it still
+   * carries the block; every other row is quiet.
    */
   timeError: { markerId: string; message: string } | null;
+  /**
+   * Uncommitted text for fields whose current value differs from the stored
+   * value (T131), keyed by `DraftFieldKey`. Keeping drafts in the page lets
+   * exit guards, Save, and Safari-style nudge clicks see text before blur.
+   */
+  drafts: Readonly<Record<string, string>>;
+  /** Records or clears a field's uncommitted text relative to its stored value. */
+  onDraftChange(key: DraftFieldKey, value: string, storedValue: string): void;
+  /**
+   * Marks the start of a pointer press on a nudge button for row `id`, so the
+   * blur caused by clicking it does not release the pin before `click` runs.
+   */
+  onNudgeStart(id: string): void;
+  /** Whether a pointer press is currently active on a nudge button for row `id`. */
+  isPressingNudge(id: string): boolean;
+  /**
+   * Whether the leave prompt is open. While it is, blurs caused by answering
+   * Stay or Discard must neither commit pending text nor release the pin.
+   */
+  navBlocked: boolean;
 }
 
 export interface MarkersPanelProps {
@@ -899,6 +926,16 @@ function MovementHeader({
     authoring.movementNameError?.movementId === movement.id
       ? authoring.movementNameError.message
       : null;
+  const timeError =
+    authoring.movementTimeError?.movementId === movement.id
+      ? authoring.movementTimeError.message
+      : null;
+
+  const nameKey: DraftFieldKey = `movement-name:${movement.id}`;
+  const nameValue = authoring.drafts[nameKey] ?? movement.name;
+  const timeKey: DraftFieldKey = `movement-time:${movement.id}`;
+  const exactTime = carrying ? formatTime(movement.start, duration) : '';
+  const timeValue = authoring.drafts[timeKey] ?? exactTime;
 
   return (
     <>
@@ -923,7 +960,11 @@ function MovementHeader({
         // rule is the row's rather than either field's, and it is here because
         // the field a correction is made in lives in this band (T68).
         onBlur={(event) => {
-          if (caretLeftTheRow(event.currentTarget, event.relatedTarget)) {
+          if (authoring.navBlocked) return;
+          if (
+            caretLeftTheRow(event.currentTarget, event.relatedTarget) &&
+            !authoring.isPressingNudge(movement.id)
+          ) {
             authoring.onReleasePin();
           }
         }}
@@ -931,18 +972,19 @@ function MovementHeader({
         <input
           type="text"
           className="markings-movement-name"
-          defaultValue={movement.name}
+          value={nameValue}
           placeholder="movement name"
           aria-label={`Name for the movement ${movement.name}`}
+          onChange={(event) =>
+            authoring.onDraftChange(nameKey, event.currentTarget.value, movement.name)
+          }
           onBlur={(event) => {
+            if (authoring.navBlocked) return;
             const field = event.currentTarget;
             // Nothing typed is nothing to commit — and re-committing the stored
             // name would only re-validate text already accepted.
             if (field.value === movement.name) return;
-            // The panel writes the honest value back: the normalized name when
-            // the domain took it, the unchanged stored one when it did not — so
-            // the field never shows a name the record does not hold.
-            field.value = authoring.onMovementName(movement, field.value);
+            authoring.onMovementName(movement, field.value);
           }}
           onKeyDown={(event) => {
             // Enter commits by leaving the field — one commit path, not two.
@@ -953,9 +995,12 @@ function MovementHeader({
           // The boundary being re-timed reads to the millisecond in the slot its
           // clock occupied (T68), as a mark's row does.
           <TimeField
-            time={formatTime(movement.start, duration)}
+            value={timeValue}
+            storedValue={exactTime}
             seed={movement.start}
             label={`Time for movement ${movement.name}`}
+            navBlocked={authoring.navBlocked}
+            onChange={(value) => authoring.onDraftChange(timeKey, value, exactTime)}
             onCommit={(text) => authoring.onMovementTime(movement, text)}
             // The pin names the row the caret is in, and this row is the
             // boundary's (T64) — a movement is a marker's peer, so its boundary
@@ -985,6 +1030,11 @@ function MovementHeader({
       {nameError !== null && (
         <p role="alert" className="markings-row-error">
           {nameError}
+        </p>
+      )}
+      {timeError !== null && (
+        <p role="alert" className="markings-row-error">
+          {timeError}
         </p>
       )}
       {confirmingDelete && (
@@ -1074,8 +1124,10 @@ function caretLeftTheRow(row: HTMLElement, related: EventTarget | null): boolean
 // input unmounted mid-edit takes what was typed with it.
 
 interface TimeFieldProps {
+  /** The text currently shown — the pending draft or the stored exact time. */
+  value: string;
   /** The time the row holds, in the exactness a correction is made at. */
-  time: string;
+  storedValue: string;
   /**
    * The row's time in seconds. The field is keyed on it, so a nudge re-seeds
    * what is typed: the refused text of a moment ago is a complaint about text
@@ -1084,6 +1136,10 @@ interface TimeFieldProps {
   seed: number;
   /** The field's own name, on the field it names. */
   label: string;
+  /** Whether the leave prompt is open — blurs must not commit or unpin then. */
+  navBlocked: boolean;
+  /** Reports uncommitted text changes to the page's draft map. */
+  onChange(value: string): void;
   /** Commits typed text; returns the honest time to put back in the field. */
   onCommit(text: string): string;
   /**
@@ -1106,13 +1162,13 @@ interface TimeFieldProps {
  * slot, one reading, and the page carries exactly one millisecond reading, on
  * the one row that is active.
  *
- * The field is uncontrolled and commits on leaving it (or on Enter, which is
- * the same thing): the row's stored time seeds it, and the panel writes the
- * honest value back — the exact time when the domain took it, the unchanged
- * stored one when it did not — so the field never shows a time the record does
- * not hold. The `<input>` below is keyed on that stored time, which is the one
- * thing that re-seeds it: a mark nudged by a tenth is a new stored time, and the
- * new key gives the field a fresh default in place of the text being typed.
+ * The field is controlled by the page's draft map (T131) and commits on
+ * leaving it (or on Enter, which is the same thing): while it differs from the
+ * row's stored time, exit guards and Save treat the text as unsaved work; on
+ * commit, the draft clears so the field settles back onto the exact time the
+ * domain accepted or the unchanged stored time it refused. The `<input>` below
+ * is keyed on that stored time, which re-seeds it when a nudge changes the
+ * mark's time.
  *
  * The field is also what arms the pin (T64): the block follows the playhead
  * from row to row, and the one thing that may hold it still is a caret in this
@@ -1124,13 +1180,22 @@ interface TimeFieldProps {
  * caret's presence pins are all the caller's. A mark's row and a movement's
  * header differ in every one of those and in nothing else.
  */
-function TimeField({ time, seed, label, onCommit, onPin }: TimeFieldProps) {
+function TimeField({
+  value,
+  storedValue,
+  seed,
+  label,
+  navBlocked,
+  onChange,
+  onCommit,
+  onPin,
+}: TimeFieldProps) {
   return (
     <input
       key={seed}
       type="text"
       className="markings-row-time"
-      defaultValue={time}
+      value={value}
       aria-label={label}
       // The caret has arrived: this row holds the block, and the panel stops
       // following the playhead until it leaves (T64). Focus is the whole of
@@ -1138,7 +1203,9 @@ function TimeField({ time, seed, label, onCommit, onPin }: TimeFieldProps) {
       // Safari on macOS does not focus a button on click, and the same
       // gesture would pin there and not in Chrome.
       onFocus={onPin}
+      onChange={(event) => onChange(event.currentTarget.value)}
       onBlur={(event) => {
+        if (navBlocked) return;
         const field = event.currentTarget;
         // The caret leaving is the row's business, not this field's (T69): the
         // row is the only thing that can tell a step from this field to the
@@ -1147,9 +1214,8 @@ function TimeField({ time, seed, label, onCommit, onPin }: TimeFieldProps) {
         //
         // Nothing typed is nothing to commit — and re-committing the time
         // the row holds would only re-validate a time already accepted.
-        if (field.value === time) return;
-        // The panel writes the honest value back.
-        field.value = onCommit(field.value);
+        if (field.value === storedValue) return;
+        onCommit(field.value);
       }}
       onKeyDown={(event) => {
         // Enter commits by leaving the field — one commit path, not two.
@@ -1164,6 +1230,8 @@ interface NudgeDeckProps {
   side: 'minus' | 'plus';
   /** The deck's controls, outboard first: the half, then the tenth. */
   controls: NudgeControl[];
+  /** Defers pin release across the mousedown-blur-click sequence on a nudge button. */
+  onNudgeStart(): void;
   /** Nudges the row by `delta` seconds, negative for earlier. */
   onNudge(delta: number): void;
 }
@@ -1181,7 +1249,7 @@ interface NudgeDeckProps {
  * carry no title: a tooltip is not something a control can be held to, and the
  * step is now written on the control that takes it (see `nudgeControls`).
  */
-function NudgeDeck({ side, controls, onNudge }: NudgeDeckProps) {
+function NudgeDeck({ side, controls, onNudgeStart, onNudge }: NudgeDeckProps) {
   return (
     <div className={`markings-nudge-deck markings-nudge-deck-${side}`}>
       {controls.map((control, position) => (
@@ -1194,6 +1262,8 @@ function NudgeDeck({ side, controls, onNudge }: NudgeDeckProps) {
           key={position}
           type="button"
           className="markings-nudge"
+          onPointerDown={onNudgeStart}
+          onMouseDown={onNudgeStart}
           onClick={() => onNudge(control.delta)}
         >
           {control.label}
@@ -1212,19 +1282,19 @@ interface CorrectionBlockProps {
    * this one field, because the blocks differ only in what they say.
    */
   groupLabel: string;
-  /** The domain's refusal of the last commit on this row, if it refused one. */
-  error: string | null;
+  /** Defers pin release across the mousedown-blur-click sequence on a nudge button. */
+  onNudgeStart(): void;
   /** Nudges the row by `delta` seconds, negative for earlier. */
   onNudge(delta: number): void;
 }
 
 /**
  * The correction decks the active row carries (T57, T59, T64, T71): the four
- * nudge controls, and the domain's refusal when it refuses one. One block for
- * both kinds of row, because it is one correction — a boundary placed by ear at
- * the playhead lands late by human reaction time exactly as a mark does, so the
- * two are made exact by the same gesture, in the same steps, and then a tenth
- * of a second apart whether or not they say so the same way.
+ * nudge controls. One block for both kinds of row, because it is one
+ * correction — a boundary placed by ear at the playhead lands late by human
+ * reaction time exactly as a mark does, so the two are made exact by the same
+ * gesture, in the same steps, and then a tenth of a second apart whether or not
+ * they say so the same way.
  *
  * The four controls come from `nudgeControls`, and the held state they are a
  * function of is handed in — read once by the page, and passed down, rather
@@ -1233,18 +1303,14 @@ interface CorrectionBlockProps {
  * without the other; the reading itself belongs to the surface that is not
  * remounted row by row.
  *
- * The row's time used to be read here too; it lives in the row itself now
- * (T68), in the slot its clock occupies, because the correction is made where
- * the time is read. The block is what is left: it stays under the row that
- * carries the field, so the nudges keep the place a correction has always been
- * made in, and a refusal is still reported beside the row that caused it rather
- * than away in a slot the student has already left.
+ * Both the row's time (T68) and any refusal of it (T131) live on the row itself
+ * rather than in this block, so a refused time stays visible and announced once
+ * even after playback moves the block to another row.
  *
- * It is presentational: which row, what the domain said of it, and what a nudge
- * means are all the caller's. A mark's row and a movement's header differ in
- * every one of those and in nothing else.
+ * It is presentational: which row and what a nudge means are the caller's. A
+ * mark's row and a movement's header differ in those and in nothing else.
  */
-function CorrectionBlock({ shiftHeld, groupLabel, error, onNudge }: CorrectionBlockProps) {
+function CorrectionBlock({ shiftHeld, groupLabel, onNudgeStart, onNudge }: CorrectionBlockProps) {
   const controls = nudgeControls(shiftHeld);
   return (
     // The group is named for the row it corrects, so the block is not a set of
@@ -1254,20 +1320,15 @@ function CorrectionBlock({ shiftHeld, groupLabel, error, onNudge }: CorrectionBl
       <NudgeDeck
         side="minus"
         controls={controls.filter((control) => control.direction < 0)}
+        onNudgeStart={onNudgeStart}
         onNudge={onNudge}
       />
       <NudgeDeck
         side="plus"
         controls={controls.filter((control) => control.direction > 0)}
+        onNudgeStart={onNudgeStart}
         onNudge={onNudge}
       />
-      {error !== null && (
-        // The domain's own sentence, inside the block that holds the field that
-        // caused it.
-        <p role="alert" className="markings-row-error">
-          {error}
-        </p>
-      )}
     </div>
   );
 }
@@ -1279,23 +1340,15 @@ interface MovementCorrectionProps {
 
 /**
  * The movement being re-timed (T59): its decks, under the header that holds the
- * field it is re-timed in (T68).
- *
- * What the domain refuses here is not a nonsense time, as it is for a mark, but
- * a real one that lands on or past a neighbour — and its guidance says which
- * movement is in the way. The block shows it, under the header holding the
- * field that caused it.
+ * field it is re-timed in (T68). Refusals show with the header so they stay
+ * visible after playback moves the block on (T131).
  */
 function MovementCorrection({ movement, authoring }: MovementCorrectionProps) {
   return (
     <CorrectionBlock
       shiftHeld={authoring.shiftHeld}
       groupLabel={`Re-time movement ${movement.name}`}
-      error={
-        authoring.movementTimeError?.movementId === movement.id
-          ? authoring.movementTimeError.message
-          : null
-      }
+      onNudgeStart={() => authoring.onNudgeStart(movement.id)}
       onNudge={(delta) => authoring.onNudgeMovement(movement, delta)}
     />
   );
@@ -1357,9 +1410,11 @@ interface MarkerRowProps {
  * things that name a mark belong together rather than at opposite ends of the
  * row with the clock wedged between them.
  *
- * The alias field is uncontrolled and commits on leaving it (or on Enter,
- * which is the same thing): the marker's stored alias is what the field is
- * seeded with, and what it is put back to when the domain refuses the text.
+ * The alias field is controlled by the page's draft map (T131) and commits on
+ * leaving it (or on Enter, which is the same thing): while it differs from the
+ * marker's stored alias, exit guards and Save treat it as unsaved work; on
+ * commit, the draft clears so the field settles back onto the normalized alias
+ * or the unchanged stored one if refused.
  *
  * The mark's exact time (T68) is read and typed in the slot the clock occupies,
  * on the row itself — so the correction is made where the time is read. The row
@@ -1399,8 +1454,12 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
   // put it in would be that work multiplied by the whole project, per tick.
   /** The mark's exact time, the way the correction field reads and writes it. */
   const exactTime = carrying ? formatTime(marker.time, duration) : '';
+  const aliasKey: DraftFieldKey = `marker-alias:${marker.id}`;
+  const aliasValue = authoring?.drafts[aliasKey] ?? storedAlias;
+  const timeKey: DraftFieldKey = `marker-time:${marker.id}`;
+  const timeValue = authoring?.drafts[timeKey] ?? exactTime;
   const timeError =
-    authoring !== undefined && carrying && authoring.timeError?.markerId === marker.id
+    authoring !== undefined && authoring.timeError?.markerId === marker.id
       ? authoring.timeError.message
       : null;
   const classes = `${passed ? ' passed' : ''}${carrying ? ' correcting' : ''}`.trim();
@@ -1433,7 +1492,11 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
       // time — so the rule is the row's own rather than either field's, and
       // stepping from one to the other is one edit, not two.
       onBlur={(event) => {
-        if (caretLeftTheRow(event.currentTarget, event.relatedTarget)) {
+        if (authoring?.navBlocked) return;
+        if (
+          caretLeftTheRow(event.currentTarget, event.relatedTarget) &&
+          !(authoring?.isPressingNudge(marker.id) ?? false)
+        ) {
           authoring?.onReleasePin();
         }
       }}
@@ -1513,7 +1576,7 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
             <input
               type="text"
               className="markings-alias-slot markings-row-alias"
-              defaultValue={storedAlias}
+              value={aliasValue}
               aria-label={`Alias for marker ${identity}`}
               // The quiet hint (T96): the one field on the page that says
               // nothing about what it takes when it is empty — a label box,
@@ -1527,15 +1590,16 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
               // of the same gesture in the time field, and the reason a name
               // half-typed is not unmounted by the next mark going by.
               onFocus={() => authoring.onPin(marker.id)}
+              onChange={(event) =>
+                authoring.onDraftChange(aliasKey, event.currentTarget.value, storedAlias)
+              }
               onBlur={(event) => {
+                if (authoring.navBlocked) return;
                 const field = event.currentTarget;
                 // Nothing typed is nothing to commit — and re-committing the
                 // stored alias would only re-validate text already accepted.
                 if (field.value === storedAlias) return;
-                // The panel writes the honest value back: the normalized alias
-                // when the domain took it, the unchanged stored one when it did
-                // not — so the field never shows text the record does not hold.
-                field.value = authoring.onAlias(marker, field.value);
+                authoring.onAlias(marker, field.value);
               }}
               onKeyDown={(event) => {
                 // Enter commits by leaving the field — one commit path, not two.
@@ -1566,9 +1630,12 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
             // the name and ahead of the trash — so the row the playhead arrives
             // on is the row it already was, one reading swapped for another.
             <TimeField
-              time={exactTime}
+              value={timeValue}
+              storedValue={exactTime}
               seed={marker.time}
               label={`Time for marker ${identity}`}
+              navBlocked={authoring.navBlocked}
+              onChange={(value) => authoring.onDraftChange(timeKey, value, exactTime)}
               onCommit={(text) => authoring.onTime(marker, text)}
               onPin={() => authoring.onPin(marker.id)}
             />
@@ -1588,11 +1655,16 @@ function MarkerRow({ marker, naming, passed, carrying, duration, onSeek, authori
           {aliasError}
         </p>
       )}
+      {timeError !== null && (
+        <p role="alert" className="markings-row-error">
+          {timeError}
+        </p>
+      )}
       {carrying && authoring !== undefined && (
         <CorrectionBlock
           shiftHeld={authoring.shiftHeld}
           groupLabel={`Correct marker ${identity}`}
-          error={timeError}
+          onNudgeStart={() => authoring.onNudgeStart(marker.id)}
           onNudge={(delta) => authoring.onNudge(marker, delta)}
         />
       )}
