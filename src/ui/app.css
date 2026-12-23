@@ -42,6 +42,12 @@
   --sans: 'Public Sans', system-ui, -apple-system, sans-serif;
 }
 
+/* No default body margin (T134): on narrow phones the browser's 8px margin
+   steals 16px from the navbar rail and pushes the page sideways. */
+body {
+  margin: 0;
+}
+
 /* The page's frame: a maximum width, centred, with fluid side padding,
    applied to the navbar's contents and to the page beneath it, so the two are
    always the same width.
@@ -109,13 +115,14 @@
      frame. */
   --player-video-min: 560px;
   /* Everything above and below the recording's own box on a player page: the
-     body's 8px default margin, the navbar and its rule (57px), the page's 24px
-     top and 32px bottom padding, the project page's save line (~28px), the
-     title band (~52px), and the timeline stack below the video — the embed's
-     margin and the strip itself (~179px). The project page is now the taller
-     of the two stacks: the public view's back link above the player (~50px)
-     went with T75, which left it the shorter of the two and this budget paying
-     for ~22px no page needs.
+     navbar and its rule (57px), the page's 24px top and 32px bottom padding,
+     the project page's save line (~28px), the title band (~52px), and the
+     timeline stack below the video — the embed's margin and the strip itself
+     (~179px). The browser's default 8px body margin is cleared above (T134),
+     removing 16px vertically from this budget (355px -> 339px). The project
+     page is now the taller of the two stacks: the public view's back link
+     above the player (~50px) went with T75, which left it the shorter of the
+     two and this budget paying for ~22px no page needs.
 
      The strip's own part of that last item is the stave (T79), which both
      pages draw now (T98): 139px, against the plain bar's 58px this budget no
@@ -125,7 +132,7 @@
      It is a hand-summed estimate, and its failure direction is chosen: too
      small and the public page scrolls by a few pixels, too large and the
      recording is only slightly narrower than it could be. Bias it upward. */
-  --player-chrome: 355px;
+  --player-chrome: 339px;
 }
 
 /* The same breakpoint the split itself stacks at (player.css) — the two values
@@ -134,5 +141,26 @@
 @media (max-width: 920px) {
   .page-rail {
     max-width: none;
+  }
+}
+
+/* Signed-out legal links leave the navbar when the rail is too narrow for them
+   (user.css, 480px) and reappear here so Privacy and Terms stay reachable on
+   every route at every width (T134). Decided by the rail's inline size,
+   matching `.app-nav-inner`. */
+.app-footer-inner {
+  container-type: inline-size;
+}
+
+.app-footer-legal {
+  display: none;
+}
+
+@container (max-width: 480px) {
+  .app-footer-legal {
+    display: flex;
+    padding-block: 16px;
+    border-top: 1px solid var(--rule);
+    font-family: var(--sans);
   }
 }
