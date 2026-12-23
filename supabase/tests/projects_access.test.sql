@@ -10,7 +10,7 @@
 
 begin;
 
-select plan(71);
+select plan(75);
 
 -- ---------------------------------------------------------------------------
 -- Fixtures (created as postgres, bypassing RLS and write triggers)
@@ -457,6 +457,62 @@ select results_eq(
     returning publication_status$$,
   $$values ('published'::text)$$,
   'trusted User editing name, markers, and movements stays published'
+);
+
+-- The other two ways into review: a private project made public, whatever
+-- status the row carried while it was private, and an edit to a rejected one.
+reset role;
+insert into public.projects (
+  id, owner_id, name, recording_title, video_id, duration,
+  markers, movements, visibility, publication_status
+)
+values
+  ('20000000-0000-4000-8000-000000000071', '10000000-0000-4000-8000-000000000001', 'Alice flips',     'Recording A', 'vid00000071', 200, '[]'::jsonb, '[]'::jsonb, 'private', 'published'),
+  ('20000000-0000-4000-8000-000000000072', '10000000-0000-4000-8000-000000000003', 'Trusted flips', 'Recording T', 'vid00000072', 300, '[]'::jsonb, '[]'::jsonb, 'private', 'pending');
+
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select results_eq(
+  $$update public.projects set visibility = 'public'
+    where id = '20000000-0000-4000-8000-000000000071'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'private project made public enters review'
+);
+select results_eq(
+  $$update public.projects set duration = 201
+    where id = '20000000-0000-4000-8000-000000000003'
+    returning publication_status$$,
+  $$values ('rejected'::text)$$,
+  'duration-only correction does not resubmit a rejected project'
+);
+select results_eq(
+  $$update public.projects set name = 'Alice resubmitted'
+    where id = '20000000-0000-4000-8000-000000000003'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'editing a rejected project resubmits it for review'
+);
+
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000003', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select results_eq(
+  $$update public.projects set visibility = 'public'
+    where id = '20000000-0000-4000-8000-000000000072'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'trusted User''s private project made public is published'
 );
 
 -- ---------------------------------------------------------------------------
