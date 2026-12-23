@@ -98,11 +98,15 @@ dashboard's SQL editor.
 ### Reviewing the queue
 
 ```sql
-select id, name, recording_title, video_id, created_at, owner_id
+select id, name, recording_title, video_id, created_at, updated_at::text as updated_at, owner_id
 from public.projects
 where visibility = 'public' and publication_status = 'pending'
 order by created_at;
 ```
+
+Select `updated_at::text` so you copy the timestamp at full microsecond
+precision. An epoch value or a millisecond-rounded timestamp will not match
+when publishing.
 
 The owner reads the submitted project back as itself: open the video in the app
 and confirm the marks land on it. The review checklist, for each project:
@@ -118,23 +122,63 @@ and confirm the marks land on it. The review checklist, for each project:
 
 ### Acting on a row
 
-`moderate_project(row_id, action)` is the only sanctioned state change (execute
-is revoked from PUBLIC, anon, and authenticated — a client role can never call
-it). The transitions are
-strict and scoped to public rows; an invalid move raises instead of silently
-doing nothing:
+`moderate_project(row_id, action, expected_updated_at default null)` is the
+only sanctioned state change (execute is revoked from PUBLIC, anon, and
+authenticated — a client role can never call it). The two-argument signature
+`moderate_project(uuid, text)` has been replaced by this three-argument one.
+The transitions are strict and scoped to public rows; an invalid move raises
+instead of silently doing nothing:
 
 ```sql
--- Accept: the project becomes public, and readers' anonymous lookups return it.
-select public.moderate_project('<row id>', 'publish');
+-- Accept: pass the exact updated_at timestamp you reviewed (full microseconds).
+-- If the row changed in between, nothing is updated and an error tells you to
+-- review the current version again. Clears any moderation hold.
+select public.moderate_project('<row id>', 'publish', '<updated_at from queue>');
 
 -- Deny: the owner's status flips to "Rejected"; editing the project and
--- saving it again returns it to the queue.
+-- saving it again returns it to the queue. Leaves any hold as it is.
 select public.moderate_project('<row id>', 'reject');
 
 -- Withdraw: a published project goes back to pending (bad attribution, a
--- copyright claim) and readers stop seeing it immediately.
+-- copyright claim), readers stop seeing it immediately, and a hold is placed
+-- on the project so only a maintainer's publish can make it public again.
 select public.moderate_project('<row id>', 'unpublish');
+```
+
+Calling `publish` without the third argument is refused with an error naming
+`p_expected_updated_at`. `reject` and `unpublish` do not require it.
+
+`updated_at` moves when `name`, `markers`, `movements`, `visibility`, `naming`,
+or `publication_status` changes, so an owner's autosave or rename between
+review and publish invalidates the reviewed timestamp. A `duration`-only update
+does not move `updated_at`.
+
+#### The moderation hold
+
+`unpublish` sets `moderation_hold = true` on the project row. While a project
+is held:
+
+- No owner write makes it `published`, even for a trusted user — including
+  toggling visibility private and back to public, combining visibility with
+  content edits, or editing the project after a subsequent `reject`. A write
+  that would otherwise have published it leaves it `pending`.
+- Ordinary edits to the held project still save.
+- No client role can set or clear `moderation_hold`.
+- `reject` leaves the hold unchanged.
+- `publish` clears the hold, after which the project behaves like any other
+  (including trusted-user edits and resubmissions).
+
+A hold applies to the project itself; to stop an account publishing, suspend
+it (below).
+
+Only an `unpublish` made since the hold was introduced
+(`20261224000000_moderation_hold_and_version.sql`) places one. Right after
+applying that migration, place it by hand on any project withdrawn earlier that
+should stay withdrawn:
+
+```sql
+update public.projects set moderation_hold = true
+where id = '<row id>' and publication_status in ('pending', 'rejected');
 ```
 
 ### Suspending a user
@@ -155,9 +199,10 @@ public visibility, not the private workspace.
 
 ### The trust threshold
 
-One number in `supabase/migrations/20260917000000_init.sql` bounds the queue:
-**3 published public projects to be trusted** — the threshold inside
-`user_is_trusted`. A trusted user's new
+One number bounds the queue: **3 published public projects to be trusted** —
+the threshold inside `internal.user_is_trusted`, defined in
+`supabase/migrations/20261226000000_internal_helpers_and_anon_columns.sql`. To
+change it, add a migration that redefines that function. A trusted user's new
 public projects publish immediately, and their edits to published or rejected
 projects stay out of the queue too — the escape valve. There is no published-
 per-video guard and no submission rate limit anymore: many public projects per

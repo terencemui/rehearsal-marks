@@ -26,12 +26,14 @@ const YOUTUBE_FAILED_EXPLANATION =
 const MARKERS_STYLESHEET_CAP = 320;
 
 /**
- * The narrowest the stacked list may be. The viewport cap keeps the panel on
- * screen; just under the stacking breakpoint a full-width video fills the
- * fold and leaves little room, and without this floor the panel would
- * collapse to a two-row sliver.
+ * The shortest the measured marker list may be, in both layouts (T133). In the
+ * stacked layout a full-width video just under the breakpoint can fill the fold
+ * and leave little viewport below it; side by side a wrapped alias in the
+ * display readout can push the list down toward the video's bottom. In either
+ * case this floor keeps a usable band rather than collapsing the list — side by
+ * side, the side column may then run below the video.
  */
-const STACKED_MARKERS_MIN = 120;
+const MARKERS_MIN_HEIGHT = 120;
 
 export interface RecordingSurfaceProps {
   /** The session's controller — the playback store and every seek. */
@@ -114,10 +116,11 @@ export function RecordingSurface({
   const splitRef = useRef<HTMLDivElement>(null);
   /**
    * The measured cap on the markers list. In the side-by-side split it keeps
-   * the list's bottom within the video's; in the stacked layout (and the
-   * failure state) it caps the list to the viewport, so the panel fits on
-   * screen and scrolls within it. null is only the pre-measure first paint —
-   * the stylesheet's fixed cap holds until the geometry lands.
+   * the list's bottom within the video's, down to `MARKERS_MIN_HEIGHT`; in the
+   * stacked layout (and the failure state) it caps the list to the viewport
+   * with the same floor, so the panel fits on screen and scrolls within it.
+   * null is only the pre-measure first paint — the stylesheet's fixed cap
+   * holds until the geometry lands.
    */
   const [markersMaxHeight, setMarkersMaxHeight] = useState<number | null>(null);
   // The playback store lives behind the seam; the surface subscribes to it directly.
@@ -136,11 +139,14 @@ export function RecordingSurface({
    * The markers list's band: a measured cap so a marker-heavy project scrolls
    * instead of outrunning its container. In the side-by-side split the bound
    * is the video's bottom — the gap between the list's own top and the video's
-   * bottom. In the stacked layout the list sits below the video, so the bound
-   * is the viewport instead — a panel that fits on screen and scrolls within
-   * it rather than growing the page past the fold. Re-run whenever the
-   * geometry moves (the video column grows as its embed renders 16:9, the
-   * side column grows as a passed marker's alias wraps, the viewport resizes).
+   * bottom, floored at `MARKERS_MIN_HEIGHT` so a wrapped readout alias never
+   * squeezes the list away (the side column may then run below the video). In
+   * the stacked layout the list sits below the video, so the bound is the
+   * viewport instead — a panel that fits on screen and scrolls within it
+   * rather than growing the page past the fold, with the same floor. Re-run
+   * whenever the geometry moves (the video column grows as its embed renders
+   * 16:9, the side column grows as a passed marker's alias wraps, the viewport
+   * resizes).
    */
   useLayoutEffect(() => {
     const split = splitRef.current;
@@ -167,16 +173,18 @@ export function RecordingSurface({
         setMarkersMaxHeight(
           Math.min(
             MARKERS_STYLESHEET_CAP,
-            Math.max(STACKED_MARKERS_MIN, window.innerHeight - listTop - 8),
+            Math.max(MARKERS_MIN_HEIGHT, window.innerHeight - listTop - 8),
           ),
         );
         return;
       }
-      // A breath of air between the last row and the video's bottom edge — but
-      // never past the stylesheet's ceiling, so a tall video on a wide desktop
-      // viewport can't inflate the panel past the design's tallest list.
+      // A breath of air between the last row and the video's bottom edge —
+      // bounded above by the stylesheet's ceiling (so a tall video can't
+      // inflate the panel past the design's tallest list) and below by the
+      // shared floor (so a wrapped alias in the readout never squeezes the
+      // list away; the side column may then run below the video).
       setMarkersMaxHeight(
-        Math.min(MARKERS_STYLESHEET_CAP, Math.max(0, videoBottom - listTop - 8)),
+        Math.min(MARKERS_STYLESHEET_CAP, Math.max(MARKERS_MIN_HEIGHT, videoBottom - listTop - 8)),
       );
     };
     measure();

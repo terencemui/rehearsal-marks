@@ -152,24 +152,27 @@ export function Navbar({
     const next = event.target.value;
     setDraft(next);
     if (scopedToWorkspace) {
-      void navigate(projectsPath(next), { replace: true });
+      void navigate(projectsPath(next), { replace: true, preventScrollReset: true });
       return;
     }
     if (!onGallery) return;
-    void navigate(galleryPath(next), { replace: true });
+    void navigate(galleryPath(next), { replace: true, preventScrollReset: true });
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    setSearchOpen(false);
+    if (searchOpen) {
+      setSearchOpen(false);
+      triggerRef.current?.focus();
+    }
     const trimmed = draft.trim();
     if (scopedToWorkspace) {
-      void navigate(projectsPath(trimmed), { replace: true });
+      void navigate(projectsPath(trimmed), { replace: true, preventScrollReset: true });
       return;
     }
     // One path for Enter and the button: trim, and replace on the gallery so
     // Back still leaves it rather than stepping through submissions.
-    void navigate(galleryPath(trimmed), { replace: onGallery });
+    void navigate(galleryPath(trimmed), { replace: onGallery, preventScrollReset: onGallery });
   }
 
   return (
@@ -178,7 +181,7 @@ export function Navbar({
         <h1 className="app-name">
           <Link to="/" className="app-name-link">
             <span className="app-mark" aria-hidden="true">R</span>
-            Rehearsal Marks
+            <span className="app-name-text">Rehearsal Marks</span>
           </Link>
         </h1>
         <form

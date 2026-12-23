@@ -15,6 +15,7 @@
 import { parseMarkers, parseMovements } from '../domain';
 import type { Naming } from '../domain';
 import type { PublicProject, PublicProjectSummary } from './api';
+import { isUuid } from './types';
 
 /** The anon-key client identity a read carries; RLS is the boundary, not the key. */
 export interface ProjectsConfig {
@@ -126,7 +127,7 @@ export async function getPublicProject(
   { fetchText, config }: ProjectsReadDependencies,
 ): Promise<PublicProject | null> {
   if (config === null) return null;
-  if (!UUID_PATTERN.test(id)) return null;
+  if (!isUuid(id)) return null;
   const url = projectsQuery(config, DETAIL_SELECT);
   url.searchParams.set('id', `eq.${id}`);
   url.searchParams.set('limit', '1');
@@ -152,7 +153,7 @@ export async function recordView(
   id: string,
   { postJson, config }: RecordViewDependencies,
 ): Promise<void> {
-  if (config === null || !UUID_PATTERN.test(id)) return;
+  if (config === null || !isUuid(id)) return;
   const url = new URL('/rest/v1/rpc/record_project_view', config.supabaseUrl);
   await postJson(url.toString(), anonHeaders(config.anonKey), { p_id: id });
 }
@@ -171,9 +172,6 @@ export async function postProjectsJson(
   });
   if (!response.ok) throw invalidResponse();
 }
-
-/** The schema's key shape — the id a `projects` row can carry. */
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The header pair an anonymous read carries: the anon key names the role RLS applies. */
 function anonHeaders(anonKey: string): Record<string, string> {

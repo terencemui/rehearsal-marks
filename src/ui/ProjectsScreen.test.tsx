@@ -30,7 +30,7 @@ function renderScreen(overrides: Partial<ProjectsScreenProps> = {}) {
     onOpenMarkings: vi.fn(),
     onRename: vi.fn(),
     onDelete: vi.fn(),
-    onToggleVisibility: vi.fn(),
+    onSetVisibility: vi.fn(),
     onSetNaming: vi.fn(),
     ...overrides,
   };
@@ -272,6 +272,23 @@ describe('ProjectsScreen rename', () => {
     expect(props.onRename).toHaveBeenCalledTimes(1);
     expect(props.onRename).toHaveBeenCalledWith('project-1', 'Renamed');
   });
+
+  it('caps the rename input at 200 characters and refuses an over-long name with a message', async () => {
+    const user = userEvent.setup();
+    const { props } = renderScreen();
+    await openMore(user);
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    expect(input).toHaveAttribute('maxlength', '200');
+
+    // Programmatic or pre-existing over-long values are still refused on commit.
+    fireEvent.change(input, { target: { value: 'a'.repeat(201) } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(props.onRename).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/200/);
+  });
 });
 
 describe('ProjectsScreen delete', () => {
@@ -316,6 +333,13 @@ describe('ProjectsScreen review and visibility', () => {
     expect(screen.getByText(text)).toBeInTheDocument();
   });
 
+  it('explains in the Published tooltip that the project is listed in the public gallery', () => {
+    renderScreen({ projects: [summary({ publicationStatus: 'published' })] });
+    const badge = screen.getByText('Published');
+    expect(badge).toHaveAttribute('title', expect.stringMatching(/public gallery/i));
+    expect(badge.getAttribute('title')).not.toMatch(/anyone who is given the project/i);
+  });
+
   it('shows a Private tag instead of a review badge for a private project', () => {
     renderScreen({ projects: [summary({ visibility: 'private', publicationStatus: 'pending' })] });
     expect(screen.getByText('Private')).toBeInTheDocument();
@@ -327,7 +351,7 @@ describe('ProjectsScreen review and visibility', () => {
     const { props } = renderScreen();
     await openMore(user);
     await user.click(screen.getByRole('button', { name: 'Make private' }));
-    expect(props.onToggleVisibility).toHaveBeenCalledWith('project-1');
+    expect(props.onSetVisibility).toHaveBeenCalledWith('project-1', 'private');
   });
 
   it('offers to make a private project public, noting review re-entry', async () => {
@@ -337,7 +361,31 @@ describe('ProjectsScreen review and visibility', () => {
     const toggle = screen.getByRole('button', { name: 'Make public' });
     expect(toggle).toHaveAttribute('title', expect.stringMatching(/review again/));
     await user.click(toggle);
-    expect(props.onToggleVisibility).toHaveBeenCalledWith('project-1');
+    expect(props.onSetVisibility).toHaveBeenCalledWith('project-1', 'public');
+  });
+
+  it('disables Rename and Delete while busy, even when the "More" disclosure is already open', async () => {
+    const user = userEvent.setup();
+    const { rerender, props } = renderScreen({ busy: false });
+    await openMore(user);
+
+    rerender(<ProjectsScreen {...props} busy />);
+    expect(screen.getByRole('button', { name: 'Rename' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled();
+
+    // Armed delete confirm also stays disabled when busy flips true.
+    rerender(<ProjectsScreen {...props} busy={false} />);
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    rerender(<ProjectsScreen {...props} busy />);
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+
+    // Open rename input also stays disabled when busy flips true.
+    rerender(<ProjectsScreen {...props} busy={false} />);
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    rerender(<ProjectsScreen {...props} busy />);
+    expect(screen.getByRole('textbox', { name: 'Project name' })).toBeDisabled();
   });
 
   it('disables the "More" disclosure trigger while a workspace pipeline runs', () => {
@@ -468,7 +516,7 @@ describe('ProjectsScreen search (T112)', () => {
 
   it('filters the grid by a project’s own name or its recording title, and reports the count', () => {
     renderScreen({ projects: [brahms, chopin], query: 'chopin' });
-    expect(screen.getByText('1 project found.')).toBeInTheDocument();
+    expect(screen.getByText('1 project found for “chopin”.')).toBeInTheDocument();
     expect(screen.getAllByRole('listitem')).toHaveLength(1);
     expect(screen.getByText('Chopin Op. 28')).toBeInTheDocument();
     expect(screen.queryByText('Brahms Op. 118 No. 2')).not.toBeInTheDocument();
@@ -476,7 +524,7 @@ describe('ProjectsScreen search (T112)', () => {
 
   it('reports a zero count, distinct from the "no projects at all" empty state, when nothing matches', () => {
     renderScreen({ projects: [brahms, chopin], query: 'nothing like this' });
-    expect(screen.getByText('0 projects found.')).toBeInTheDocument();
+    expect(screen.getByText('0 projects found for “nothing like this”.')).toBeInTheDocument();
     expect(screen.queryByText('No projects yet.')).not.toBeInTheDocument();
     expect(screen.queryByRole('listitem')).not.toBeInTheDocument();
   });
