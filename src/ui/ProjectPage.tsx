@@ -99,6 +99,7 @@ export function ProjectPage({ projectsApi, controllerFactory, onExitStatus, onNo
       .getProject(id)
       .then((project) => {
         if (cancelled) return;
+        onNoticeRef.current(null);
         if (project === null) {
           // A row that no longer exists — the not-found page.
           setMissingId(id);

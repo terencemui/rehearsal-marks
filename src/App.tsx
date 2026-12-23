@@ -7,6 +7,7 @@ import type { AuthController, AuthControllerOptions, AuthState } from './auth';
 import { createDefaultProjectsApi } from './projects/api';
 import type { ProjectsApi } from './projects/api';
 import type { SaveStatus } from './projects/autosave';
+import { ProjectsError } from './projects/errors';
 import type { ProjectSummary } from './projects/types';
 import { MARKINGS_ROUTE } from './routes';
 import { fetchYouTubeTitle } from './youtube';
@@ -19,7 +20,15 @@ import { NotWiredUpScreen } from './ui/NotWiredUpScreen';
 import { ProjectPage } from './ui/ProjectPage';
 import { PublicProjectView } from './ui/PublicProjectView';
 import { WorkspaceScreen } from './ui/WorkspaceScreen';
+import type { MutationQueueState } from './ui/WorkspaceScreen';
 import './ui/app.css';
+
+type NoticeSource = 'list-read' | 'open' | 'action';
+
+interface WorkspaceNotice {
+  source: NoticeSource;
+  message: string;
+}
 
 export interface AppProps {
   /** Test seam: overrides the audio controller. */
@@ -98,6 +107,7 @@ function WiredApp({
   authFactory = createDefaultAuthController,
 }: WiredAppProps = {}) {
   const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
+  const projectsRef = useRef<ProjectSummary[] | null>(null);
   const [status, setStatus] = useState<SaveStatus>('idle');
   /**
    * The routed page — the location is the shell's page: navigation swaps the
@@ -105,7 +115,7 @@ function WiredApp({
    * navigation token that a slow create reads before it lands.
    */
   const location = useLocation();
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<WorkspaceNotice | null>(null);
   /** The user session — starts restoring until the first event, answer, or timeout. */
   const [authState, setAuthState] = useState<AuthState>({ kind: 'restoring' });
   /**
@@ -139,6 +149,14 @@ function WiredApp({
    * now (T45): it holds no lock.)
    */
   const workingRef = useRef(false);
+  /** FIFO mutation queue for rename, visibility, naming, and delete — survives workspace unmounts. */
+  const mutationQueueRef = useRef<MutationQueueState>({
+    tail: Promise.resolve(),
+    pending: 0,
+    sawReview: false,
+    sawError: false,
+    lastOutcome: null,
+  });
   /**
    * The session controller for the app's lifetime — created on mount,
    * destroyed on unmount. Auth state lives here in App state only: it never
@@ -149,14 +167,39 @@ function WiredApp({
   /** The server-project surface for the app's lifetime — created on mount like the auth controller. */
   const projectsApiRef = useRef<ProjectsApi | null>(null);
 
-  /** Re-reads the workspace list; a failed read surfaces as a notice, never a rejection. */
-  async function refreshProjects(): Promise<void> {
+  /** Records an action notice (or clears any notice when null). */
+  function handleActionNotice(message: string | null): void {
+    setNotice(message === null ? null : { source: 'action', message });
+  }
+
+  /** Records an open failure, or clears only a stale open failure on the next successful open. */
+  function handleOpenNotice(message: string | null): void {
+    setNotice((current) => {
+      if (message === null) {
+        return current?.source === 'open' ? null : current;
+      }
+      return { source: 'open', message };
+    });
+  }
+
+  /** Re-reads the workspace list; clears a prior list-read error on success, never an unrelated notice. */
+  async function refreshProjects(): Promise<ProjectSummary[] | null> {
     const api = projectsApiRef.current;
-    if (api === null) return;
+    if (api === null) return null;
     try {
-      setProjects(await api.listMyProjects());
-    } catch {
-      setNotice('Something went wrong reading the project list. Please reload.');
+      const next = await api.listMyProjects();
+      projectsRef.current = next;
+      setProjects(next);
+      setNotice((current) => (current?.source === 'list-read' ? null : current));
+      return next;
+    } catch (error) {
+      const message =
+        error instanceof ProjectsError &&
+        (error.code === 'not-signed-in' || error.code === 'banned')
+          ? error.message
+          : 'Something went wrong reading the project list. Please reload.';
+      setNotice({ source: 'list-read', message });
+      return null;
     }
   }
 
@@ -212,6 +255,7 @@ function WiredApp({
     }
     prevAuthKindRef.current = authState.kind;
     if (authState.kind !== 'signed-in') {
+      projectsRef.current = null;
       setProjects(null);
       setStatus('idle');
       setNotice(null);
@@ -310,14 +354,16 @@ function WiredApp({
                   <WorkspaceScreen
                     projectsApi={projectsApiRef.current}
                     projects={projects}
+                    projectsRef={projectsRef}
                     status={status}
-                    notice={notice}
+                    notice={notice?.message ?? null}
                     onStatus={setStatus}
-                    onNotice={setNotice}
+                    onNotice={handleActionNotice}
                     refreshProjects={refreshProjects}
                     fetchTitle={fetchTitle}
                     getNavigateToken={() => navigateTokenRef.current}
                     workingRef={workingRef}
+                    mutationQueueRef={mutationQueueRef}
                     linkError={linkError}
                     onLinkError={setLinkError}
                     creatingFromLink={creatingFromLink}
@@ -325,7 +371,7 @@ function WiredApp({
                   />
                 )
               ) : (
-                <LandingScreen onSignIn={handleSignIn} notice={notice} />
+                <LandingScreen onSignIn={handleSignIn} notice={notice?.message ?? null} />
               )
             }
           />
@@ -342,7 +388,7 @@ function WiredApp({
                   projectsApi={projectsApiRef.current}
                   controllerFactory={controllerFactory}
                   onExitStatus={handleExitStatus}
-                  onNotice={setNotice}
+                  onNotice={handleOpenNotice}
                 />
               )
             }
@@ -358,7 +404,7 @@ function WiredApp({
                 <MarkingsPage
                   projectsApi={projectsApiRef.current}
                   controllerFactory={controllerFactory}
-                  onNotice={setNotice}
+                  onNotice={handleOpenNotice}
                 />
               )
             }

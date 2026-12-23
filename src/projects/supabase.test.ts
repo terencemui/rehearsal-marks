@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProjectsError } from './errors';
-import { createSupabaseProjectsApi } from './supabase';
+import { createFetchWithTimeout, createSupabaseProjectsApi, postgrestErrorToProjectsError } from './supabase';
 
 /** Sequence number so each test client gets its own hostname and storage key. */
 let clientSeq = 0;
@@ -30,6 +30,7 @@ interface RecordedRequest {
   method: string;
   headers: Headers;
   body: string | null;
+  signal: AbortSignal | null | undefined;
 }
 
 /**
@@ -38,7 +39,7 @@ interface RecordedRequest {
  * `userId` is null).
  */
 function setupAdapter(
-  responder: (req: RecordedRequest) => Response,
+  responder: (req: RecordedRequest) => Response | Promise<Response>,
   userId: string | null = 'user-a',
 ) {
   const ref = `test${++clientSeq}`;
@@ -78,7 +79,8 @@ function setupAdapter(
     const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     const body = typeof init?.body === 'string' ? init.body : null;
-    const recorded: RecordedRequest = { url: new URL(rawUrl), method, headers, body };
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const recorded: RecordedRequest = { url: new URL(rawUrl), method, headers, body, signal };
     requests.push(recorded);
     return responder(recorded);
   };
@@ -96,6 +98,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 afterEach(() => {
   localStorage.clear();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -199,5 +202,123 @@ describe('createSupabaseProjectsApi writes', () => {
     await expect(failed.api.deleteProject(projectId)).rejects.toMatchObject({
       code: 'fetch-failed',
     });
+  });
+
+  it('maps HTTP 401 and PostgREST PGRST301–PGRST303 to not-signed-in', async () => {
+    const http401 = setupAdapter(() => jsonResponse({ message: 'JWT expired' }, 401));
+    await expect(http401.api.listMyProjects()).rejects.toMatchObject({
+      code: 'not-signed-in',
+    });
+
+    for (const code of ['PGRST301', 'PGRST302', 'PGRST303']) {
+      const adapter = setupAdapter(() =>
+        jsonResponse({ message: 'Invalid JWT', code }, 403),
+      );
+      await expect(adapter.api.setVisibility(projectId, 'private')).rejects.toMatchObject({
+        code: 'not-signed-in',
+      });
+    }
+  });
+
+  it('uses distinct read and write fetch-failed wording, and reads never mention saving', async () => {
+    const readFail = setupAdapter(() => jsonResponse({ message: 'boom', code: '500' }, 500));
+    const readErr = await readFail.api.listMyProjects().catch((err: unknown) => err);
+    expect(readErr).toBeInstanceOf(ProjectsError);
+    expect((readErr as ProjectsError).code).toBe('fetch-failed');
+    expect((readErr as ProjectsError).message).not.toMatch(/sav/i);
+
+    const writeFail = setupAdapter(() => jsonResponse({ message: 'boom', code: '500' }, 500));
+    const writeErr = await writeFail.api.setVisibility(projectId, 'private').catch((err: unknown) => err);
+    expect(writeErr).toBeInstanceOf(ProjectsError);
+    expect((writeErr as ProjectsError).code).toBe('fetch-failed');
+    expect((writeErr as ProjectsError).message).not.toBe((readErr as ProjectsError).message);
+
+    // Direct helper check for getProject / read wording.
+    const helperRead = postgrestErrorToProjectsError(
+      { message: 'boom', code: '500' },
+      { status: 500, operation: 'read' },
+    );
+    expect(helperRead.message).not.toMatch(/sav/i);
+  });
+});
+
+describe('createSupabaseProjectsApi timeout', () => {
+  const projectId = 'a5cff0b4-0000-4000-8000-000000000001';
+
+  it('aborts a stalled request after 15 seconds as a timed-out fetch-failed error, and lets the next request succeed', async () => {
+    vi.useFakeTimers();
+    let call = 0;
+    const { api, requests } = setupAdapter((req) => {
+      call += 1;
+      if (call === 1) {
+        return new Promise<Response>((_, reject) => {
+          req.signal?.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          });
+        });
+      }
+      return jsonResponse([{ id: projectId }]);
+    });
+
+    const first = api.setVisibility(projectId, 'private');
+    const caught = first.catch((err: unknown) => err);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    const err = await caught;
+
+    expect(requests[0].signal).toBeInstanceOf(AbortSignal);
+    expect(requests[0].signal?.aborted).toBe(true);
+    expect(err).toBeInstanceOf(ProjectsError);
+    expect((err as ProjectsError).code).toBe('fetch-failed');
+    expect((err as ProjectsError).timedOut).toBe(true);
+    expect(call).toBe(1);
+
+    await expect(api.setVisibility(projectId, 'private')).resolves.toBeUndefined();
+    expect(call).toBe(2);
+  });
+
+  it('ends a stalled read within 15 seconds without retrying or mentioning saving', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const { api } = setupAdapter(() => {
+      calls += 1;
+      // Intentionally ignore signal to verify the timeout still terminates the call.
+      return new Promise<Response>(() => {});
+    });
+
+    const pending = api.listMyProjects().catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const err = await pending;
+
+    expect(err).toBeInstanceOf(ProjectsError);
+    expect((err as ProjectsError).code).toBe('fetch-failed');
+    expect((err as ProjectsError).timedOut).toBe(true);
+    expect((err as ProjectsError).message).not.toMatch(/sav/i);
+    expect(calls).toBe(1);
+  });
+
+  it('preserves an existing abort signal set by the caller without waiting 15 seconds', async () => {
+    vi.useFakeTimers();
+    let seenSignal: AbortSignal | undefined;
+    const baseFetch: typeof globalThis.fetch = async (_input, init) => {
+      seenSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_, reject) => {
+        seenSignal?.addEventListener('abort', () => {
+          reject(seenSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    };
+
+    const timedFetch = createFetchWithTimeout(baseFetch, 15_000);
+    const caller = new AbortController();
+    const requestPromise = timedFetch('https://example.com', { signal: caller.signal });
+    const caught = requestPromise.catch((err: unknown) => err);
+
+    const callerReason = new DOMException('Cancelled by caller', 'AbortError');
+    caller.abort(callerReason);
+    const err = await caught;
+
+    expect(seenSignal?.aborted).toBe(true);
+    expect(err).toBe(callerReason);
   });
 });

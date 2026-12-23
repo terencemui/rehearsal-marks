@@ -129,6 +129,7 @@ export function MarkingsPage({ projectsApi, controllerFactory, onNotice }: Marki
         // The read belongs to this id still? A stale read must never mount its
         // session (or its not-found) under a URL it no longer names.
         if (cancelled || idRef.current !== id) return;
+        onNoticeRef.current(null);
         if (project === null) {
           // A row that no longer exists — the not-found page.
           setMissingId(id);
