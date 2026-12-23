@@ -30,7 +30,7 @@ function renderScreen(overrides: Partial<ProjectsScreenProps> = {}) {
     onOpenMarkings: vi.fn(),
     onRename: vi.fn(),
     onDelete: vi.fn(),
-    onToggleVisibility: vi.fn(),
+    onSetVisibility: vi.fn(),
     onSetNaming: vi.fn(),
     ...overrides,
   };
@@ -316,6 +316,13 @@ describe('ProjectsScreen review and visibility', () => {
     expect(screen.getByText(text)).toBeInTheDocument();
   });
 
+  it('explains in the Published tooltip that the project is listed in the public gallery', () => {
+    renderScreen({ projects: [summary({ publicationStatus: 'published' })] });
+    const badge = screen.getByText('Published');
+    expect(badge).toHaveAttribute('title', expect.stringMatching(/public gallery/i));
+    expect(badge.getAttribute('title')).not.toMatch(/anyone who is given the project/i);
+  });
+
   it('shows a Private tag instead of a review badge for a private project', () => {
     renderScreen({ projects: [summary({ visibility: 'private', publicationStatus: 'pending' })] });
     expect(screen.getByText('Private')).toBeInTheDocument();
@@ -327,7 +334,7 @@ describe('ProjectsScreen review and visibility', () => {
     const { props } = renderScreen();
     await openMore(user);
     await user.click(screen.getByRole('button', { name: 'Make private' }));
-    expect(props.onToggleVisibility).toHaveBeenCalledWith('project-1');
+    expect(props.onSetVisibility).toHaveBeenCalledWith('project-1', 'private');
   });
 
   it('offers to make a private project public, noting review re-entry', async () => {
@@ -337,7 +344,31 @@ describe('ProjectsScreen review and visibility', () => {
     const toggle = screen.getByRole('button', { name: 'Make public' });
     expect(toggle).toHaveAttribute('title', expect.stringMatching(/review again/));
     await user.click(toggle);
-    expect(props.onToggleVisibility).toHaveBeenCalledWith('project-1');
+    expect(props.onSetVisibility).toHaveBeenCalledWith('project-1', 'public');
+  });
+
+  it('disables Rename and Delete while busy, even when the "More" disclosure is already open', async () => {
+    const user = userEvent.setup();
+    const { rerender, props } = renderScreen({ busy: false });
+    await openMore(user);
+
+    rerender(<ProjectsScreen {...props} busy />);
+    expect(screen.getByRole('button', { name: 'Rename' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled();
+
+    // Armed delete confirm also stays disabled when busy flips true.
+    rerender(<ProjectsScreen {...props} busy={false} />);
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    rerender(<ProjectsScreen {...props} busy />);
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+
+    // Open rename input also stays disabled when busy flips true.
+    rerender(<ProjectsScreen {...props} busy={false} />);
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    rerender(<ProjectsScreen {...props} busy />);
+    expect(screen.getByRole('textbox', { name: 'Project name' })).toBeDisabled();
   });
 
   it('disables the "More" disclosure trigger while a workspace pipeline runs', () => {
