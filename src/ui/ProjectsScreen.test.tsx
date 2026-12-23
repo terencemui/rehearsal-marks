@@ -333,6 +333,13 @@ describe('ProjectsScreen review and visibility', () => {
     expect(screen.getByText(text)).toBeInTheDocument();
   });
 
+  it('explains in the Published tooltip that the project is listed in the public gallery', () => {
+    renderScreen({ projects: [summary({ publicationStatus: 'published' })] });
+    const badge = screen.getByText('Published');
+    expect(badge).toHaveAttribute('title', expect.stringMatching(/public gallery/i));
+    expect(badge.getAttribute('title')).not.toMatch(/anyone who is given the project/i);
+  });
+
   it('shows a Private tag instead of a review badge for a private project', () => {
     renderScreen({ projects: [summary({ visibility: 'private', publicationStatus: 'pending' })] });
     expect(screen.getByText('Private')).toBeInTheDocument();

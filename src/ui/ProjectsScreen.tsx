@@ -24,7 +24,7 @@ const PUBLIC_STATUS: Record<PublicationStatus, { text: string; title: string }> 
   },
   published: {
     text: 'Published',
-    title: 'Public — anyone who is given the project can read it',
+    title: 'Public — listed on the public gallery for anyone to read and play',
   },
   rejected: {
     text: 'Rejected',
