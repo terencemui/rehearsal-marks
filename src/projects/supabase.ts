@@ -7,18 +7,29 @@
  *
  * The write path rides the session: each call restores it from the shared
  * storage first, so a signed-out client fails with a clean `not-signed-in`
- * error instead of a token-less request RLS would refuse. `getProject` is the
- * one read here — it carries no session, and RLS, never the client, decides
- * what the caller may see. The gallery's anonymous reads live in `read.ts`.
+ * error instead of a token-less request RLS would refuse. `getProject` reads
+ * the client's own session too (T124), so it can tell whether the caller owns
+ * the row without trusting a possibly stale auth state in the shell; without a
+ * session it selects only named public columns. The gallery's anonymous reads
+ * live in `read.ts`.
  */
 
 import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { ProjectsError } from './errors';
 import type { ProjectsApi } from './api';
-import { parseProjectRow, summarizeProject } from './types';
-import type { ProjectSummary, ProjectValues, ServerProject } from './types';
+import { isUuid, parseProjectRow, summarizeProject } from './types';
+import type { ProjectRead, ProjectSummary, ProjectValues, ServerProject } from './types';
 import type { AuthEnv } from '../auth';
+
+/**
+ * The column projection `getProject` asks for when there is no session (T124).
+ * An anonymous caller can never own a row, so the read only needs to know
+ * whether a published public row exists (to redirect to `/gallery/:id`); naming
+ * `id` rather than `*` ensures public reads depend only on what the public page
+ * needs, never on owner-only columns like `owner_id`.
+ */
+const ANON_PROJECT_SELECT = 'id';
 
 /** Injectable options for `createSupabaseProjectsApi` — lets tests stub fetch. */
 export interface SupabaseProjectsApiOptions {
@@ -61,11 +72,34 @@ export function createSupabaseProjectsApi(
       return summaries;
     },
 
-    async getProject(id) {
-      const { data, error } = await client.from('projects').select('*').eq('id', id).maybeSingle();
+    async getProject(id): Promise<ProjectRead> {
+      if (!isUuid(id)) return { kind: 'missing' };
+      const { data: sessionData, error: sessionError } = await client.auth.getSession();
+      if (sessionError) throw postgrestErrorToProjectsError(sessionError);
+      const userId = sessionData.session?.user.id ?? null;
+
+      if (userId === null) {
+        const { data, error } = await client
+          .from('projects')
+          .select(ANON_PROJECT_SELECT)
+          .eq('id', id)
+          .maybeSingle();
+        if (error) throw postgrestErrorToProjectsError(error);
+        if (data === null) return { kind: 'missing' };
+        return { kind: 'not-owned' };
+      }
+
+      const { data, error } = await client
+        .from('projects')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
       if (error) throw postgrestErrorToProjectsError(error);
-      if (data === null) return null;
-      return parseProjectRow(data);
+      if (data === null) return { kind: 'missing' };
+      if (typeof data.owner_id !== 'string' || data.owner_id !== userId) {
+        return { kind: 'not-owned' };
+      }
+      return { kind: 'owned', project: parseProjectRow(data) };
     },
 
     async createProject(values) {
