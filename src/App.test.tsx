@@ -533,6 +533,48 @@ describe('App Projects workspace', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Save failed.');
   });
 
+  it('shows the server refusal message instead of "Save failed." when a rename hits invalid-project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(
+      new ProjectsError('Project name must be at most 200 characters.', 'invalid-project'),
+    );
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    const row = screen.getByRole('listitem');
+    await user.click(within(row).getByRole('button', { name: /^More/ }));
+    await user.click(within(row).getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'New Name{enter}');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Project name must be at most 200 characters.',
+    );
+    expect(screen.queryByText('Save failed.')).not.toBeInTheDocument();
+  });
+
+  it('shows the server refusal message without asking to try again when create hits invalid-project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    vi.spyOn(api, 'createProject').mockRejectedValueOnce(
+      new ProjectsError('Recording title must be at most 500 characters.', 'invalid-project'),
+    );
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+
+    await user.click(screen.getByRole('button', { name: '+ New project' }));
+    await user.type(screen.getByLabelText(/paste a YouTube link/i), YOUTUBE_CANONICAL);
+    await user.click(screen.getByRole('button', { name: 'Create from link' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Recording title must be at most 500 characters.');
+    expect(alert).not.toHaveTextContent(/try again/i);
+  });
+
   it('navigates between the gallery and the workspace through the wordmark and the account menu', async () => {
     const user = userEvent.setup();
     const { auth } = renderApp();
@@ -2598,6 +2640,84 @@ describe('Sign-in restore, list loading, and OAuth error return (T123)', () => {
     expect(window.location.hash).toBe('');
     expect(await screen.findByRole('button', { name: OWNER.name })).toBeInTheDocument();
     expect(await screen.findByRole('alert')).toHaveTextContent(/didn't work/i);
+  });
+});
+
+describe('T137 — landing, legal, contributing copy and page type', () => {
+  it('links the landing page to the public gallery and drops the outdated copy', async () => {
+    renderApp({ initialEntry: '/projects' });
+
+    const welcome = await screen.findByRole('region', { name: 'Welcome' });
+    expect(welcome).not.toHaveTextContent(/on the way/i);
+    expect(welcome).not.toHaveTextContent(/link you're given/i);
+    expect(welcome).not.toHaveTextContent(/account.*(read|play)/i);
+    expect(within(welcome).getByRole('link', { name: /public gallery/i })).toHaveAttribute(
+      'href',
+      '/',
+    );
+  });
+
+  it('privacy policy discloses fonts, thumbnails, title lookup, player load, session storage, view counts, and trusted users', async () => {
+    renderApp({ initialEntry: '/privacy' });
+
+    const privacy = (await screen.findByRole('heading', { name: 'Privacy policy' })).closest(
+      'section',
+    )!;
+    expect(privacy).toHaveTextContent('Last updated: December 23, 2026');
+    expect(privacy).toHaveTextContent(/Google Fonts/i);
+    expect(privacy).toHaveTextContent(/thumbnails/i);
+    expect(privacy).toHaveTextContent(/i\.ytimg\.com/i);
+    expect(privacy).toHaveTextContent(/oEmbed/i);
+    expect(privacy).toHaveTextContent(/before you press Play/i);
+    expect(privacy).toHaveTextContent(/sign-in session.*browser storage/i);
+    expect(privacy).toHaveTextContent(/view count/i);
+    expect(privacy).toHaveTextContent(/no record of who opened it/i);
+    expect(privacy).toHaveTextContent(/trusted user/i);
+    expect(privacy).not.toHaveTextContent(/attributed to you/i);
+  });
+
+  it('terms mention trusted users and carry the updated date', async () => {
+    renderApp({ initialEntry: '/terms' });
+
+    const terms = (await screen.findByRole('heading', { name: 'Terms' })).closest('section')!;
+    expect(terms).toHaveTextContent('Last updated: December 23, 2026');
+    expect(terms).toHaveTextContent(/trusted user/i);
+    expect(terms).not.toHaveTextContent(/attributed to you/i);
+  });
+
+  it('CONTRIBUTING.md uses project vocabulary without retired terms', () => {
+    const contributing = readFileSync('CONTRIBUTING.md', 'utf8');
+    expect(contributing).not.toMatch(/label set/i);
+    expect(contributing).not.toMatch(/\bcommons\b/i);
+    expect(contributing).not.toMatch(/three per 7 days/i);
+    expect(contributing).toMatch(/public gallery/i);
+    expect(contributing).toMatch(/visibility/i);
+    expect(contributing).toMatch(/trusted user/i);
+  });
+
+  it('sets the shell sans face on body and removes raw teal, system-ui, and rounded borders from secondary surfaces', () => {
+    const appCss = readFileSync('src/ui/app.css', 'utf8');
+    expect(rulesOf(appCss)).toMatch(/body\s*\{[^}]*font-family:\s*var\(--sans\)/);
+
+    for (const path of [
+      'src/ui/landing.css',
+      'src/ui/legal.css',
+      'src/ui/createProject.css',
+      'src/ui/not-found.css',
+      'src/ui/public-project.css',
+    ]) {
+      const css = rulesOf(readFileSync(path, 'utf8'));
+      expect(css, path).not.toMatch(/system-ui/i);
+      expect(css, path).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
+      expect(
+        radiiDeclaredIn(css).filter((radius) => radius !== '0'),
+        path,
+      ).toEqual([]);
+    }
+
+    const createCss = rulesOf(readFileSync('src/ui/createProject.css', 'utf8'));
+    expect(createCss).toMatch(/button\[type='submit'\]/);
+    expect(createCss).toMatch(/button\[type='button'\]/);
   });
 });
 

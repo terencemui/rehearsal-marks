@@ -389,6 +389,61 @@ describe('createSupabaseProjectsApi timeout', () => {
   });
 });
 
+describe('createSupabaseProjectsApi check constraint errors', () => {
+  const projectId = 'a5cff0b4-0000-4000-8000-000000000001';
+
+  it.each([
+    ['projects_name_length_check', /200/],
+    ['projects_name_non_blank_check', /blank/i],
+    ['projects_name_check', /blank/i],
+    ['projects_recording_title_length_check', /500/],
+    ['projects_recording_title_non_blank_check', /blank/i],
+    ['projects_recording_title_check', /blank/i],
+    ['projects_markers_valid_check', /marker/i],
+    ['projects_movements_valid_check', /movement/i],
+    ['projects_other_check', /limit|valid|saved/i],
+  ])(
+    'translates PostgREST check violation %s into invalid-project without blaming the connection',
+    async (constraint, expectedMessage) => {
+      const response = () =>
+        jsonResponse(
+          {
+            code: '23514',
+            message: `new row for relation "projects" violates check constraint "${constraint}"`,
+          },
+          400,
+        );
+
+      const onSave = setupAdapter(response);
+      await expect(onSave.api.saveProject(projectId, { name: 'x' })).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ProjectsError &&
+          err.code === 'invalid-project' &&
+          expectedMessage.test(err.message) &&
+          !/check your connection/i.test(err.message),
+      );
+
+      const onCreate = setupAdapter(response);
+      await expect(
+        onCreate.api.createProject({
+          name: 'x',
+          recordingTitle: 'r',
+          videoId: 'dQw4w9WgXcQ',
+          duration: 0,
+          markers: [],
+          movements: [],
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ProjectsError &&
+          err.code === 'invalid-project' &&
+          expectedMessage.test(err.message) &&
+          !/check your connection/i.test(err.message),
+      );
+    },
+  );
+});
+
 describe('createSupabaseProjectsApi.getProject', () => {
   const projectId = 'a5cff0b4-0000-4000-8000-000000000001';
 

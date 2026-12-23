@@ -1050,6 +1050,46 @@ describe('createProjectSave', () => {
       expect(vi.mocked(fake.saveProject).mock.calls.length).toBe(before);
     });
 
+    describe('after a write that landed but lost its reply', () => {
+      async function lostReply() {
+        const fake = fakeProjectsApi();
+        const initial = serverProject({ visibility: 'private' });
+        fake.seed(initial);
+        const save = createProjectSave(fake, initial);
+        const first = [...initial.markers, marker('m3', 30)];
+        const realSave = vi.mocked(fake.saveProject).getMockImplementation()!;
+        vi.mocked(fake.saveProject).mockImplementationOnce(async (id, update, options) => {
+          await realSave(id, update, options);
+          throw new ProjectsError('reply lost', 'fetch-failed');
+        });
+        await expect(save({ ...initial, markers: first })).rejects.toThrow('reply lost');
+        return { fake, initial, save, first };
+      }
+
+      it('saves an edit made since, rather than calling this page’s own write a conflict', async () => {
+        const { fake, initial, save, first } = await lostReply();
+        const second = [...first, marker('m4', 40)];
+        await save({ ...initial, markers: second });
+        expect(fake.get(initial.id)?.markers).toEqual(second);
+      });
+
+      it('writes the undo of it, rather than reporting saved over what landed', async () => {
+        const { fake, initial, save } = await lostReply();
+        await save({ ...initial });
+        expect(fake.get(initial.id)?.markers).toEqual(initial.markers);
+      });
+
+      it('still reports a conflict when another tab has changed the markers since', async () => {
+        const { fake, initial, save, first } = await lostReply();
+        const theirs = [marker('other', 5)];
+        await fake.saveProject(initial.id, { markers: theirs });
+        await expect(
+          save({ ...initial, markers: [...first, marker('m4', 40)] }),
+        ).rejects.toBeInstanceOf(SaveConflictError);
+        expect(fake.get(initial.id)?.markers).toEqual(theirs);
+      });
+    });
+
     it('silently retries when the server version moved for a non-clashing change (rename, visibility, naming, maintainer status)', async () => {
       const fake = fakeProjectsApi();
       const initial = serverProject({ visibility: 'public', publicationStatus: 'pending' });

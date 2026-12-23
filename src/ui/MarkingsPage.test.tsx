@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createAudioController, YouTubePlaybackError } from '../audio';
 import type { LoadOptions } from '../audio';
 import { canonicalYouTubeUrl } from '../domain';
+import { ProjectsError } from '../projects/errors';
 import type { ServerProject } from '../projects/types';
 import { renderApp } from '../test/app-fixture';
 import { mockAuth } from '../test/auth-fixture';
@@ -3658,6 +3659,63 @@ describe('leaving with unsaved changes (T60)', () => {
     expect(await screen.findByRole('heading', { name: 'Privacy policy' })).toBeInTheDocument();
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(currentPath()).toBe('/privacy');
+  });
+
+  it('shows the server refusal message without offering Retry when a save breaks row limits', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'private', markers: [marker('m1', 10)] }));
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(
+      new ProjectsError(
+        'Markers exceed the project size limit or contain an invalid entry.',
+        'invalid-project',
+      ),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(
+      'Markers exceed the project size limit or contain an invalid entry.',
+    );
+    expect(alert).not.toHaveTextContent(/check your connection/i);
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('disables Save changes after an invalid-project refusal in manual mode until another edit', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ visibility: 'public', publicationStatus: 'published', markers: [marker('m1', 10)] }));
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(
+      new ProjectsError(
+        'Markers exceed the project size limit or contain an invalid entry.',
+        'invalid-project',
+      ),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(
+      'Markers exceed the project size limit or contain an invalid entry.',
+    );
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
   });
 
   it('discards a failed save when the owner says so — the teardown does not write it (T83)', async () => {

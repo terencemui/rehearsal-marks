@@ -586,8 +586,9 @@ const MAX_CONDITIONAL_ATTEMPTS = 3;
  * When a conditional write matches no row, it re-reads the row and decides:
  * 1. Gone (`missing` or `not-owned`): rejects with `not-found`.
  * 2. Server already holds the written values (lost reply): succeeds.
- * 3. Every field being written is unchanged on the server: takes the new
- *    version and retries silently, giving up with `fetch-failed` after 3 tries.
+ * 3. Every field being written is unchanged on the server, or holds what this
+ *    session itself sent in a write whose reply was lost: takes the new version
+ *    and retries silently, giving up with `fetch-failed` after 3 tries.
  * 4. A field being written changed elsewhere: rejects with `SaveConflictError`.
  */
 export function createProjectSave(
@@ -608,6 +609,12 @@ export function createProjectSave(
    * re-read and conflict-check before writing so it is never silently wiped.
    */
   const divergedFields = new Set<ContentField>();
+  /**
+   * What this session sent and never got an answer to. A write can land and
+   * lose its reply; finding it on the server later is this page's own work, not
+   * a change made elsewhere, however much has been edited here since.
+   */
+  let unanswered: ProjectUpdate[] = [];
   /** The fields being written when the last `SaveConflictError` was thrown. */
   let lastConflictFields = new Set<ContentField>();
 
@@ -623,7 +630,10 @@ export function createProjectSave(
         overwrite !== undefined &&
         lastConflictFields.has(field) &&
         !sameContentField(next, overwrite, field);
-      if (changedFromSession || resolvingConflictedField) {
+      // The server may hold what an unanswered write sent, so putting the field
+      // back to what was last confirmed is itself a change to write.
+      const mayHoldUnanswered = unanswered.some((sent) => sent[field] !== undefined);
+      if (changedFromSession || resolvingConflictedField || mayHoldUnanswered) {
         if (field === 'name') diff.name = next.name;
         else if (field === 'markers') diff.markers = next.markers;
         else diff.movements = next.movements;
@@ -654,6 +664,7 @@ export function createProjectSave(
       }
     }
     lastConflictFields.clear();
+    unanswered = [];
     lastSavedRow = saved;
     lastVersion = saved.version;
     options?.onSaved?.(saved);
@@ -680,7 +691,14 @@ export function createProjectSave(
     if (fields.every((field) => sameContentField(serverRow, next, field))) {
       return { kind: 'already-saved', row: serverRow };
     }
-    if (fields.some((field) => !sameContentField(serverRow, baseline, field))) {
+    const sentFromHere = (field: ContentField): boolean =>
+      unanswered.some(
+        (sent) =>
+          sent[field] !== undefined && sameContentField(serverRow, { ...baseline, ...sent }, field),
+      );
+    if (
+      fields.some((field) => !sameContentField(serverRow, baseline, field) && !sentFromHere(field))
+    ) {
       lastConflictFields = new Set(fields);
       throw new SaveConflictError(serverRow);
     }
@@ -726,6 +744,7 @@ export function createProjectSave(
         return commitSuccess(saved, diff, fields);
       } catch (error) {
         if (!(error instanceof ProjectsError && error.code === 'version-mismatch')) {
+          unanswered.push(diff);
           throw error;
         }
         const decision = await reReadAndDecide(next, fields, baseline);
@@ -748,6 +767,7 @@ export function createProjectSave(
     lastVersion = serverRow.version;
     divergedFields.clear();
     lastConflictFields.clear();
+    unanswered = [];
   };
 
   return saveFn;

@@ -25,7 +25,10 @@ export interface MutationQueueState {
 function isDirectReasonError(error: unknown): error is ProjectsError {
   return (
     error instanceof ProjectsError &&
-    (error.code === 'banned' || error.code === 'not-signed-in' || error.code === 'not-found')
+    (error.code === 'banned' ||
+      error.code === 'not-signed-in' ||
+      error.code === 'not-found' ||
+      error.code === 'invalid-project')
   );
 }
 

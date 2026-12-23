@@ -16,7 +16,8 @@
 
 import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { ProjectsError } from './errors';
+import { PROJECT_ROW_CHECK_CONSTRAINTS, ProjectsError } from './errors';
+import { PROJECT_NAME_MAX_LENGTH, RECORDING_TITLE_MAX_LENGTH } from './summary';
 import type { ProjectsApi } from './api';
 import { isUuid, parseProjectRow, summarizeProject } from './types';
 import type { ProjectRead, ProjectSummary, ProjectValues, ServerProject } from './types';
@@ -282,12 +283,43 @@ export interface PostgrestErrorContext {
 }
 
 /**
+ * Postgres check-constraint names on `public.projects` mapped to plain-language
+ * explanations. Includes both the T141 named constraints and the baseline
+ * blank-check names so the adapter works the same against databases with or
+ * without the T141 migration.
+ */
+const CHECK_CONSTRAINT_MESSAGES: ReadonlyArray<readonly [string, string]> = [
+  [
+    PROJECT_ROW_CHECK_CONSTRAINTS.nameLength,
+    `Project name must be at most ${PROJECT_NAME_MAX_LENGTH} characters.`,
+  ],
+  [PROJECT_ROW_CHECK_CONSTRAINTS.nameNonBlank, 'Project name must not be blank.'],
+  ['projects_name_check', 'Project name must not be blank.'],
+  [
+    PROJECT_ROW_CHECK_CONSTRAINTS.recordingTitleLength,
+    `Recording title must be at most ${RECORDING_TITLE_MAX_LENGTH} characters.`,
+  ],
+  [PROJECT_ROW_CHECK_CONSTRAINTS.recordingTitleNonBlank, 'Recording title must not be blank.'],
+  ['projects_recording_title_check', 'Recording title must not be blank.'],
+  [
+    PROJECT_ROW_CHECK_CONSTRAINTS.markersValid,
+    'Markers exceed the project size limit or contain an invalid entry.',
+  ],
+  [
+    PROJECT_ROW_CHECK_CONSTRAINTS.movementsValid,
+    'Movements exceed the project size limit or contain an invalid entry.',
+  ],
+];
+
+/**
  * A PostgREST rejection, translated into the app's own vocabulary. The
  * moderation-gate trigger's `BANNED` prefix (pinned by the migration contract
  * test) is the suspension; HTTP 401 or `PGRST301`–`PGRST303` is an expired or
- * invalid session; a missing row is the 404; timeouts and everything else —
- * network trouble, an RLS refusal, a constraint that should not have fired —
- * become `fetch-failed` with read- or write-specific wording.
+ * invalid session; a missing row is the 404; a Postgres check violation
+ * (`23514`) is an `invalid-project` refusal whose message explains what broke
+ * instead of blaming the connection; timeouts and everything else — network
+ * trouble, an RLS refusal, an unexpected 5xx — become `fetch-failed` with
+ * read- or write-specific wording.
  */
 export function postgrestErrorToProjectsError(
   error: unknown,
@@ -322,6 +354,17 @@ export function postgrestErrorToProjectsError(
   }
   if (code === 'PGRST116' || code === '404') {
     return notFoundError();
+  }
+  if (code === '23514') {
+    for (const [constraint, reason] of CHECK_CONSTRAINT_MESSAGES) {
+      if (message.includes(constraint)) {
+        return new ProjectsError(reason, 'invalid-project');
+      }
+    }
+    return new ProjectsError(
+      'This project could not be saved because its data is outside the allowed limits.',
+      'invalid-project',
+    );
   }
   if (message === `AbortError: ${TIMEOUT_MESSAGE}`) {
     return new ProjectsError(
