@@ -14,6 +14,11 @@ export interface PlayerKeysOptions {
   /** Markers with derived labels, in time order — what ↑/↓ walk. */
   markers: LabeledMarker[];
   /**
+   * The recording's known duration, in seconds — marks stored past the end
+   * count as sitting at it, so ↓ still wraps and ↑ still walks back.
+   */
+  duration?: number;
+  /**
    * Whether the recording's load has settled. Before it does there is nothing
    * to play, seek, or jump to, so every shortcut is inert.
    */
@@ -80,6 +85,7 @@ export interface PlayerKeysOptions {
 export function usePlayerKeys({
   controller,
   markers,
+  duration,
   settled,
   inert = false,
   onAddMarker,
@@ -188,7 +194,9 @@ export function usePlayerKeys({
       // jump to is left alone, so arrow scrolling still works.
       const anchor = controller.getCurrentTime();
       const target =
-        event.key === 'ArrowDown' ? nextMarker(markers, anchor) : previousMarker(markers, anchor);
+        event.key === 'ArrowDown'
+          ? nextMarker(markers, anchor, duration)
+          : previousMarker(markers, anchor, duration);
       if (target === null) return;
       event.preventDefault();
       controller.seek(target.time);

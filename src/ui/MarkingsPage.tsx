@@ -9,6 +9,7 @@ import {
   createMovement,
   errorMessage,
   formatTime,
+  formatWholeSeconds,
   FRAME_EPSILON,
   moveMarker,
   moveMovement,
@@ -223,6 +224,13 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
     record,
   });
   /**
+   * The recording's length when this session actually measured it — null when
+   * playback failed to load or reported no length. Stored duration is only a
+   * soft fact (ADR-0006), so typed times are refused against this alone.
+   */
+  const measuredDuration =
+    session.settled && !session.loadFailed && playback.duration > 0 ? playback.duration : null;
+  /**
    * The alias the domain refused, and where it was refused. Held by the row
    * that caused it — an alias rule broken on one mark says nothing about the
    * next — and cleared by the next attempt on that mark, whatever it says.
@@ -326,8 +334,11 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
   const chosenMarker = labeled.find((marker) => marker.id === chosenId) ?? null;
   const chosenMovement = record.movements.find((movement) => movement.id === chosenId) ?? null;
   const chosenTime = chosenMarker?.time ?? chosenMovement?.start ?? null;
+  // A row stored past the end can only bring the playhead to the end, so
+  // compare against the clamped instant playback actually lands on.
+  const chosenAt = chosenTime === null ? null : Math.min(chosenTime, duration);
   const chosen =
-    chosenTime !== null && Math.abs(chosenTime - elapsed) <= FRAME_EPSILON ? chosenId : null;
+    chosenAt !== null && Math.abs(chosenAt - elapsed) <= FRAME_EPSILON ? chosenId : null;
   // The recording moving on forgets the choice for good, rather than merely
   // ignoring it: without this, a later seek that happens to land back on the
   // same instant — two arrow presses that cancel out, say — would revive a
@@ -431,7 +442,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         ...current,
         movements: addMovement(
           current.movements,
-          createMovement(`Movement ${current.movements.length + 1}`, controller.getCurrentTime()),
+          createMovement(nextMovementName(current.movements), controller.getCurrentTime()),
         ),
       }));
       // Cleared by the attempt that succeeded, like every other complaint here.
@@ -502,6 +513,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       let written: number;
       try {
         written = parseTime(text);
+        assertWithinMeasuredEnd(written, measuredDuration);
         mutate((current) => ({
           ...current,
           movements: moveMovement(current.movements, movement.id, written),
@@ -514,10 +526,11 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         return formatTime(movement.start, duration);
       }
       forgetMovementTimeError(movement.id);
+      setChosenId(movement.id);
       controller.seek(written);
       return shown;
     },
-    [controller, duration, forgetMovementTimeError, mutate],
+    [controller, duration, forgetMovementTimeError, measuredDuration, mutate],
   );
 
   /**
@@ -554,7 +567,10 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
         // is what the boundary is. A boundary that had already gone moved
         // nothing, and the recording stays where it is.
         const written = next.movements.find((m) => m.id === movement.id);
-        if (written !== undefined) controller.seek(written.start);
+        if (written !== undefined) {
+          setChosenId(written.id);
+          controller.seek(written.start);
+        }
         releasePin();
       } catch (error) {
         setMovementTimeError({ movementId: movement.id, message: errorMessage(error) });
@@ -621,7 +637,10 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       // arithmetic above, so the recording moves to the mark's actual time. A
       // mark that had already gone moved nothing, and the recording stays put.
       const written = next.markers.find((m) => m.id === marker.id);
-      if (written !== undefined) controller.seek(written.time);
+      if (written !== undefined) {
+        setChosenId(written.id);
+        controller.seek(written.time);
+      }
       releasePin();
       // A nudge re-seeds the field with the time the mark now holds, so a time
       // refused a moment ago is a complaint about text that is no longer in the
@@ -651,6 +670,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       let written: number;
       try {
         written = parseTime(text);
+        assertWithinMeasuredEnd(written, measuredDuration);
         mutate((current) => ({
           ...current,
           markers: moveMarker(current.markers, marker.id, written),
@@ -664,10 +684,11 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       // Cleared for this mark only: a time refused on one mark is that mark's
       // complaint, and another's acceptance says nothing about it.
       setTimeError((current) => (current?.markerId === marker.id ? null : current));
+      setChosenId(marker.id);
       controller.seek(written);
       return formatTime(written, duration);
     },
-    [controller, duration, mutate],
+    [controller, duration, measuredDuration, mutate],
   );
 
   // The playback keys shared with the practice surface — play and pause, seek,
@@ -678,6 +699,7 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
   usePlayerKeys({
     controller,
     markers: labeled,
+    duration,
     settled: session.settled,
     // The leave prompt takes the keyboard while it is up (T60): a mark placed
     // or a seek made behind the question would be changing the very work the
@@ -855,6 +877,33 @@ function MarkingsSurface({ autosave, controller }: MarkingsSurfaceProps) {
       />
     </>
   );
+}
+
+/** Half a second of slack past a recording's measured end, for typed times. */
+const END_SLACK_SECONDS = 0.5;
+
+/**
+ * Refuses a typed time later than the recording's measured end (with half a
+ * second of slack). No-op when this session has not measured the recording,
+ * since stored duration is only a soft fact (ADR-0006).
+ */
+function assertWithinMeasuredEnd(time: number, measuredDuration: number | null): void {
+  if (measuredDuration !== null && time > measuredDuration + END_SLACK_SECONDS) {
+    throw new Error(
+      `That time is past the end of the recording (${formatWholeSeconds(measuredDuration, measuredDuration)}).`,
+    );
+  }
+}
+
+/**
+ * Picks the lowest provisional "Movement N" not already used in the project,
+ * starting from the current count plus one.
+ */
+function nextMovementName(movements: readonly Movement[]): string {
+  const used = new Set(movements.map((movement) => movement.name));
+  let n = movements.length + 1;
+  while (used.has(`Movement ${n}`)) n += 1;
+  return `Movement ${n}`;
 }
 
 /**
