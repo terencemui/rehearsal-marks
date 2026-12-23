@@ -86,16 +86,17 @@ export interface ProjectValues {
 }
 
 /**
- * The fields the markings autosave writes — the project's own substance, plus
- * `duration`. The update grant covers more than this, but the settings on it
- * each have an operation of their own: `visibility` (and, since T72, `naming`)
- * are project decisions written through `setVisibility` / `setNaming`, never
- * smuggled in on a markings save (ADR-0007's save split). Ownership and review
- * status are never client-settable at all; `duration` is the one exception to
- * "recording identity is fixed at creation" — the client may only correct the
- * bare-creation placeholder to the embed's measured length, never set an
- * arbitrary value, and the review trigger does not treat that correction as
- * content (see the duration-persistence migration).
+ * The fields a project save writes — the project's own substance (name,
+ * markers, movements). The update grant covers more than this, but the
+ * settings on it each have an operation of their own: `visibility` (and, since
+ * T72, `naming`) are project decisions written through `setVisibility` /
+ * `setNaming`, never smuggled in on a markings save (ADR-0007's save split).
+ * Ownership and review status are never client-settable at all. `duration` is
+ * the one exception to "recording identity is fixed at creation", and it is
+ * always written on its own as `{ duration }` (never alongside content) by a
+ * best-effort correction when the embed's measured length differs slightly from
+ * the stored one or fills a bare project's 0 (see T122 and the
+ * duration-persistence migration).
  */
 export interface ProjectUpdate {
   name?: string;

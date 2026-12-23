@@ -465,20 +465,146 @@ describe('the markings page opens on a project and plays it (T55)', () => {
     expect(controller.getCurrentTime()).toBe(10);
   });
 
-  it('writes nothing — not even the recording length it measures', async () => {
-    // The page's one in-memory mutation is stamping the measured duration, as
-    // the practice surface does; under ADR-0006 duration is not a persisted
-    // field, so the save wire skips it and the server row is untouched however
-    // long the visit lasts.
+  it('corrects a bare project’s zero length quietly on load without dirtying the page', async () => {
+    // A bare project starts with duration 0 (oEmbed reports no length). The
+    // embed's measurement updates the timeline and sends a single duration-only
+    // correction on its own — never as unsaved work, never enabling Save,
+    // never prompting on exit, and never changing publication status.
     const api = fakeProjectsApi();
     api.seed(project({ duration: 0 }));
     const controller = mockController({ load: vi.fn(async () => ({ duration: 372.5 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(screen.getByRole('slider', { name: 'Recording timeline' })).toHaveAttribute(
+      'aria-valuemax',
+      '372.5',
+    );
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenCalledWith('p1', { duration: 372.5 });
+    expect(api.get('p1')?.duration).toBe(372.5);
+    expect(api.get('p1')?.publicationStatus).toBe('published');
+
+    const beforeUnload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(beforeUnload);
+    expect(beforeUnload.defaultPrevented).toBe(false);
+
+    await navigateTo('/privacy');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(currentPath()).toBe('/privacy');
+  });
+
+  it('corrects a published project’s length within 2 seconds quietly without unsaved state or review return', async () => {
+    const api = fakeProjectsApi();
+    api.seed(project({ duration: 372, publicationStatus: 'published' }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372.741 })) });
+    const { currentPath, navigateTo } = renderApp({
+      api,
+      controller,
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(screen.getByRole('slider', { name: 'Recording timeline' })).toHaveAttribute(
+      'aria-valuemax',
+      '372.741',
+    );
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenCalledWith('p1', { duration: 372.741 });
+    expect(api.get('p1')?.duration).toBe(372.741);
+    expect(api.get('p1')?.publicationStatus).toBe('published');
+
+    const beforeUnload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(beforeUnload);
+    expect(beforeUnload.defaultPrevented).toBe(false);
+
+    await navigateTo('/privacy');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(currentPath()).toBe('/privacy');
+  });
+
+  it('uses a measured length more than 2 seconds away for the session without sending a correction', async () => {
+    const api = fakeProjectsApi();
+    api.seed(project({ duration: 372 }));
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 400 })) });
     const { unmount } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
     await waitForPlayerSettled();
 
-    expect(api.get('p1')?.duration).toBe(0);
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(screen.getByRole('slider', { name: 'Recording timeline' })).toHaveAttribute(
+      'aria-valuemax',
+      '400',
+    );
+    await pastDebounce();
     unmount();
-    await waitFor(() => expect(api.saveProject).not.toHaveBeenCalled());
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(api.get('p1')?.duration).toBe(372);
+  });
+
+  it('shows nothing when a duration correction fails, and saves a later edit normally without duration', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ duration: 372, markers: [marker('m1', 10)] }));
+    api.failNext('saveProject');
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372.741 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenNthCalledWith(1, 'p1', { duration: 372.741 });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Save failed.')).toBeNull();
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(2));
+    const contentPayload = vi.mocked(api.saveProject).mock.calls[1][1];
+    expect(contentPayload).not.toHaveProperty('duration');
+    expect(contentPayload.markers).toEqual([]);
+  });
+
+  it('saves an edit made during a slow duration correction without duration and without waiting for it', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(project({ duration: 372, markers: [marker('m1', 10)] }));
+    let releaseCorrection: () => void = () => undefined;
+    vi.mocked(api.saveProject).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseCorrection = () => resolve(project({ duration: 372.741, markers: [marker('m1', 10)] }));
+        }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372.741 })) });
+    renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.saveProject).toHaveBeenNthCalledWith(1, 'p1', { duration: 372.741 });
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Delete marker A' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(2));
+    const contentPayload = vi.mocked(api.saveProject).mock.calls[1][1];
+    expect(contentPayload).not.toHaveProperty('duration');
+    expect(contentPayload.markers).toEqual([]);
+
+    releaseCorrection();
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(2));
   });
 
   it('shows the not-found surface for a URL that names no row', async () => {

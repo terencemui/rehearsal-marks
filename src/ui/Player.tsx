@@ -45,9 +45,10 @@ export interface PlayerProps {
  * keyboard shortcuts all left, and with them marker selection: a marker row
  * click jumps, never selects. The only surviving keys are navigation: Space to
  * play/pause, ←/→ to seek ∓5s, ↑/↓ to walk the marks (wrapping). `Alt`+`←`
- * reverts to the browser's Back, an accepted consequence. The one mutation the
- * player makes is stamping the measured duration after load; everything audible
- * goes through the `controller`.
+ * reverts to the browser's Back, an accepted consequence. On load the session
+ * updates the in-memory duration and, when appropriate, sends a standalone
+ * best-effort duration-only correction (T122); everything audible goes through
+ * the `controller`.
  *
  * The page is shell chrome (T45): the persistent navbar and the shared page
  * rail frame it, and the player carries no nav of its own (the in-player

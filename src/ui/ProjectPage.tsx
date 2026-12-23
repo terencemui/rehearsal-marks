@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Navigate, useParams } from 'react-router';
 import type { AudioController } from '../audio';
-import { createAutosave, createProjectSave } from '../projects/autosave';
+import { createAutosave, createDurationSave, createProjectSave } from '../projects/autosave';
 import type { Autosave } from '../projects/autosave';
 import type { ProjectsApi } from '../projects/api';
 import type { SaveStatus } from '../projects/autosave';
@@ -107,10 +107,10 @@ export function ProjectPage({ projectsApi, controllerFactory, onExitStatus, onNo
         built = {
           projectId: id,
           autosave: createAutosave(project, {
-            // The wire: persist only what changes — including a duration
-            // correction, and nothing when a reopened video reports the same
-            // duration the record already holds.
+            // Content saves never carry `duration`; the measured length is sent
+            // separately as a best-effort duration-only correction (T122).
             save: createProjectSave(projectsApi, project),
+            correctDuration: createDurationSave(projectsApi, project.id),
           }),
           controller: controllerFactory(),
         };

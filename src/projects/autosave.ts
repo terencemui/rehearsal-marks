@@ -28,6 +28,29 @@ export type SaveStatus = 'idle' | 'dirty' | 'saving' | 'saved' | 'saved-review' 
  */
 export type SaveMode = 'auto' | 'manual';
 
+/** Sub-millisecond measurement jitter is ignored so nothing updates or writes. */
+export const DURATION_EPSILON = 0.001;
+
+/**
+ * Largest gap (in seconds) between a non-zero stored length and the embed's
+ * measured length that the client sends back as a duration correction. A wider
+ * mismatch means the stored length describes something else: keep the measured
+ * value in memory for the session and send nothing (T122).
+ */
+export const DURATION_CORRECTION_TOLERANCE = 2;
+
+/**
+ * Whether a measured recording length should be sent back to the server as a
+ * standalone duration correction: the measurement must be finite and positive,
+ * outside the 0.001s jitter floor, and either fill a bare project's 0 or sit
+ * within 2 seconds of the stored length (T122).
+ */
+export function shouldCorrectDuration(stored: number, measured: number): boolean {
+  if (!Number.isFinite(measured) || measured <= 0) return false;
+  if (Math.abs(measured - stored) <= DURATION_EPSILON) return false;
+  return stored === 0 || Math.abs(measured - stored) <= DURATION_CORRECTION_TOLERANCE;
+}
+
 /**
  * Debounced autosave over one server project: every mutation is applied to
  * the in-memory record immediately and written ~500ms after the last one. At
@@ -48,11 +71,18 @@ export interface Autosave {
   get(): ServerProject;
   /**
    * Applies a mutation to the current record and schedules a save. A mutation
-   * that changes nothing persistable — a duration stamp equal to what the
-   * record already holds, or an edit session that returned to its loaded
-   * state — and has nothing pending does not dirty the controller.
+   * that changes nothing persistable — an edit session that returned to its
+   * loaded state — and has nothing pending does not dirty the controller.
    */
   mutate(fn: (current: ServerProject) => ServerProject): ServerProject;
+  /**
+   * Updates the record's duration in memory without counting it as an unsaved
+   * change: never changes status, listeners, save enablement, or exit guards,
+   * and never schedules or blocks a content save. When the stored length is 0
+   * or within 2 seconds of the measured one (and beyond the 0.001s jitter
+   * floor), sends a standalone best-effort duration correction (T122).
+   */
+  stampDuration(duration: number): ServerProject;
   status(): SaveStatus;
   subscribe(listener: (status: SaveStatus) => void): () => void;
   /** The failure behind an `error` status, if any. */
@@ -86,6 +116,12 @@ export interface AutosaveOptions {
    * is uniform.
    */
   save: (record: ServerProject) => Promise<ServerProject>;
+  /**
+   * Sends a standalone, best-effort duration correction holding only
+   * `duration` (T122). Runs outside the content save queue: failures are
+   * swallowed silently and never change status or block content saves.
+   */
+  correctDuration?: (duration: number) => Promise<unknown>;
   /** Debounce window; defaults to the spec's ~500ms. */
   debounceMs?: number;
   /**
@@ -101,9 +137,11 @@ type SaveOutcome =
 
 export function createAutosave(
   initial: ServerProject,
-  { save, debounceMs = 500, mode = 'auto' }: AutosaveOptions,
+  { save, correctDuration, debounceMs = 500, mode = 'auto' }: AutosaveOptions,
 ): Autosave {
   let current = initial;
+  /** The duration the server is known to hold — updated only when a correction succeeds. */
+  let serverDuration = initial.duration;
   let currentVersion = 0;
   let savedVersion = 0;
   /**
@@ -246,13 +284,12 @@ export function createAutosave(
 
     mutate(fn) {
       current = fn(current);
-      // A mutation that changes nothing persistable — a duration stamp that
-      // matches what was last saved, or an edit session that returned to its
-      // loaded state — must not dirty the controller when nothing is pending
-      // or in flight: dirtying would flash Saving…→Saved around a write the
-      // wire would skip. While a write is pending or in flight the record may
-      // have diverged mid-write, so the version bookkeeping must advance to
-      // reconcile.
+      // A mutation that changes nothing persistable — an edit session that
+      // returned to its loaded state — must not dirty the controller when
+      // nothing is pending or in flight: dirtying would flash Saving…→Saved
+      // around a write the wire would skip. While a write is pending or in
+      // flight the record may have diverged mid-write, so the version
+      // bookkeeping must advance to reconcile.
       if (
         !hasPendingWork() &&
         inFlight === null &&
@@ -263,6 +300,25 @@ export function createAutosave(
       currentVersion += 1;
       setStatus('dirty');
       schedule();
+      return current;
+    },
+
+    stampDuration(duration) {
+      if (!Number.isFinite(duration) || duration <= 0) return current;
+      if (Math.abs(duration - current.duration) <= DURATION_EPSILON) return current;
+      current = { ...current, duration };
+      if (correctDuration !== undefined && shouldCorrectDuration(serverDuration, duration)) {
+        try {
+          void Promise.resolve(correctDuration(duration)).then(
+            () => {
+              serverDuration = duration;
+            },
+            () => {},
+          );
+        } catch {
+          // Best effort: a failed correction stays silent and the next visit tries again.
+        }
+      }
       return current;
     },
 
@@ -319,18 +375,17 @@ export function createAutosave(
 }
 
 /**
- * The fields an owner may persist to the server — the update grant the T49
- * migration gives the client, plus `duration` (the duration-persistence
- * migration). Everything else the record carries (the rest of the recording
- * identity, the review state, stamps) is not client-writable, so it is
- * deliberately absent from a save.
+ * The content fields an owner's save persists to the server — name, markers,
+ * and movements. Everything else the record carries (including `duration`,
+ * which is corrected on its own via `createDurationSave`, the rest of the
+ * recording identity, the review state, and stamps) is deliberately absent from
+ * a content save (T122).
  */
 function persistedProjection(project: ServerProject): ProjectUpdate {
   return {
     name: project.name,
     markers: project.markers,
     movements: project.movements,
-    duration: project.duration,
   };
 }
 
@@ -343,7 +398,6 @@ function persistedProjection(project: ServerProject): ProjectUpdate {
 function sameProjection(a: ProjectUpdate, b: ProjectUpdate): boolean {
   return (
     a.name === b.name &&
-    a.duration === b.duration &&
     JSON.stringify(a.markers) === JSON.stringify(b.markers) &&
     JSON.stringify(a.movements) === JSON.stringify(b.movements)
   );
@@ -363,13 +417,12 @@ export interface ProjectSaveApi {
 
 /**
  * The autosave's save callback for a server project — the wire that decides
- * whether a mutation actually reaches the server. The player's duration stamp
- * now persists (the duration-persistence migration), but a save still skips
- * when it would leave the persisted fields unchanged — a reopened video whose
- * duration already matches the record, or the session's initial flush — so a
- * visit that corrects nothing never PATCHes. The last-known server state
- * advances only on success — a failed write stays different from the current
- * record, so the next mutation (or the error card's retry) re-saves it.
+ * whether a content mutation actually reaches the server. It never carries
+ * `duration` (corrected on its own via `createDurationSave`), and skips when
+ * the content fields match what the server already holds. The last-known
+ * server state advances only on success — a failed write stays different from
+ * the current record, so the next mutation (or the error card's retry)
+ * re-saves it.
  */
 export function createProjectSave(
   api: ProjectSaveApi,
@@ -391,5 +444,19 @@ export function createProjectSave(
     // The server's own row: the review trigger's demotion, if any, rides here.
     lastSavedRow = saved;
     return saved;
+  };
+}
+
+/**
+ * The standalone duration-correction callback (T122): sends only `duration`,
+ * never content fields, so the server's review-edit trigger and `updated_at`
+ * stay untouched.
+ */
+export function createDurationSave(
+  api: ProjectSaveApi,
+  projectId: string,
+): (duration: number) => Promise<void> {
+  return async (duration: number): Promise<void> => {
+    await api.saveProject(projectId, { duration });
   };
 }

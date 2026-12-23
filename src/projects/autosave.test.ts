@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { marker } from '../test/marker-fixture';
 import { serverProject } from '../test/server-project-fixture';
-import { createAutosave, createProjectSave, type Autosave, type SaveStatus } from './autosave';
+import {
+  createAutosave,
+  createDurationSave,
+  createProjectSave,
+  shouldCorrectDuration,
+  type Autosave,
+  type SaveStatus,
+} from './autosave';
 import type { ProjectUpdate, ServerProject } from './types';
 
 function deferred<T>() {
@@ -787,29 +794,29 @@ describe('createAutosave in manual mode', () => {
 });
 
 describe('createProjectSave', () => {
-  it('persists a duration correction — the embed measured a real length for a bare project', async () => {
+  it('never carries duration in a content save, even after a duration change', async () => {
     const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
       async () => initial,
     );
     const initial = serverProject({ publicationStatus: 'published', duration: 0 });
     const save = createProjectSave({ saveProject }, initial);
 
-    // The embed reports the recording's real duration; the correction now
-    // reaches the transport (the duration-persistence migration's grant and
-    // trigger exemption are what make this safe — it never demotes the
-    // project through review on its own).
+    // A duration-only change is skipped completely by the content save wire.
     await save({ ...initial, duration: 456.789 });
+    expect(saveProject).not.toHaveBeenCalled();
 
+    // Even when real content changes alongside duration, duration stays out.
+    await save({ ...initial, name: 'Renamed', duration: 456.789 });
     expect(saveProject).toHaveBeenCalledTimes(1);
     expect(saveProject.mock.calls[0]).toEqual([
       'project-1',
       {
-        name: initial.name,
+        name: 'Renamed',
         markers: initial.markers,
         movements: initial.movements,
-        duration: 456.789,
       },
     ]);
+    expect(saveProject.mock.calls[0][1]).not.toHaveProperty('duration');
   });
 
   it('skips the PATCH when a reopened video reports the duration already stored', async () => {
@@ -842,9 +849,9 @@ describe('createProjectSave', () => {
         name: 'Renamed',
         markers: initial.markers,
         movements: initial.movements,
-        duration: initial.duration,
       },
     ]);
+    expect(saveProject.mock.calls[0][1]).not.toHaveProperty('duration');
 
     // The rename is on the server now; re-saving the same state must not
     // PATCH again.
@@ -947,6 +954,176 @@ describe('createProjectSave', () => {
 
     expect(saveProject).toHaveBeenCalledTimes(1);
     expect(result.publicationStatus).toBe('pending');
+  });
+});
+
+describe('duration correction (T122)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('applies the 0.001s floor and 2s tolerance (with 0 always eligible)', () => {
+    expect(shouldCorrectDuration(0, 0)).toBe(false);
+    expect(shouldCorrectDuration(0, 0.0005)).toBe(false);
+    expect(shouldCorrectDuration(0, 0.001)).toBe(false);
+    expect(shouldCorrectDuration(0, 372.5)).toBe(true);
+    expect(shouldCorrectDuration(372, 372.0005)).toBe(false);
+    expect(shouldCorrectDuration(372, 372.001)).toBe(false);
+    expect(shouldCorrectDuration(372, 372.741)).toBe(true);
+    expect(shouldCorrectDuration(372, 374)).toBe(true);
+    expect(shouldCorrectDuration(372, 370)).toBe(true);
+    expect(shouldCorrectDuration(372, 374.001)).toBe(false);
+    expect(shouldCorrectDuration(372, 369.9)).toBe(false);
+    expect(shouldCorrectDuration(372, 400)).toBe(false);
+    expect(shouldCorrectDuration(372, Number.NaN)).toBe(false);
+    expect(shouldCorrectDuration(372, Number.POSITIVE_INFINITY)).toBe(false);
+    expect(shouldCorrectDuration(372, -1)).toBe(false);
+  });
+
+  it('createDurationSave sends only duration', async () => {
+    const saveProject = vi.fn<(id: string, update: ProjectUpdate) => Promise<ServerProject>>(
+      async () => serverProject({ duration: 372.741 }),
+    );
+    const correct = createDurationSave({ saveProject }, 'project-1');
+
+    await correct(372.741);
+
+    expect(saveProject).toHaveBeenCalledTimes(1);
+    expect(saveProject).toHaveBeenCalledWith('project-1', { duration: 372.741 });
+  });
+
+  it('updates duration in memory without changing status, notifying listeners, or triggering a content save', async () => {
+    const save = vi.fn<(record: ServerProject) => Promise<ServerProject>>(async (r) => r);
+    const correctDuration = vi.fn<(duration: number) => Promise<void>>(async () => {});
+    const seen: SaveStatus[] = [];
+
+    for (const mode of ['auto', 'manual'] as const) {
+      save.mockClear();
+      correctDuration.mockClear();
+      seen.length = 0;
+
+      const autosave = createAutosave(serverProject({ duration: 372 }), {
+        save,
+        correctDuration,
+        mode,
+      });
+      autosave.subscribe((status) => seen.push(status));
+
+      const next = autosave.stampDuration(372.741);
+      expect(next.duration).toBe(372.741);
+      expect(autosave.get().duration).toBe(372.741);
+      expect(autosave.status()).toBe('idle');
+      expect(seen).toEqual([]);
+      expect(correctDuration).toHaveBeenCalledTimes(1);
+      expect(correctDuration).toHaveBeenCalledWith(372.741);
+
+      // A duplicate stamp with the same value does not send a second request.
+      autosave.stampDuration(372.741);
+      expect(correctDuration).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      await autosave.flush();
+      expect(save).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps a large mismatch in memory without calling correctDuration, and ignores sub-millisecond noise', async () => {
+    const save = vi.fn<(record: ServerProject) => Promise<ServerProject>>(async (r) => r);
+    const correctDuration = vi.fn<(duration: number) => Promise<void>>(async () => {});
+    const autosave = createAutosave(serverProject({ duration: 372 }), {
+      save,
+      correctDuration,
+    });
+
+    const noisy = autosave.stampDuration(372.0005);
+    expect(noisy.duration).toBe(372);
+    expect(correctDuration).not.toHaveBeenCalled();
+
+    const mismatched = autosave.stampDuration(400);
+    expect(mismatched.duration).toBe(400);
+    expect(autosave.get().duration).toBe(400);
+    expect(autosave.status()).toBe('idle');
+    expect(correctDuration).not.toHaveBeenCalled();
+  });
+
+  it('swallows a failed duration correction without entering error, and lets later edits save normally', async () => {
+    const save = vi.fn<(record: ServerProject) => Promise<ServerProject>>(async (r) => r);
+    const correctDuration = vi.fn<(duration: number) => Promise<void>>(async () => {
+      throw new Error('correction rejected');
+    });
+    const autosave = createAutosave(serverProject({ duration: 372 }), {
+      save,
+      correctDuration,
+    });
+
+    autosave.stampDuration(372.741);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(correctDuration).toHaveBeenCalledTimes(1);
+    expect(autosave.status()).toBe('idle');
+    expect(autosave.error()).toBeNull();
+
+    autosave.mutate((c) => ({ ...c, name: 'After failure' }));
+    await autosave.flush();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0].name).toBe('After failure');
+    expect(autosave.status()).toBe('saved');
+  });
+
+  it('does not block or dirty a content save when stampDuration lands while a save is in flight', async () => {
+    const correction = deferred<void>();
+    const content = deferred<ServerProject>();
+    const save = vi
+      .fn<(record: ServerProject) => Promise<ServerProject>>()
+      .mockImplementationOnce(() => content.promise);
+    const correctDuration = vi
+      .fn<(duration: number) => Promise<void>>()
+      .mockImplementationOnce(() => correction.promise);
+    const autosave = createAutosave(serverProject({ duration: 372 }), {
+      save,
+      correctDuration,
+    });
+
+    // Slow correction in flight: content save starts and finishes without waiting.
+    autosave.stampDuration(372.741);
+    autosave.mutate((c) => ({ ...c, name: 'During correction' }));
+    const flushing = autosave.flush();
+    expect(save).toHaveBeenCalledTimes(1);
+
+    // A second duration update mid-save does not re-dirty or queue a follow-up content save.
+    autosave.stampDuration(373.0);
+    content.resolve(serverProject({ name: 'During correction', duration: 372 }));
+    await flushing;
+
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(autosave.status()).toBe('saved');
+    expect(autosave.get().duration).toBe(373.0);
+
+    correction.reject(new Error('late correction failure'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(autosave.status()).toBe('saved');
+    expect(autosave.error()).toBeNull();
+  });
+
+  it('ignores a synchronous throw from correctDuration and leaves the controller healthy', async () => {
+    const save = vi.fn<(record: ServerProject) => Promise<ServerProject>>(async (r) => r);
+    const correctDuration = vi.fn<(duration: number) => Promise<void>>(() => {
+      throw new Error('sync boom');
+    });
+    const autosave = createAutosave(serverProject({ duration: 372 }), {
+      save,
+      correctDuration,
+    });
+
+    expect(() => autosave.stampDuration(372.741)).not.toThrow();
+    expect(autosave.get().duration).toBe(372.741);
+    expect(autosave.status()).toBe('idle');
+    expect(autosave.error()).toBeNull();
   });
 });
 
