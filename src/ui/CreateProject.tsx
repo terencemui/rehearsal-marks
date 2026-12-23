@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { parseYouTubeLink } from '../domain';
 import './createProject.css';
 
@@ -48,61 +48,84 @@ export function CreateProject({
   countPublished,
 }: CreateProjectProps) {
   const [url, setUrl] = useState('');
-  const [peek, setPeek] = useState<string | null>(null);
+  const [peek, setPeek] = useState<{ videoId: string; count: number } | null>(null);
   // Closed by default (T109): a "+ New project" trigger opens it. A pending
   // rejection or an in-flight create can only exist because the form was
   // already open, so a remount (e.g. a tab switch and back) must restore
   // that same openness rather than hide the guidance behind a button nobody
   // pressed.
   const [isOpen, setIsOpen] = useState(() => linkError !== null || creatingFromLink);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  /** Move focus only after an explicit Open or Cancel click, never on mount. */
+  const pendingFocusRef = useRef<'input' | 'trigger' | null>(null);
   const inputId = useId();
   const errorId = useId();
   const peekId = useId();
 
-  // The peek follows the field: debounced, and only while the text reads as a
-  // link. A response that lands behind a newer edit is discarded — the count
-  // describes the video the field holds now, not one it held a moment ago.
+  let currentVideoId: string | null = null;
+  try {
+    currentVideoId = parseYouTubeLink(url.trim()).videoId;
+  } catch {
+    currentVideoId = null;
+  }
+
+  const peekText =
+    peek !== null && currentVideoId !== null && peek.videoId === currentVideoId && peek.count > 0
+      ? peek.count === 1
+        ? '1 published project for this video'
+        : `${peek.count} published projects for this video`
+      : null;
+
   useEffect(() => {
-    let videoId: string | null = null;
-    try {
-      videoId = parseYouTubeLink(url.trim()).videoId;
-    } catch {
-      videoId = null;
-    }
-    if (videoId === null || countPublished === undefined) {
+    const target = pendingFocusRef.current;
+    if (target === null) return;
+    pendingFocusRef.current = null;
+    if (target === 'input' && isOpen) inputRef.current?.focus();
+    if (target === 'trigger' && !isOpen) triggerRef.current?.focus();
+  }, [isOpen]);
+
+  // The peek follows the current video ID: debounced, and cleared as soon as
+  // the link names a different video, has zero published projects, or fails to
+  // read. A response that lands behind a newer edit is discarded.
+  useEffect(() => {
+    if (currentVideoId === null || countPublished === undefined) {
       setPeek(null);
       return;
     }
+    const videoId = currentVideoId;
     let cancelled = false;
     const timer = setTimeout(() => {
-      void countPublished(videoId!)
+      void countPublished(videoId)
         .then((count) => {
-          if (cancelled || count <= 0) return;
-          setPeek(
-            count === 1
-              ? '1 published project for this video'
-              : `${count} published projects for this video`,
-          );
+          if (cancelled) return;
+          setPeek(count > 0 ? { videoId, count } : null);
         })
         .catch(() => {
           // A peek that fails is nothing the user needs to see — the count is
-          // a convenience, and a create still works without it.
+          // a convenience, and a create still works without it. Clear any
+          // prior hint so a stale count never stays under the field.
+          if (!cancelled) setPeek(null);
         });
     }, PEEK_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [url, countPublished]);
+  }, [currentVideoId, countPublished]);
 
   if (!isOpen) {
     return (
       <section aria-label="Create project">
         <button
+          ref={triggerRef}
           type="button"
           className="create-project-trigger"
           aria-expanded={false}
-          onClick={() => setIsOpen(true)}
+          onClick={() => {
+            pendingFocusRef.current = 'input';
+            setIsOpen(true);
+          }}
         >
           + New project
         </button>
@@ -123,6 +146,7 @@ export function CreateProject({
       >
         <label htmlFor={inputId}>Paste a YouTube link</label>
         <input
+          ref={inputRef}
           id={inputId}
           type="text"
           inputMode="url"
@@ -132,7 +156,7 @@ export function CreateProject({
           disabled={busy}
           aria-invalid={linkError !== null}
           aria-describedby={
-            linkError !== null ? errorId : peek !== null ? peekId : undefined
+            linkError !== null ? errorId : peekText !== null ? peekId : undefined
           }
           onChange={(event) => {
             setUrl(event.target.value);
@@ -152,14 +176,15 @@ export function CreateProject({
             // remount's "reopen on pending rejection" rule (T109) would spring
             // the form back open on guidance the user just closed.
             if (linkError !== null) onLinkEdit?.();
+            pendingFocusRef.current = 'trigger';
             setIsOpen(false);
           }}
         >
           Cancel
         </button>
-        {peek !== null && (
+        {peekText !== null && (
           <p id={peekId} className="create-project-peek">
-            {peek}
+            {peekText}
           </p>
         )}
         {linkError !== null && (
