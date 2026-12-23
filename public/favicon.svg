@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" fill="#fcfcfa" />
+  <rect x="2.75" y="2.75" width="26.5" height="26.5" fill="none" stroke="#14161a" stroke-width="2.5" />
+  <path
+    fill="#14161a"
+    fill-rule="evenodd"
+    d="M9 8h7.6c3.3 0 5.3 1.65 5.3 4.35 0 2.1-1.25 3.6-3.45 4.25l3.2 5.4c.4.65.75.95 1.4.95h.45V24.5h-4.1l-3.45-6.6c-.2-.4-.45-.55-1.1-.55h-1.6v5.6H15V24.5H9v-1.55h1.55V9.55H9V8zm4.25 1.6v6.2h2.25c2.15 0 3.35-1.1 3.35-3.1s-1.2-3.1-3.35-3.1h-2.25z"
+  />
+</svg>

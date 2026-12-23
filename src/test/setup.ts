@@ -10,3 +10,7 @@ globalThis.File = NodeFile as unknown as typeof File;
 // jsdom implements no ResizeObserver; install the test seam the player's
 // markers-height measurement runs on.
 installResizeObserverStub();
+
+// jsdom implements no window.scrollTo; silence ScrollRestoration's calls in
+// tests that don't spy on scrolling themselves.
+window.scrollTo = () => {};

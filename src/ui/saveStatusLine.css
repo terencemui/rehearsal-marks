@@ -14,10 +14,12 @@
   color: var(--editorial);
 }
 
-/* The retry, a square control ruled in its own ink (T97) — no fill until the
-   pointer is on it, the same pairing the movement's delete answer uses
-   (`markings.css`'s `.markings-movement-confirm-delete`). */
-.save-status-retry {
+/* The retry and conflict controls, square controls ruled in their own ink
+   (T97, T126) — no fill until the pointer is on them, the same pairing the
+   movement's delete answer uses (`markings.css`'s
+   `.markings-movement-confirm-delete`). */
+.save-status-retry,
+.save-status-action {
   margin-left: 8px;
   padding: 2px 10px;
   border: 1px solid var(--editorial);
@@ -28,7 +30,12 @@
   font: 600 13px/18px var(--sans);
 }
 
-.save-status-retry:hover {
+.save-status-retry:hover,
+.save-status-action:hover {
   background: var(--editorial);
   color: var(--paper);
+}
+
+.save-status-note {
+  margin-left: 8px;
 }

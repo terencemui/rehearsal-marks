@@ -11,8 +11,18 @@
  * reader can see them whole.
  */
 
+import { matchPath } from 'react-router';
+
 /** The markings page's pattern, as the route table and the rail check spell it. */
 export const MARKINGS_ROUTE = '/projects/:id/markings';
+
+/** The project page's pattern — owner-only like the markings page (T124, T127). */
+export const PROJECT_ROUTE = '/projects/:id';
+
+/** Whether `pathname` is a page only a project's owner may use (T127). */
+export function isOwnerProjectPath(pathname: string): boolean {
+  return matchPath(PROJECT_ROUTE, pathname) !== null || matchPath(MARKINGS_ROUTE, pathname) !== null;
+}
 
 /**
  * The markings page's address for one project — the pattern with its id filled
@@ -21,4 +31,9 @@ export const MARKINGS_ROUTE = '/projects/:id/markings';
  */
 export function markingsPath(projectId: string): string {
   return `/projects/${projectId}/markings`;
+}
+
+/** The read-only view's address for one published project. */
+export function galleryPath(projectId: string): string {
+  return `/gallery/${projectId}`;
 }
