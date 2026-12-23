@@ -30,6 +30,7 @@ import type {
   ProjectUpdate,
   ProjectValues,
   ProjectVisibility,
+  SaveProjectOptions,
   ServerProject,
 } from './types';
 
@@ -101,12 +102,19 @@ export interface ProjectsApi {
   createProject(values: ProjectValues): Promise<ServerProject>;
   /**
    * Edits the client-writable fields only — the update grant (name, markers,
-   * movements); visibility has its own operation. Identity, ownership, and
-   * review status are never settable here. Returns the row the server holds
-   * after the write: the T49 review trigger may have returned a published
-   * project to the queue, and the save indicator surfaces that (T52).
+   * movements, duration); visibility and naming have their own operations.
+   * Identity, ownership, and review status are never settable here. Returns
+   * the row the server holds after the write: the T49 review trigger may have
+   * returned a published project to the queue, and the save indicator surfaces
+   * that (T52). When `options.expectedVersion` is set, the write applies only
+   * if the row's `updated_at` matches that exact server timestamp text, and
+   * rejects with `version-mismatch` when no row matches (T126).
    */
-  saveProject(id: string, update: ProjectUpdate): Promise<ServerProject>;
+  saveProject(
+    id: string,
+    update: ProjectUpdate,
+    options?: SaveProjectOptions,
+  ): Promise<ServerProject>;
   /**
    * The visibility toggle; making a private project public re-enters review.
    * Rejects with `not-found` when no row owned by the signed-in User matches

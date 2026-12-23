@@ -24,6 +24,7 @@ export type {
   ProjectSummary,
   ProjectUpdate,
   ProjectValues,
+  SaveProjectOptions,
   ServerProject,
   ProjectVisibility,
   PublicationStatus,

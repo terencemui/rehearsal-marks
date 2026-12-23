@@ -216,6 +216,13 @@
   background: var(--paper);
 }
 
+.workspace-rename-error {
+  flex-basis: 100%;
+  margin: 0;
+  font: 400 13px/1.4 var(--sans);
+  color: var(--editorial);
+}
+
 .workspace-naming {
   box-sizing: border-box;
   height: 28px;

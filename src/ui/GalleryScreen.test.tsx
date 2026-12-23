@@ -171,7 +171,7 @@ describe('GalleryScreen', () => {
         expect.stringContaining('Daniel Harding'),
         expect.stringContaining('Manfred Honeck'),
       ]);
-      expect(screen.getByRole('status')).toHaveTextContent('2 recordings found.');
+      expect(screen.getByRole('status')).toHaveTextContent('2 recordings found for “sinfonie”.');
       expect(currentSearch()).toBe('?q=sinfonie');
 
       await user.selectOptions(sort, 'newest');
@@ -187,7 +187,9 @@ describe('GalleryScreen', () => {
 
       await user.selectOptions(await screen.findByRole('combobox', { name: 'Sort by' }), 'oldest');
 
-      expect(screen.getByRole('status')).toHaveTextContent('0 recordings found.');
+      expect(screen.getByRole('status')).toHaveTextContent(
+        '0 recordings found for “nothing like this”.',
+      );
     });
 
     it('resets to Trending when the gallery remounts', async () => {
@@ -247,7 +249,7 @@ describe('GalleryScreen', () => {
         expect.stringContaining('Daniel Harding'),
         expect.stringContaining('Manfred Honeck'),
       ]);
-      expect(screen.getByRole('status')).toHaveTextContent('2 recordings found.');
+      expect(screen.getByRole('status')).toHaveTextContent('2 recordings found for “sinfonie”.');
     });
   });
 
@@ -280,7 +282,7 @@ describe('GalleryScreen', () => {
       '/gallery/oldest',
     );
     expect(screen.getAllByRole('link')).toHaveLength(1);
-    expect(screen.getByRole('status')).toHaveTextContent('1 recording found.');
+    expect(screen.getByRole('status')).toHaveTextContent('1 recording found for “second”.');
   });
 
   it('shows the high-resolution still, falling back to the medium one, then hiding', async () => {
@@ -333,7 +335,9 @@ describe('GalleryScreen', () => {
     api.seed(galleryProject({ id: 'p2', createdAt: 2_000 }));
     renderGallery(api, '/?q=nothing%20like%20this');
 
-    expect(await screen.findByRole('status')).toHaveTextContent('0 recordings found.');
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '0 recordings found for “nothing like this”.',
+    );
     expect(screen.queryAllByRole('link')).toHaveLength(0);
   });
 
@@ -350,5 +354,53 @@ describe('GalleryScreen', () => {
     // Retry re-runs the read; the fixture's one-shot failure is spent.
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
+  });
+
+  it('paints the last loaded list immediately on return and refreshes in the background', async () => {
+    const api = fakeProjectsApi();
+    api.seed(galleryProject());
+    const first = renderGallery(api);
+    expect(await screen.findByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
+    first.unmount();
+
+    api.seed(
+      galleryProject({
+        id: 'p2',
+        createdAt: 3_000,
+        videoId: 'bbbbbbbbbbb',
+        recordingTitle: 'Bruckner: 7. Sinfonie — Daniel Harding',
+      }),
+    );
+    let resolveRefresh!: (rows: Awaited<ReturnType<FakeProjectsApi['listPublishedProjects']>>) => void;
+    const realList = api.listPublishedProjects;
+    api.listPublishedProjects = () =>
+      new Promise((resolve) => {
+        resolveRefresh = resolve;
+      });
+    const refreshedRows = await realList();
+
+    renderGallery(api);
+    // Cached list is already painted on the first render before refresh settles.
+    expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Daniel Harding/ })).not.toBeInTheDocument();
+
+    resolveRefresh(refreshedRows);
+    expect(await screen.findByRole('link', { name: /Daniel Harding/ })).toBeInTheDocument();
+  });
+
+  it('keeps the painted list with no error when a background refresh fails', async () => {
+    const api = fakeProjectsApi();
+    api.seed(galleryProject());
+    const first = renderGallery(api);
+    expect(await screen.findByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
+    first.unmount();
+
+    api.failNext('listPublishedProjects');
+    renderGallery(api);
+
+    expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
+    await waitFor(() => expect(api.listPublishedProjects).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
   });
 });

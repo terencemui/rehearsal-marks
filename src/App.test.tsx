@@ -2,8 +2,9 @@ import { readFileSync } from 'node:fs';
 import { MemoryRouter } from 'react-router';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { LoadOptions } from './audio';
+import { ProjectsError } from './projects/errors';
 import { renderApp, VIDEO_ID, VIDEO_TITLE, YOUTUBE_CANONICAL } from './test/app-fixture';
 import { mockAuth } from './test/auth-fixture';
 import type { MockAuthBackend } from './test/auth-fixture';
@@ -532,6 +533,48 @@ describe('App Projects workspace', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Save failed.');
   });
 
+  it('shows the server refusal message instead of "Save failed." when a rename hits invalid-project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    vi.spyOn(api, 'saveProject').mockRejectedValueOnce(
+      new ProjectsError('Project name must be at most 200 characters.', 'invalid-project'),
+    );
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    const row = screen.getByRole('listitem');
+    await user.click(within(row).getByRole('button', { name: /^More/ }));
+    await user.click(within(row).getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'New Name{enter}');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Project name must be at most 200 characters.',
+    );
+    expect(screen.queryByText('Save failed.')).not.toBeInTheDocument();
+  });
+
+  it('shows the server refusal message without asking to try again when create hits invalid-project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    vi.spyOn(api, 'createProject').mockRejectedValueOnce(
+      new ProjectsError('Recording title must be at most 500 characters.', 'invalid-project'),
+    );
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+
+    await user.click(screen.getByRole('button', { name: '+ New project' }));
+    await user.type(screen.getByLabelText(/paste a YouTube link/i), YOUTUBE_CANONICAL);
+    await user.click(screen.getByRole('button', { name: 'Create from link' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Recording title must be at most 500 characters.');
+    expect(alert).not.toHaveTextContent(/try again/i);
+  });
+
   it('navigates between the gallery and the workspace through the wordmark and the account menu', async () => {
     const user = userEvent.setup();
     const { auth } = renderApp();
@@ -845,7 +888,7 @@ describe('App project visibility', () => {
     await openCardMore(user, 'Brahms Op. 118 No. 2');
     await user.click(screen.getByRole('button', { name: 'Make private' }));
 
-    expect(await screen.findByText('Save failed.')).toBeInTheDocument();
+    expect(await screen.findByText('This project was not found.')).toBeInTheDocument();
     expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
     expect(screen.queryByText('Brahms Op. 118 No. 2')).not.toBeInTheDocument();
   });
@@ -906,7 +949,7 @@ describe('App project naming', () => {
       'measures',
     );
 
-    expect(await screen.findByText('Save failed.')).toBeInTheDocument();
+    expect(await screen.findByText('This project was not found.')).toBeInTheDocument();
     expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
     expect(screen.queryByText('Brahms Op. 118 No. 2')).not.toBeInTheDocument();
   });
@@ -1450,7 +1493,7 @@ describe('The gallery search (T87)', () => {
 
     // A recording-title match keeps that recording's one card.
     await user.type(gallerySearch(), 'HONECK');
-    expect(await screen.findByText('1 recording found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 recording found for “HONECK”.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Daniel Harding/ })).not.toBeInTheDocument();
     expect(screen.queryByText('Honeck Tchaikovsky 5')).not.toBeInTheDocument();
@@ -1460,7 +1503,7 @@ describe('The gallery search (T87)', () => {
     // A project-name match still finds the recording, whose card names it.
     await user.clear(gallerySearch());
     await user.type(gallerySearch(), 'first read');
-    expect(await screen.findByText('2 recordings found.')).toBeInTheDocument();
+    expect(await screen.findByText('2 recordings found for “first read”.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Daniel Harding/ })).toBeInTheDocument();
     expect(screen.queryByText('First read')).not.toBeInTheDocument();
@@ -1499,7 +1542,7 @@ describe('The gallery search (T87)', () => {
     await user.keyboard('{Enter}');
     await waitFor(() => expect(currentPath()).toBe('/'));
     expect(currentSearch()).toBe('?q=first+read');
-    expect(await screen.findByText('2 recordings found.')).toBeInTheDocument();
+    expect(await screen.findByText('2 recordings found for “first read”.')).toBeInTheDocument();
     expect(gallerySearch()).toHaveValue('first read');
   });
 
@@ -1529,7 +1572,7 @@ describe('The gallery search (T87)', () => {
 
     await waitFor(() => expect(currentPath()).toBe('/'));
     expect(currentSearch()).toBe('?q=first+read');
-    expect(await screen.findByText('2 recordings found.')).toBeInTheDocument();
+    expect(await screen.findByText('2 recordings found for “first read”.')).toBeInTheDocument();
   });
 
   it('submits the trimmed draft in place on the gallery, so Back still leaves', async () => {
@@ -1578,9 +1621,11 @@ describe('The gallery search (T87)', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('closes the narrow search when its submit is pressed', async () => {
+  it('closes the narrow search when its submit is pressed, returns focus to the trigger, and names the query', async () => {
     const user = userEvent.setup();
-    renderApp({ initialEntry: '/' });
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
 
     const trigger = navButton('Open search');
     await user.click(trigger);
@@ -1590,6 +1635,42 @@ describe('The gallery search (T87)', () => {
     await user.click(navButton('Search'));
 
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '1 recording found for “bruckner”.',
+    );
+  });
+
+  it('closes the narrow search on Enter and returns focus to the trigger', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
+
+    const trigger = navButton('Open search');
+    await user.click(trigger);
+    await user.type(gallerySearch(), 'bruckner{Enter}');
+
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '1 recording found for “bruckner”.',
+    );
+  });
+
+  it('keeps focus in the search field when submitting on a wide navbar', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
+
+    const input = gallerySearch();
+    await user.type(input, 'bruckner{Enter}');
+
+    expect(input).toHaveFocus();
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '1 recording found for “bruckner”.',
+    );
   });
 
   it('closes the narrow search on a click outside the form', async () => {
@@ -1611,7 +1692,9 @@ describe('The gallery search (T87)', () => {
     renderApp({ api, initialEntry: '/?q=nothing like this' });
 
     // Zero is still a result count, and the live region announces it.
-    expect(await screen.findByRole('status')).toHaveTextContent('0 recordings found.');
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      '0 recordings found for “nothing like this”.',
+    );
     expect(screen.queryByRole('link', { name: /Manfred Honeck/ })).not.toBeInTheDocument();
   });
 
@@ -1780,7 +1863,7 @@ describe('The workspace search override (T112)', () => {
 
     await user.type(workspaceSearch(), 'bruckner');
 
-    expect(await screen.findByText('1 project found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 project found for “bruckner”.')).toBeInTheDocument();
     expect(screen.getByText('Bruckner 7, first read')).toBeInTheDocument();
     expect(screen.queryByText('Honeck Tchaikovsky 5')).not.toBeInTheDocument();
     expect(currentSearch()).toBe('?q=bruckner');
@@ -1788,7 +1871,7 @@ describe('The workspace search override (T112)', () => {
     // A recording-title match keeps the card too, not only a name match.
     await user.clear(workspaceSearch());
     await user.type(workspaceSearch(), 'Harding');
-    expect(await screen.findByText('1 project found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 project found for “Harding”.')).toBeInTheDocument();
     expect(screen.getByText('Bruckner 7, first read')).toBeInTheDocument();
   });
 
@@ -1797,7 +1880,7 @@ describe('The workspace search override (T112)', () => {
     seedWorkspace(api);
     renderApp({ api, auth: mockAuth(owner), initialEntry: '/projects?q=bruckner' });
 
-    expect(await screen.findByText('1 project found.')).toBeInTheDocument();
+    expect(await screen.findByText('1 project found for “bruckner”.')).toBeInTheDocument();
     expect(screen.getByText('Bruckner 7, first read')).toBeInTheDocument();
     expect(screen.queryByText('Honeck Tchaikovsky 5')).not.toBeInTheDocument();
     expect(workspaceSearch()).toHaveValue('bruckner');
@@ -1836,6 +1919,133 @@ describe('The workspace search override (T112)', () => {
     expect(
       within(screen.getByRole('navigation')).getByRole('searchbox', { name: 'Search the gallery' }),
     ).toBeInTheDocument();
+  });
+});
+
+describe('Gallery scroll restoration (T135)', () => {
+  function stubWindowScroll() {
+    let scrollY = 0;
+    const originalScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      get: () => scrollY,
+    });
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation((...args: unknown[]) => {
+      const first = args[0];
+      scrollY =
+        typeof first === 'number'
+          ? ((args[1] as number | undefined) ?? 0)
+          : ((first as ScrollToOptions | undefined)?.top ?? 0);
+    });
+    onTestFinished(() => {
+      scrollTo.mockRestore();
+      if (originalScrollY) {
+        Object.defineProperty(window, 'scrollY', originalScrollY);
+      } else {
+        delete (window as { scrollY?: number }).scrollY;
+      }
+    });
+    return {
+      getY: () => scrollY,
+      setY: (y: number) => {
+        scrollY = y;
+      },
+      scrollTo,
+    };
+  }
+
+  function seedGallery(api: FakeProjectsApi) {
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'Honeck Tchaikovsky 5',
+        recordingTitle: 'Tschaikowsky: 5. Sinfonie — hr-Sinfonieorchester, Manfred Honeck',
+        videoId: 'aaa',
+        createdAt: 2_000,
+      }),
+    );
+    api.seed(
+      serverProject({
+        id: 'p2',
+        name: 'Bruckner 7',
+        recordingTitle: 'Bruckner: 7. Sinfonie — hr-Sinfonieorchester, Daniel Harding',
+        videoId: 'bbb',
+        createdAt: 1_000,
+      }),
+    );
+  }
+
+  it('starts a card page at the top and restores the gallery scroll position and query on Back and Forward', async () => {
+    const scroll = stubWindowScroll();
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    const { currentPath, currentSearch, go } = renderApp({ api, initialEntry: '/?q=sinfonie' });
+
+    const card = await screen.findByRole('link', { name: /Manfred Honeck/ });
+    scroll.setY(480);
+
+    await user.click(card);
+    await waitFor(() => expect(currentPath()).toBe('/gallery/p1'));
+    expect(scroll.getY()).toBe(0);
+
+    // Move down on the project page so Forward has its own offset to restore.
+    scroll.setY(120);
+
+    // Hold the background refresh open: Back must paint immediately and restore scrollY.
+    let resolveRefresh!: (rows: Awaited<ReturnType<FakeProjectsApi['listPublishedProjects']>>) => void;
+    const realList = api.listPublishedProjects;
+    api.listPublishedProjects = () =>
+      new Promise((resolve) => {
+        resolveRefresh = resolve;
+      });
+
+    await go(-1);
+    expect(currentPath()).toBe('/');
+    expect(currentSearch()).toBe('?q=sinfonie');
+    expect(screen.getByRole('link', { name: /Manfred Honeck/ })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('2 recordings found for “sinfonie”.');
+    expect(scroll.getY()).toBe(480);
+
+    resolveRefresh(await realList());
+    await go(1);
+    expect(currentPath()).toBe('/gallery/p1');
+    expect(scroll.getY()).toBe(120);
+  });
+
+  it('starts the gallery at the top when followed via the wordmark link', async () => {
+    const scroll = stubWindowScroll();
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    const { currentPath } = renderApp({ api, initialEntry: '/gallery/p1' });
+
+    await screen.findByRole('heading', { name: 'Honeck Tchaikovsky 5' });
+    scroll.setY(300);
+
+    await user.click(wordmark());
+    await waitFor(() => expect(currentPath()).toBe('/'));
+    expect(scroll.getY()).toBe(0);
+  });
+
+  it('does not scroll the page while typing in the search field', async () => {
+    const scroll = stubWindowScroll();
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    seedGallery(api);
+    renderApp({ api, initialEntry: '/' });
+
+    await screen.findByRole('link', { name: /Manfred Honeck/ });
+    scroll.setY(420);
+    scroll.scrollTo.mockClear();
+
+    const search = within(screen.getByRole('navigation')).getByRole('searchbox', {
+      name: 'Search the gallery',
+    });
+    await user.type(search, 'honeck');
+
+    expect(scroll.scrollTo).not.toHaveBeenCalled();
+    expect(scroll.getY()).toBe(420);
   });
 });
 
@@ -2599,6 +2809,452 @@ describe('Sign-in restore, list loading, and OAuth error return (T123)', () => {
   });
 });
 
+describe('T137 — landing, legal, contributing copy and page type', () => {
+  it('links the landing page to the public gallery and drops the outdated copy', async () => {
+    renderApp({ initialEntry: '/projects' });
+
+    const welcome = await screen.findByRole('region', { name: 'Welcome' });
+    expect(welcome).not.toHaveTextContent(/on the way/i);
+    expect(welcome).not.toHaveTextContent(/link you're given/i);
+    expect(welcome).not.toHaveTextContent(/account.*(read|play)/i);
+    expect(within(welcome).getByRole('link', { name: /public gallery/i })).toHaveAttribute(
+      'href',
+      '/',
+    );
+  });
+
+  it('privacy policy discloses fonts, thumbnails, title lookup, player load, session storage, view counts, and trusted users', async () => {
+    renderApp({ initialEntry: '/privacy' });
+
+    const privacy = (await screen.findByRole('heading', { name: 'Privacy policy' })).closest(
+      'section',
+    )!;
+    expect(privacy).toHaveTextContent('Last updated: December 23, 2026');
+    expect(privacy).toHaveTextContent(/Google Fonts/i);
+    expect(privacy).toHaveTextContent(/thumbnails/i);
+    expect(privacy).toHaveTextContent(/i\.ytimg\.com/i);
+    expect(privacy).toHaveTextContent(/oEmbed/i);
+    expect(privacy).toHaveTextContent(/before you press Play/i);
+    expect(privacy).toHaveTextContent(/sign-in session.*browser storage/i);
+    expect(privacy).toHaveTextContent(/view count/i);
+    expect(privacy).toHaveTextContent(/no record of who opened it/i);
+    expect(privacy).toHaveTextContent(/trusted user/i);
+    expect(privacy).not.toHaveTextContent(/attributed to you/i);
+  });
+
+  it('terms mention trusted users and carry the updated date', async () => {
+    renderApp({ initialEntry: '/terms' });
+
+    const terms = (await screen.findByRole('heading', { name: 'Terms' })).closest('section')!;
+    expect(terms).toHaveTextContent('Last updated: December 23, 2026');
+    expect(terms).toHaveTextContent(/trusted user/i);
+    expect(terms).not.toHaveTextContent(/attributed to you/i);
+  });
+
+  it('CONTRIBUTING.md uses project vocabulary without retired terms', () => {
+    const contributing = readFileSync('CONTRIBUTING.md', 'utf8');
+    expect(contributing).not.toMatch(/label set/i);
+    expect(contributing).not.toMatch(/\bcommons\b/i);
+    expect(contributing).not.toMatch(/three per 7 days/i);
+    expect(contributing).toMatch(/public gallery/i);
+    expect(contributing).toMatch(/visibility/i);
+    expect(contributing).toMatch(/trusted user/i);
+  });
+
+  it('sets the shell sans face on body and removes raw teal, system-ui, and rounded borders from secondary surfaces', () => {
+    const appCss = readFileSync('src/ui/app.css', 'utf8');
+    expect(rulesOf(appCss)).toMatch(/body\s*\{[^}]*font-family:\s*var\(--sans\)/);
+
+    for (const path of [
+      'src/ui/landing.css',
+      'src/ui/legal.css',
+      'src/ui/createProject.css',
+      'src/ui/not-found.css',
+      'src/ui/public-project.css',
+    ]) {
+      const css = rulesOf(readFileSync(path, 'utf8'));
+      expect(css, path).not.toMatch(/system-ui/i);
+      expect(css, path).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
+      expect(
+        radiiDeclaredIn(css).filter((radius) => radius !== '0'),
+        path,
+      ).toEqual([]);
+    }
+
+    const createCss = rulesOf(readFileSync('src/ui/createProject.css', 'utf8'));
+    expect(createCss).toMatch(/button\[type='submit'\]/);
+    expect(createCss).toMatch(/button\[type='button'\]/);
+  });
+});
+
+describe('Workspace action queue, error reasons, and notice clearing (T128)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  it('runs naming, make private, and rename in order, keeps the new name, and shows Saving… until the queue empties', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+
+    const order: string[] = [];
+    const dNaming = deferred();
+    const dVisibility = deferred();
+    const dRename = deferred();
+
+    const realSetNaming = vi.mocked(api.setNaming).getMockImplementation()!;
+    const realSetVisibility = vi.mocked(api.setVisibility).getMockImplementation()!;
+    const realSaveProject = vi.mocked(api.saveProject).getMockImplementation()!;
+
+    vi.mocked(api.setNaming).mockImplementation(async (id, naming) => {
+      order.push(`naming:${naming}`);
+      await dNaming.promise;
+      return realSetNaming(id, naming);
+    });
+    vi.mocked(api.setVisibility).mockImplementation(async (id, visibility) => {
+      order.push(`visibility:${visibility}`);
+      await dVisibility.promise;
+      return realSetVisibility(id, visibility);
+    });
+    vi.mocked(api.saveProject).mockImplementation(async (id, update) => {
+      order.push(`rename:${update.name}`);
+      await dRename.promise;
+      return realSaveProject(id, update);
+    });
+
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Naming for Brahms Op. 118 No. 2' }),
+      'measures',
+    );
+    await user.click(screen.getByRole('button', { name: 'Make private' }));
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'Queued Name{enter}');
+
+    // Only the first write has started; status is Saving….
+    expect(order).toEqual(['naming:measures']);
+    expect(screen.getByRole('status')).toHaveTextContent('Saving…');
+
+    await act(async () => {
+      dNaming.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(order).toEqual(['naming:measures', 'visibility:private']));
+    expect(screen.getByRole('status')).toHaveTextContent('Saving…');
+
+    await act(async () => {
+      dVisibility.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(order).toEqual(['naming:measures', 'visibility:private', 'rename:Queued Name']),
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('Saving…');
+
+    await act(async () => {
+      dRename.resolve();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('Queued Name')).toBeInTheDocument();
+    expect(api.get('project-1')).toMatchObject({
+      naming: 'measures',
+      visibility: 'private',
+      name: 'Queued Name',
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('Saving…')).not.toBeInTheDocument();
+    });
+  });
+
+  it('keeps two quick clicks on Make private private', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject({ visibility: 'public', publicationStatus: 'published' }));
+    const d1 = deferred();
+    const d2 = deferred();
+    const calls: string[] = [];
+    const realSetVisibility = vi.mocked(api.setVisibility).getMockImplementation()!;
+    vi.mocked(api.setVisibility).mockImplementation(async (id, visibility) => {
+      calls.push(visibility);
+      await (calls.length === 1 ? d1.promise : d2.promise);
+      return realSetVisibility(id, visibility);
+    });
+
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    const btn = screen.getByRole('button', { name: 'Make private' });
+    await user.click(btn);
+    await user.click(btn);
+
+    expect(calls).toEqual(['private']);
+    await act(async () => {
+      d1.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(calls).toEqual(['private', 'private']));
+    await act(async () => {
+      d2.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByText('Saving…')).not.toBeInTheDocument());
+    expect(api.get('project-1')?.visibility).toBe('private');
+  });
+
+  it('creates a project asked for while a card action is still running, once that action ends', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const naming = deferred();
+    const realSetNaming = vi.mocked(api.setNaming).getMockImplementation()!;
+    vi.mocked(api.setNaming).mockImplementation(async (id, value) => {
+      await naming.promise;
+      return realSetNaming(id, value);
+    });
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Naming for Brahms Op. 118 No. 2' }),
+      'measures',
+    );
+
+    await pasteLink(user, YOUTUBE_CANONICAL);
+    expect(api.createProject).not.toHaveBeenCalled();
+
+    await act(async () => {
+      naming.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(api.createProject).toHaveBeenCalledTimes(1));
+    expect(api.get('project-1')?.naming).toBe('measures');
+    await waitForPlayerSettled();
+  });
+
+  it('skips a queued rename if the project was deleted by the earlier action', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const dDelete = deferred();
+    const realDelete = vi.mocked(api.deleteProject).getMockImplementation()!;
+    vi.mocked(api.deleteProject).mockImplementation(async (id) => {
+      await dDelete.promise;
+      return realDelete(id);
+    });
+
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'Too Late{enter}');
+
+    await act(async () => {
+      dDelete.resolve();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('clears a delete failure when a retry succeeds, without letting the trailing refresh hide it', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    api.failNext('deleteProject');
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Something went wrong deleting the project.',
+    );
+
+    // Retry — should clear the error and leave no alert.
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByText('No projects yet.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('shows banned and expired-session errors beside the link field on create', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+
+    vi.mocked(api.createProject).mockRejectedValueOnce(
+      new ProjectsError('This account is suspended from editing projects.', 'banned'),
+    );
+    await pasteLink(user, YOUTUBE_CANONICAL);
+    const region = screen.getByRole('region', { name: 'Create project' });
+    expect(await within(region).findByRole('alert')).toHaveTextContent(/suspended/i);
+
+    vi.mocked(api.createProject).mockRejectedValueOnce(
+      new ProjectsError('Your session expired. Sign in again to do that.', 'not-signed-in'),
+    );
+    await user.click(within(region).getByRole('button', { name: /create from link/i }));
+    expect(await within(region).findByRole('alert')).toHaveTextContent(/sign in/i);
+  });
+
+  it('re-reads the list and tells the user to check it when create times out', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    const realCreate = vi.mocked(api.createProject).getMockImplementation()!;
+    vi.mocked(api.createProject).mockImplementationOnce(async (values) => {
+      // Simulate the write reaching the server before the client timed out.
+      await realCreate(values);
+      throw new ProjectsError('The request timed out. Check your connection and try again.', 'fetch-failed', {
+        timedOut: true,
+      });
+    });
+
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+
+    await pasteLink(user, YOUTUBE_CANONICAL);
+    const region = screen.getByRole('region', { name: 'Create project' });
+    expect(await within(region).findByRole('alert')).toHaveTextContent(/check/i);
+    expect(await screen.findByRole('button', { name: `Open ${VIDEO_TITLE}` })).toBeInTheDocument();
+  });
+
+  it('shows the error message directly for banned/not-signed-in on rename and delete', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const { auth } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    vi.mocked(api.saveProject).mockRejectedValueOnce(
+      new ProjectsError('This account is suspended from editing projects.', 'banned'),
+    );
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Rename' }));
+    const input = screen.getByRole('textbox', { name: 'Project name' });
+    await user.clear(input);
+    await user.type(input, 'Blocked{enter}');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/suspended/i);
+    expect(screen.queryByText('Save failed.')).not.toBeInTheDocument();
+
+    vi.mocked(api.deleteProject).mockRejectedValueOnce(
+      new ProjectsError('Your session expired. Sign in again to do that.', 'not-signed-in'),
+    );
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/sign in/i);
+  });
+
+  it('clears a list-read error on the next successful list read, and never mentions saving', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const auth = mockAuth(OWNER);
+    renderApp({ api, auth, initialEntry: '/projects' });
+    expect(await screen.findByText('Brahms Op. 118 No. 2')).toBeInTheDocument();
+
+    // Trigger a failed list refresh via leaving a project page.
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
+    api.failNext('listMyProjects');
+    await user.click(wordmark());
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('link', { name: 'My projects' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Something went wrong reading the project list.');
+    expect(alert.textContent).not.toMatch(/sav/i);
+
+    // Another open and return runs a successful list refresh -> clears the read error.
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
+    await user.click(wordmark());
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('link', { name: 'My projects' }));
+
+    await screen.findByText('Brahms Op. 118 No. 2');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('clears an open error on the next successful open', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const auth = mockAuth(OWNER);
+    renderApp({ api, auth, initialEntry: '/projects' });
+    expect(await screen.findByText('Brahms Op. 118 No. 2')).toBeInTheDocument();
+
+    // Failed open bounces to /projects with the open notice.
+    api.failNext('getProject');
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't open that project. Try again.");
+
+    // Successful open clears it; returning to /projects shows no alert.
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    await screen.findByRole('heading', { name: 'Brahms Op. 118 No. 2' });
+    await user.click(wordmark());
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('link', { name: 'My projects' }));
+
+    await screen.findByText('Brahms Op. 118 No. 2');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('does not clear an open error on an unrelated background list refresh, and clears it on a new action', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(serverProject());
+    const { auth, navigateTo } = renderApp({ api });
+    await signIn(user, auth);
+    await screen.findByText('Brahms Op. 118 No. 2');
+
+    // Trigger a failed open so the open notice is set.
+    api.failNext('getProject');
+    await user.click(screen.getByRole('button', { name: /^Brahms/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't open that project. Try again.");
+
+    // Visiting an unrelated page and returning does not clear it.
+    await navigateTo('/privacy');
+    await navigateTo('/projects');
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't open that project. Try again.");
+
+    // Starting a new workspace action clears it.
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Make private' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+  });
+});
+
 describe('Owner-only project pages and non-owner redirect (T124)', () => {
   const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
   const OTHER_USER = { id: 'u2', name: 'Ben Violinist', email: 'ben@example.com' };
@@ -3083,7 +3739,6 @@ describe('Per-page titles, heading hierarchy, and navigation focus (T136)', () =
       togglePlay,
     });
     const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus');
-    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
 
     try {
       renderApp({ api, controller, initialEntry: '/' });
@@ -3102,7 +3757,6 @@ describe('Per-page titles, heading hierarchy, and navigation focus (T136)', () =
       await waitFor(() => expect(document.activeElement).toBe(projectHeading));
       expect(projectHeading).toHaveAttribute('tabindex', '-1');
       expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
-      expect(scrollToSpy).not.toHaveBeenCalled();
 
       // Space plays right after opening a project with focus on the heading.
       await waitForPlayerSettled();
@@ -3115,7 +3769,6 @@ describe('Per-page titles, heading hierarchy, and navigation focus (T136)', () =
       await waitFor(() => expect(document.activeElement).toBe(galleryHeadingAfter));
     } finally {
       focusSpy.mockRestore();
-      scrollToSpy.mockRestore();
     }
   });
 
@@ -3224,5 +3877,470 @@ describe('Per-page titles, heading hierarchy, and navigation focus (T136)', () =
     expect(landingCss).toMatch(/\.landing h1\s*\{[^}]*font-size:\s*1\.5em/);
     expect(legalCss).toMatch(/\.legal h1\s*\{[^}]*font-size:\s*1\.5em/);
     expect(legalCss).toMatch(/\.legal h2\s*\{[^}]*font-size:\s*1\.17em/);
+  });
+});
+
+describe('Leaving the Markings page reports a failed save and refreshes My Projects (T125)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+
+  function deferred<T = void>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it('waits for the final write to settle before re-reading My Projects, and shows the new marker count without a reload', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'Brahms Op. 118 No. 2',
+        visibility: 'private',
+        duration: 372,
+        markers: [],
+      }),
+      OWNER.id,
+    );
+    const saveGate = deferred();
+    const realSave = vi.mocked(api.saveProject).getMockImplementation()!;
+    vi.mocked(api.saveProject).mockImplementation(async (id, update) => {
+      await saveGate.promise;
+      return realSave(id, update);
+    });
+
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 42),
+    });
+    const auth = mockAuth(OWNER);
+    const { go } = renderApp({ api, controller, auth, initialEntry: '/projects' });
+
+    expect(await screen.findByText('0 markers', { exact: false })).toBeInTheDocument();
+    expect(api.listMyProjects).toHaveBeenCalledTimes(1);
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Markings for Brahms Op. 118 No. 2' }));
+    await waitForPlayerSettled();
+
+    // Add a marker and leave immediately before the debounce fires.
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await go(-1);
+
+    // Final write started on exit; list read waits for it to settle.
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.listMyProjects).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      saveGate.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(api.listMyProjects).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/1 marker ·/)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('shows the new Pending review badge on My Projects after saving a published project', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'Brahms Op. 118 No. 2',
+        visibility: 'public',
+        publicationStatus: 'published',
+        duration: 372,
+        markers: [],
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 15),
+    });
+    const auth = mockAuth(OWNER);
+    const { go } = renderApp({ api, controller, auth, initialEntry: '/projects' });
+
+    expect(await screen.findByText('Published')).toBeInTheDocument();
+    expect(api.listMyProjects).toHaveBeenCalledTimes(1);
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Markings for Brahms Op. 118 No. 2' }));
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.get('p1')?.publicationStatus).toBe('pending'));
+
+    // Returning from the saved manual-mode project refreshes My Projects without saving again.
+    await go(-1);
+
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(api.listMyProjects).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('Pending review')).toBeInTheDocument();
+    expect(screen.getByText(/1 marker ·/)).toBeInTheDocument();
+  });
+
+  it('alerts with the project name when the final write fails, asks the server once, and keeps the alert via another page', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'Brahms Op. 118 No. 2',
+        visibility: 'private',
+        duration: 372,
+        markers: [],
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 12),
+    });
+    const auth = mockAuth(OWNER);
+    const { navigateTo } = renderApp({ api, controller, auth, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    api.failNext('saveProject');
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    // Leave via a navbar/unrelated route before the debounce fires.
+    await navigateTo('/privacy');
+    await screen.findByRole('heading', { name: 'Privacy policy' });
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.listMyProjects).toHaveBeenCalledTimes(2));
+
+    // Reaching My Projects by way of another page still shows the alert.
+    const menu = await openAccountMenu(user);
+    await user.click(within(menu).getByRole('link', { name: 'My projects' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Your last changes to "Brahms Op. 118 No. 2" couldn\'t be saved.',
+    );
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a failed-exit alert until a later save of that project (not another project or a clean visit)', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'First Piece',
+        visibility: 'private',
+        duration: 372,
+        markers: [],
+        updatedAt: 2000,
+      }),
+      OWNER.id,
+    );
+    api.seed(
+      serverProject({
+        id: 'p2',
+        name: 'Second Piece',
+        visibility: 'private',
+        duration: 372,
+        markers: [],
+        updatedAt: 1000,
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 20),
+    });
+    const auth = mockAuth(OWNER);
+    const { navigateTo } = renderApp({ api, controller, auth, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // Moving to another project's markings page counts as leaving p1.
+    api.failNext('saveProject');
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await navigateTo('/projects/p2/markings');
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+
+    // Saving p2 must NOT dismiss p1's alert.
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await navigateTo('/projects');
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Your last changes to "First Piece" couldn\'t be saved.',
+    );
+
+    // Leaving p1 clean must NOT dismiss p1's alert.
+    await openCardMore(user, 'First Piece');
+    await user.click(screen.getByRole('button', { name: 'Markings for First Piece' }));
+    await waitForPlayerSettled();
+    await navigateTo('/projects');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Your last changes to "First Piece" couldn\'t be saved.',
+    );
+
+    // A later successful save of p1 DOES dismiss p1's alert.
+    await openCardMore(user, 'First Piece');
+    await user.click(screen.getByRole('button', { name: 'Markings for First Piece' }));
+    await waitForPlayerSettled();
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await navigateTo('/projects');
+
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+  });
+
+  it('dismisses the failed-exit alert on a new workspace action and on sign-out', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'First Piece',
+        visibility: 'private',
+        duration: 372,
+        markers: [],
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 20),
+    });
+    const auth = mockAuth(OWNER);
+    const { navigateTo } = renderApp({ api, controller, auth, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    // First failure, dismissed by a new workspace action.
+    api.failNext('saveProject');
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await navigateTo('/projects');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Your last changes to "First Piece" couldn\'t be saved.',
+    );
+
+    await openCardMore(user, 'First Piece');
+    await user.click(screen.getByRole('button', { name: 'Make public' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+
+    // Second failure, dismissed by sign-out (and stays gone after signing back in).
+    // The "More" menu stays open after Make public.
+    await user.click(screen.getByRole('button', { name: 'Markings for First Piece' }));
+    await waitForPlayerSettled();
+    api.failNext('saveProject');
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await navigateTo('/projects');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Your last changes to "First Piece" couldn\'t be saved.',
+    );
+
+    const menu = await openAccountMenu(user);
+    await user.click(within(menu).getByRole('button', { name: 'Sign out' }));
+    await findNavSignIn();
+    await signIn(user, auth.backend);
+    await navigateTo('/projects');
+    await screen.findByText('First Piece');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('writes nothing, shows no alert, and re-reads the list when discarding in the leave prompt', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'Brahms Op. 118 No. 2',
+        visibility: 'public',
+        publicationStatus: 'published',
+        duration: 372,
+        markers: [],
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 15),
+    });
+    const auth = mockAuth(OWNER);
+    const { go } = renderApp({ api, controller, auth, initialEntry: '/projects' });
+
+    await screen.findByText('Brahms Op. 118 No. 2');
+    expect(api.listMyProjects).toHaveBeenCalledTimes(1);
+
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Markings for Brahms Op. 118 No. 2' }));
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await go(-1);
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+
+    await waitFor(() => expect(api.listMyProjects).toHaveBeenCalledTimes(2));
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(await screen.findByText(/0 markers ·/)).toBeInTheDocument();
+  });
+
+  it('waits for a commit still in flight before re-reading the list, when the owner discards what came after it', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'Brahms Op. 118 No. 2',
+        visibility: 'public',
+        publicationStatus: 'published',
+        duration: 372,
+        markers: [],
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { go } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OWNER),
+      initialEntry: '/projects',
+    });
+    await screen.findByText('Brahms Op. 118 No. 2');
+    await openCardMore(user, 'Brahms Op. 118 No. 2');
+    await user.click(screen.getByRole('button', { name: 'Markings for Brahms Op. 118 No. 2' }));
+    await waitForPlayerSettled();
+
+    let land: (() => void) | undefined;
+    const realSave = vi.mocked(api.saveProject).getMockImplementation()!;
+    vi.mocked(api.saveProject).mockImplementationOnce(async (id, update) => {
+      await new Promise<void>((resolve) => {
+        land = resolve;
+      });
+      return realSave(id, update);
+    });
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    act(() => controller.seek(30));
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await go(-1);
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    await screen.findByRole('heading', { name: 'My Projects' });
+
+    // The commit has not landed, so a read now would show the list from before it.
+    expect(api.listMyProjects).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      land?.();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText(/1 marker ·/)).toBeInTheDocument();
+    expect(api.saveProject).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('reports nothing and sends no extra list read when left before the record finishes loading', async () => {
+    const api = fakeProjectsApi(OWNER.id);
+    const proj = serverProject({
+      id: 'p1',
+      name: 'Brahms Op. 118 No. 2',
+      visibility: 'private',
+      duration: 372,
+      markers: [],
+    });
+    api.seed(proj, OWNER.id);
+    const readGate = deferred<{ kind: 'owned'; project: typeof proj }>();
+    vi.mocked(api.getProject).mockImplementationOnce(async () => readGate.promise);
+
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const auth = mockAuth(OWNER);
+    const { navigateTo } = renderApp({ api, controller, auth, initialEntry: '/projects' });
+
+    await screen.findByText('Brahms Op. 118 No. 2');
+    expect(api.listMyProjects).toHaveBeenCalledTimes(1);
+
+    await navigateTo('/projects/p1/markings');
+    await navigateTo('/projects');
+    await act(async () => {
+      readGate.resolve({ kind: 'owned', project: proj });
+      await Promise.resolve();
+    });
+
+    await screen.findByText('Brahms Op. 118 No. 2');
+    expect(api.saveProject).not.toHaveBeenCalled();
+    expect(api.listMyProjects).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('makes no list read on leaving when signed out', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({
+        id: 'p1',
+        name: 'Brahms Op. 118 No. 2',
+        visibility: 'private',
+        duration: 372,
+        markers: [],
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 10),
+    });
+    // Projects client holds the owner session (so MarkingsPage opens per T124),
+    // while the shell auth state is signed out.
+    const { navigateTo } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(null),
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+
+    await user.click(screen.getByRole('button', { name: 'Add marker' }));
+    await navigateTo('/privacy');
+    await waitFor(() => expect(api.saveProject).toHaveBeenCalledTimes(1));
+    expect(api.listMyProjects).not.toHaveBeenCalled();
+  });
+});
+
+describe('signing out from owner-only vs public routes (T127)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+
+  it('goes to /projects after signing out from the project page', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(serverProject({ id: 'p1', name: 'Brahms Op. 118 No. 2' }), OWNER.id);
+    const auth = mockAuth(OWNER);
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      auth,
+      controller,
+      initialEntry: '/projects/p1',
+    });
+    await waitForPlayerSettled();
+
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() => expect(currentPath()).toBe('/projects'));
+    expect(await screen.findByRole('heading', { name: /Mark your rehearsal/ })).toBeInTheDocument();
+  });
+
+  it('keeps the user on the gallery after signing out from /', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    const auth = mockAuth(OWNER);
+    const { currentPath } = renderApp({ api, auth, initialEntry: '/' });
+
+    await screen.findByRole('button', { name: OWNER.name });
+    await openAccountMenu(user);
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() => expect(navSignIn()).toBeInTheDocument());
+    expect(currentPath()).toBe('/');
   });
 });

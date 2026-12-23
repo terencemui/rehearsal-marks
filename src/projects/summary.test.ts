@@ -53,4 +53,15 @@ describe('validateProjectName', () => {
     // Case differences are real changes — no uniqueness rule exists.
     expect(validateProjectName('same', 'Same')).toEqual({ ok: true, name: 'same' });
   });
+
+  it('accepts a name of 200 characters and refuses one over 200 characters with a message', () => {
+    const exact = 'a'.repeat(200);
+    expect(validateProjectName(`  ${exact}  `, 'Old Name')).toEqual({ ok: true, name: exact });
+
+    const tooLong = validateProjectName('a'.repeat(201), 'Old Name');
+    expect(tooLong.ok).toBe(false);
+    if (!tooLong.ok) {
+      expect(tooLong.message).toMatch(/200/);
+    }
+  });
 });

@@ -8,6 +8,7 @@ import { marker } from './marker-fixture';
  * from what the project carries, never stored (T51).
  */
 export function serverProject(overrides: Partial<ServerProject> = {}): ServerProject {
+  const updatedAt = overrides.updatedAt ?? 1_700_000_000_000;
   return {
     id: 'project-1',
     name: 'Brahms Op. 118 No. 2',
@@ -20,7 +21,8 @@ export function serverProject(overrides: Partial<ServerProject> = {}): ServerPro
     visibility: 'public',
     publicationStatus: 'published',
     createdAt: 1_700_000_000_000,
-    updatedAt: 1_700_000_000_000,
+    updatedAt,
+    version: new Date(updatedAt).toISOString(),
     ...overrides,
   };
 }

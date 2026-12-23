@@ -9,7 +9,14 @@ import type { AuthController, AuthControllerOptions } from './controller';
 import { clearOAuthErrorReturn, createSupabaseAuth, readAuthEnv } from './supabase';
 
 export { createAuthController, SIGN_IN_FAILED, userFromUser } from './controller';
-export type { AuthController, AuthControllerOptions, AuthState, SupabaseAuth, User } from './controller';
+export type {
+  AuthController,
+  AuthControllerOptions,
+  AuthState,
+  NewTabSignInResult,
+  SupabaseAuth,
+  User,
+} from './controller';
 export { clearOAuthErrorReturn, createSupabaseAuth, isOAuthErrorReturn, readAuthEnv } from './supabase';
 export type { AuthEnv } from './supabase';
 

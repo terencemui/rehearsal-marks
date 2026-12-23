@@ -4,13 +4,34 @@ import { validateProjectName } from '../projects/summary';
 import { ProjectsError } from '../projects/errors';
 import type { SaveStatus } from '../projects/autosave';
 import { returnsToReview } from '../projects/types';
-import type { ProjectSummary } from '../projects/types';
+import type { ProjectSummary, ProjectVisibility } from '../projects/types';
 import type { ProjectsApi } from '../projects/api';
 import { markingsPath } from '../routes';
 import { createProjectFromYouTubeLink } from '../youtube';
 import { CreateProject } from './CreateProject';
 import { pageTitle, useDocumentTitle } from './documentTitle';
 import { ProjectsScreen } from './ProjectsScreen';
+
+type MutationOutcome = 'saved' | 'saved-review' | 'error' | 'notice' | 'skipped';
+
+/** Durable FIFO queue state for workspace mutations — owned by the shell so unmounts never split the queue. */
+export interface MutationQueueState {
+  tail: Promise<void>;
+  pending: number;
+  sawReview: boolean;
+  sawError: boolean;
+  lastOutcome: MutationOutcome | null;
+}
+
+function isDirectReasonError(error: unknown): error is ProjectsError {
+  return (
+    error instanceof ProjectsError &&
+    (error.code === 'banned' ||
+      error.code === 'not-signed-in' ||
+      error.code === 'not-found' ||
+      error.code === 'invalid-project')
+  );
+}
 
 export interface WorkspaceScreenProps {
   /** The server-project surface — every workspace write goes through it. */
@@ -21,14 +42,20 @@ export interface WorkspaceScreenProps {
    * the first read succeeds.
    */
   projects: ProjectSummary[] | null;
+  /** Synchronous mirror of `projects` so queued mutations always check the latest list. */
+  projectsRef: { current: ProjectSummary[] | null };
   /** The save-state line for list mutations (rename, delete, visibility) — lifted for the same reason. */
   status: SaveStatus;
   /** A transient failure the user must see — lifted for the same reason. */
   notice: string | null;
+  /** Durable alert for a Markings page write that failed after leaving (T125). */
+  saveAlert?: string | null;
   onStatus: (status: SaveStatus) => void;
   onNotice: (notice: string | null) => void;
-  /** Re-reads the list; the shell owns it so the list state stays durable. */
-  refreshProjects: () => Promise<void>;
+  /** Dismisses the markings save-failure alert when a new workspace action starts (T125). */
+  onDismissSaveFailure?: () => void;
+  /** Re-reads the list; returns the fresh rows on success, or null on failure. */
+  refreshProjects: () => Promise<ProjectSummary[] | null>;
   /** Test seam for the create pipeline. */
   fetchTitle: (canonicalUrl: string) => Promise<string | null>;
   /**
@@ -37,8 +64,10 @@ export interface WorkspaceScreenProps {
    * hasn't already moved on (the shell bumps it on every navigation).
    */
   getNavigateToken: () => number;
-  /** The serialization lock shared with the workspace's pipelines. */
+  /** Held while a link create runs, so a second submit cannot start another. */
   workingRef: { current: boolean };
+  /** The FIFO queue shared across workspace mutation calls (rename, visibility, naming, delete). */
+  mutationQueueRef: { current: MutationQueueState };
   /**
    * The create surface's rejection guidance beside the input — owned by the
    * shell so a rejection survives a tab switch or player visit.
@@ -56,9 +85,9 @@ export interface WorkspaceScreenProps {
 
 /**
  * The workspace surface (T43): the signed-in Projects home's content — the
- * link-only create, the list, rename, delete, and the visibility toggle, plus
+ * link-only create, the list, rename, delete, visibility, and naming, plus
  * the notices and save-status line that accompany them. It owns its pipelines;
- * the shell supplies the durable list/save-state/notice/create-busy state
+ * the shell supplies the durable list/save-state/notice/queue/create-busy state
  * (everything that must survive this screen's unmounts) and the seams. Opening
  * a project is navigation now (T45): the row's open affordance and a landed
  * link create both navigate to a page of the project's own, each a session in
@@ -68,14 +97,18 @@ export interface WorkspaceScreenProps {
 export function WorkspaceScreen({
   projectsApi,
   projects,
+  projectsRef,
   status,
   notice,
+  saveAlert = null,
   onStatus,
   onNotice,
+  onDismissSaveFailure,
   refreshProjects,
   fetchTitle,
   getNavigateToken,
   workingRef,
+  mutationQueueRef,
   linkError,
   onLinkError,
   creatingFromLink,
@@ -98,9 +131,14 @@ export function WorkspaceScreen({
     if (workingRef.current) return;
     workingRef.current = true;
     onLinkError(null);
+    onNotice(null);
+    onDismissSaveFailure?.();
     onCreatingFromLink(true);
     const token = getNavigateToken();
     try {
+      // Actions already made on the cards finish first; the cards are inert
+      // from here on, so none can join behind this one.
+      await mutationQueueRef.current.tail;
       const outcome = await createProjectFromYouTubeLink(url, {
         fetchTitle,
         create: (values) => projectsApi.createProject(values),
@@ -127,8 +165,17 @@ export function WorkspaceScreen({
       // what this navigation is about to open, so a create landing there
       // would arrive somewhere with no door in it.
       navigate(markingsPath(outcome.project.id));
-    } catch {
-      onLinkError('Something went wrong creating the project. Please try again.');
+    } catch (error) {
+      if (isDirectReasonError(error)) {
+        onLinkError(error.message);
+      } else if (error instanceof ProjectsError && error.timedOut) {
+        onLinkError(
+          'Creating the project timed out. It may still have been created — check My Projects before trying again.',
+        );
+        await refreshProjects();
+      } else {
+        onLinkError('Something went wrong creating the project. Please try again.');
+      }
     } finally {
       workingRef.current = false;
       onCreatingFromLink(false);
@@ -136,110 +183,159 @@ export function WorkspaceScreen({
   }
 
   /**
-   * The shared list-mutation pipeline — the working lock, the stale-row check,
-   * and the refresh that follows every write. Each action runs its own status
-   * transitions (saving → saved/error) inside `run`; the shell's bookkeeping is
-   * identical for rename, delete, and the visibility toggle.
+   * Queues a list mutation (rename, visibility, naming, delete) so actions
+   * run strictly one at a time in the order the owner made them (T128).
+   * Each queued action checks the latest list when its turn arrives and is
+   * skipped if its project is already gone. Status reads "Saving…" until the
+   * entire queue drains.
    */
-  async function runProjectMutation(
+  function enqueueProjectMutation(
     id: string,
-    run: (project: ProjectSummary) => Promise<void>,
-  ): Promise<void> {
-    if (workingRef.current) return;
-    workingRef.current = true;
-    try {
-      const current = projects?.find((project) => project.id === id);
-      if (current === undefined) {
-        // A stale row (another tab deleted it) — quietly re-sync the list.
-        await refreshProjects();
-        return;
-      }
-      await run(current);
-      await refreshProjects();
-    } finally {
-      workingRef.current = false;
+    run: (project: ProjectSummary) => Promise<MutationOutcome>,
+  ): void {
+    const queue = mutationQueueRef.current;
+    onNotice(null);
+    onDismissSaveFailure?.();
+    queue.pending += 1;
+    if (queue.pending === 1) {
+      queue.sawReview = false;
+      queue.sawError = false;
+      queue.lastOutcome = null;
     }
+    onStatus('saving');
+
+    queue.tail = queue.tail.then(async () => {
+      try {
+        const current = projectsRef.current?.find((project) => project.id === id);
+        if (current === undefined) {
+          // Gone by the time this queued action ran (e.g. deleted earlier in
+          // the queue or in another tab) — skip it without error.
+          return;
+        }
+        const outcome = await run(current);
+        if (outcome === 'skipped') return;
+        if (outcome === 'saved-review') queue.sawReview = true;
+        if (outcome === 'error') queue.sawError = true;
+        queue.lastOutcome = outcome;
+        await refreshProjects();
+      } catch (error) {
+        queue.lastOutcome = 'notice';
+        onNotice(
+          error instanceof ProjectsError
+            ? error.message
+            : 'Something went wrong saving that change. Try again.',
+        );
+      } finally {
+        queue.pending -= 1;
+        if (queue.pending === 0) {
+          if (queue.sawError) {
+            onStatus('error');
+          } else if (queue.sawReview) {
+            onStatus('saved-review');
+          } else if (queue.lastOutcome === 'notice' || queue.lastOutcome === null) {
+            // A notice says it, or every action was skipped and nothing was saved.
+            onStatus('idle');
+          } else {
+            onStatus('saved');
+          }
+          queue.sawReview = false;
+          queue.sawError = false;
+          queue.lastOutcome = null;
+        }
+      }
+    });
   }
 
-  async function renameProject(id: string, name: string): Promise<void> {
-    await runProjectMutation(id, async (current) => {
+  function renameProject(id: string, name: string): void {
+    enqueueProjectMutation(id, async (current) => {
       const validation = validateProjectName(name, current.name);
-      if (!validation.ok) return;
-      onStatus('saving');
+      if (!validation.ok) return 'skipped';
       try {
         // The returned row is the server's truth: renaming a published public
         // project sends it back to review (T52), and the save line says so.
         const saved = await projectsApi.saveProject(id, { name: validation.name });
-        onStatus(returnsToReview(current, saved) ? 'saved-review' : 'saved');
-      } catch {
-        onStatus('error');
+        return returnsToReview(current, saved) ? 'saved-review' : 'saved';
+      } catch (error) {
+        if (isDirectReasonError(error)) {
+          onNotice(error.message);
+          return 'notice';
+        }
+        return 'error';
       }
     });
   }
 
-  async function deleteProject(id: string): Promise<void> {
-    await runProjectMutation(id, async () => {
-      onStatus('saving');
+  function deleteProject(id: string): void {
+    enqueueProjectMutation(id, async () => {
       try {
         await projectsApi.deleteProject(id);
-        onStatus('saved');
+        return 'saved';
       } catch (error) {
         if (error instanceof ProjectsError && error.code === 'not-found') {
           // Already gone (e.g. deleted in another tab) — the owner's intent is
           // met, so show no failure and let the trailing refresh remove the card.
-          onStatus('saved');
-          return;
+          return 'saved';
+        }
+        if (isDirectReasonError(error)) {
+          onNotice(error.message);
+          return 'notice';
         }
         // A delete is not a save — report it as its own thing rather than
         // through the save vocabulary.
-        onStatus('idle');
-        onNotice('Something went wrong deleting the project. Try again.');
+        onNotice(
+          error instanceof ProjectsError && error.timedOut
+            ? error.message
+            : 'Something went wrong deleting the project. Try again.',
+        );
+        return 'notice';
       }
     });
   }
 
-  async function toggleVisibility(id: string): Promise<void> {
-    await runProjectMutation(id, async (current) => {
-      onStatus('saving');
+  function setVisibility(id: string, visibility: ProjectVisibility): void {
+    enqueueProjectMutation(id, async () => {
       try {
-        await projectsApi.setVisibility(
-          id,
-          current.visibility === 'public' ? 'private' : 'public',
-        );
-        onStatus('saved');
-      } catch {
-        onStatus('error');
+        await projectsApi.setVisibility(id, visibility);
+        return 'saved';
+      } catch (error) {
+        if (isDirectReasonError(error)) {
+          onNotice(error.message);
+          return 'notice';
+        }
+        return 'error';
       }
     });
   }
 
   /**
    * Sets how a project names its marks (T72) — the same pipeline as the
-   * visibility flip beside it, and for the same reason: both are writes to a
+   * visibility change beside it, and for the same reason: both are writes to a
    * published project's row, and either can send it back to review. The
    * refreshed list is where that shows, on the row's own badge.
    */
-  async function setNaming(id: string, naming: Naming): Promise<void> {
-    await runProjectMutation(id, async () => {
-      onStatus('saving');
+  function setNaming(id: string, naming: Naming): void {
+    enqueueProjectMutation(id, async () => {
       try {
         await projectsApi.setNaming(id, naming);
-        onStatus('saved');
-      } catch {
-        onStatus('error');
+        return 'saved';
+      } catch (error) {
+        if (isDirectReasonError(error)) {
+          onNotice(error.message);
+          return 'notice';
+        }
+        return 'error';
       }
     });
   }
 
-  // Every workspace pipeline holds the working lock while it runs; each
-  // control must be disabled across all of them, or an action made mid-flight
-  // is silently dropped by the lock guard. An open is instant navigation now
-  // (T45) — it holds no lock — so the only busy state left is a link create.
+  // While a link create runs, the cards stay inert. List mutations (rename,
+  // visibility, naming, delete) queue in order rather than dropping clicks.
   return (
     <ProjectsScreen
       projects={projects}
       status={status}
       notice={notice}
+      saveAlert={saveAlert}
       query={query}
       busy={creatingFromLink}
       // The "Projects" heading's own row (T114) — the create trigger sits
@@ -261,10 +357,10 @@ export function WorkspaceScreen({
       // path as its link, so the row and the panel open one page by two
       // ways in.
       onOpenMarkings={(id) => navigate(markingsPath(id))}
-      onRename={(id, name) => void renameProject(id, name)}
-      onDelete={(id) => void deleteProject(id)}
-      onToggleVisibility={(id) => void toggleVisibility(id)}
-      onSetNaming={(id, naming) => void setNaming(id, naming)}
+      onRename={renameProject}
+      onDelete={deleteProject}
+      onSetVisibility={setVisibility}
+      onSetNaming={setNaming}
     />
   );
 }

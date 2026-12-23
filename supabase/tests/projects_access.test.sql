@@ -10,7 +10,7 @@
 
 begin;
 
-select plan(75);
+select plan(177);
 
 -- ---------------------------------------------------------------------------
 -- Fixtures (created as postgres, bypassing RLS and write triggers)
@@ -68,7 +68,13 @@ values
 
   -- Dedicated row for moderation transitions (area 7)
   ('20000000-0000-4000-8000-000000000061', '10000000-0000-4000-8000-000000000002', 'Moderate target',   'Recording Q', 'vid00000061', 210, '[]'::jsonb, '[]'::jsonb, 'public',  'pending',   now() - interval '1 hour'),
-  ('20000000-0000-4000-8000-000000000062', '10000000-0000-4000-8000-000000000002', 'Moderate private',  'Recording Q', 'vid00000062', 210, '[]'::jsonb, '[]'::jsonb, 'private', 'pending',   now() - interval '1 hour');
+  ('20000000-0000-4000-8000-000000000062', '10000000-0000-4000-8000-000000000002', 'Moderate private',  'Recording Q', 'vid00000062', 210, '[]'::jsonb, '[]'::jsonb, 'private', 'pending',   now() - interval '1 hour'),
+
+  -- Dedicated rows for unpublish hold and versioned publish (area 10)
+  ('20000000-0000-4000-8000-000000000081', '10000000-0000-4000-8000-000000000001', 'Alice hold target',   'Recording H', 'vid00000081', 180, '[]'::jsonb, '[]'::jsonb, 'public', 'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000082', '10000000-0000-4000-8000-000000000003', 'Trusted hold target', 'Recording H', 'vid00000082', 180, '[]'::jsonb, '[]'::jsonb, 'public', 'published', now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000083', '10000000-0000-4000-8000-000000000001', 'Version target',      'Recording V', 'vid00000083', 180, '[]'::jsonb, '[]'::jsonb, 'public', 'pending',   '2026-12-01 12:00:00.123456+00'::timestamptz),
+  ('20000000-0000-4000-8000-000000000084', '10000000-0000-4000-8000-000000000003', 'Trusted rejected',    'Recording T', 'vid00000084', 180, '[]'::jsonb, '[]'::jsonb, 'public', 'rejected',  now() - interval '1 hour');
 
 -- ---------------------------------------------------------------------------
 -- 1. anon reads published public projects and nothing else; banned rows hidden
@@ -378,7 +384,7 @@ set local role authenticated;
 
 -- Duration-only correction
 select results_eq(
-  $$update public.projects set duration = 104.2
+  $$update public.projects set duration = 101.2
     where id = '20000000-0000-4000-8000-000000000001'
     returning publication_status$$,
   $$values ('published'::text)$$,
@@ -485,7 +491,7 @@ select results_eq(
   'private project made public enters review'
 );
 select results_eq(
-  $$update public.projects set duration = 201
+  $$update public.projects set duration = 101
     where id = '20000000-0000-4000-8000-000000000003'
     returning publication_status$$,
   $$values ('rejected'::text)$$,
@@ -600,7 +606,11 @@ select throws_ok(
 
 reset role;
 select is(
-  (public.moderate_project('20000000-0000-4000-8000-000000000061', 'publish')).publication_status,
+  (public.moderate_project(
+    '20000000-0000-4000-8000-000000000061',
+    'publish',
+    (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000061')
+  )).publication_status,
   'published',
   'moderate_project publishes a pending public project'
 );
@@ -615,14 +625,22 @@ select is(
   'moderate_project rejects a pending public project'
 );
 select is(
-  (public.moderate_project('20000000-0000-4000-8000-000000000061', 'publish')).publication_status,
+  (public.moderate_project(
+    '20000000-0000-4000-8000-000000000061',
+    'publish',
+    (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000061')
+  )).publication_status,
   'published',
   'moderate_project publishes a rejected public project'
 );
 
 -- Refused transitions (currently published)
 select throws_ok(
-  $$select public.moderate_project('20000000-0000-4000-8000-000000000061', 'publish')$$,
+  $$select public.moderate_project(
+    '20000000-0000-4000-8000-000000000061',
+    'publish',
+    (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000061')
+  )$$,
   'P0001',
   null,
   'moderate_project refuses publish on an already published project'
@@ -658,7 +676,11 @@ select throws_ok(
 
 -- Private projects never enter review
 select throws_ok(
-  $$select public.moderate_project('20000000-0000-4000-8000-000000000062', 'publish')$$,
+  $$select public.moderate_project(
+    '20000000-0000-4000-8000-000000000062',
+    'publish',
+    (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000062')
+  )$$,
   'P0001',
   null,
   'moderate_project refuses publish on a private project'
@@ -813,6 +835,939 @@ select is(
   (select count(*) from public.projects where owner_id = '10000000-0000-4000-8000-000000000002'),
   6::bigint,
   'delete_my_account leaves another User''s projects untouched'
+);
+
+-- ---------------------------------------------------------------------------
+-- 10. Unpublish hold and versioned publish (T142, #302)
+-- ---------------------------------------------------------------------------
+
+-- 10a. Old two-argument signature is gone; new signature preserves role access
+select is(
+  to_regprocedure('public.moderate_project(uuid, text)'),
+  null::regprocedure,
+  'two-argument moderate_project(uuid, text) no longer exists'
+);
+select ok(
+  to_regprocedure('public.moderate_project(uuid, text, timestamp with time zone)') is not null,
+  'three-argument moderate_project(uuid, text, timestamptz) exists'
+);
+select ok(
+  has_function_privilege('postgres', 'public.moderate_project(uuid, text, timestamptz)', 'EXECUTE'),
+  'postgres can execute three-argument moderate_project'
+);
+select ok(
+  not has_function_privilege('anon', 'public.moderate_project(uuid, text, timestamptz)', 'EXECUTE'),
+  'anon lacks EXECUTE on three-argument moderate_project'
+);
+select ok(
+  not has_function_privilege('authenticated', 'public.moderate_project(uuid, text, timestamptz)', 'EXECUTE'),
+  'authenticated lacks EXECUTE on three-argument moderate_project'
+);
+
+select set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+set local role anon;
+
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000083', 'publish', '2026-12-01 12:00:00.123456+00'::timestamptz)$$,
+  '42501',
+  null,
+  'anon cannot execute three-argument moderate_project'
+);
+select throws_ok(
+  $$update public.projects set moderation_hold = false
+    where id = '20000000-0000-4000-8000-000000000081'$$,
+  '42501',
+  null,
+  'anon cannot update moderation_hold'
+);
+
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select throws_ok(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000083', 'publish', '2026-12-01 12:00:00.123456+00'::timestamptz)$$,
+  '42501',
+  null,
+  'authenticated cannot execute three-argument moderate_project'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility, moderation_hold)
+    values ('Hold spoof', 'Rec', 'vid99999920', 10, '[]'::jsonb, '[]'::jsonb, 'public', false)$$,
+  '42501',
+  null,
+  'authenticated cannot set moderation_hold on insert'
+);
+select throws_ok(
+  $$update public.projects set moderation_hold = false
+    where id = '20000000-0000-4000-8000-000000000081'$$,
+  '42501',
+  null,
+  'authenticated cannot update moderation_hold'
+);
+
+-- 10b. Unpublish places a hold that resists every owner write (trusted and untrusted)
+reset role;
+select results_eq(
+  $$select publication_status, moderation_hold
+    from public.moderate_project('20000000-0000-4000-8000-000000000082', 'unpublish')$$,
+  $$values ('pending'::text, true)$$,
+  'unpublish sets pending and places moderation_hold on trusted owner''s project'
+);
+select results_eq(
+  $$select publication_status, moderation_hold
+    from public.moderate_project('20000000-0000-4000-8000-000000000081', 'unpublish')$$,
+  $$values ('pending'::text, true)$$,
+  'unpublish sets pending and places moderation_hold on untrusted owner''s project'
+);
+
+-- Trusted owner (still has >= 3 other published public projects)
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000003', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select results_eq(
+  $$update public.projects set name = 'Trusted hold rename'
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning name, publication_status$$,
+  $$values ('Trusted hold rename'::text, 'pending'::text)$$,
+  'trusted owner editing name on held project saves and stays pending'
+);
+select results_eq(
+  $$update public.projects set markers = '[{"id":"m1","time":5,"aliases":[],"createdAt":1}]'::jsonb
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'trusted owner editing markers on held project stays pending'
+);
+select results_eq(
+  $$update public.projects set movements = '[{"id":"mv1","name":"I","start":0}]'::jsonb
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'trusted owner editing movements on held project stays pending'
+);
+select results_eq(
+  $$update public.projects set naming = 'numbers'
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'trusted owner changing naming on held project stays pending'
+);
+select results_eq(
+  $$update public.projects set duration = 185
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'trusted owner updating duration on held project stays pending'
+);
+select results_eq(
+  $$update public.projects set visibility = 'private'
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning visibility, moderation_hold$$,
+  $$values ('private'::text, true)$$,
+  'making a held trusted project private keeps the hold'
+);
+select results_eq(
+  $$update public.projects set visibility = 'public'
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'making a held trusted project public again stays pending'
+);
+update public.projects set visibility = 'private'
+  where id = '20000000-0000-4000-8000-000000000082';
+select results_eq(
+  $$update public.projects
+    set visibility = 'public',
+        name = 'Trusted hold combo',
+        markers = '[{"id":"m2","time":9,"aliases":[],"createdAt":2}]'::jsonb,
+        movements = '[{"id":"mv2","name":"II","start":0}]'::jsonb,
+        naming = 'measures',
+        duration = 190
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'trusted owner combining private-to-public with content edits on held project stays pending'
+);
+
+-- unpublish -> reject -> edit does not publish for trusted owner
+reset role;
+select results_eq(
+  $$select publication_status, moderation_hold
+    from public.moderate_project('20000000-0000-4000-8000-000000000082', 'reject')$$,
+  $$values ('rejected'::text, true)$$,
+  'reject leaves moderation_hold set on trusted owner''s project'
+);
+
+set local role authenticated;
+select results_eq(
+  $$update public.projects set name = 'Trusted held rejected edit'
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'trusted owner editing a held rejected project leaves it pending'
+);
+
+-- Re-reject, flip private then public as trusted owner: still pending
+reset role;
+select public.moderate_project('20000000-0000-4000-8000-000000000082', 'reject');
+set local role authenticated;
+update public.projects set visibility = 'private'
+  where id = '20000000-0000-4000-8000-000000000082';
+select results_eq(
+  $$update public.projects set visibility = 'public'
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'trusted owner flipping held rejected project private then public leaves it pending'
+);
+
+-- Publishing a non-held rejected project edit by trusted owner still auto-publishes
+select results_eq(
+  $$update public.projects set name = 'Trusted unheld rejected edit'
+    where id = '20000000-0000-4000-8000-000000000084'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'trusted owner editing an unheld rejected project still publishes immediately'
+);
+
+-- Re-publish clears the hold and restores normal trusted-owner behavior
+reset role;
+select results_eq(
+  $$select publication_status, moderation_hold
+    from public.moderate_project(
+      '20000000-0000-4000-8000-000000000082',
+      'publish',
+      (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000082')
+    )$$,
+  $$values ('published'::text, false)$$,
+  'publish clears moderation_hold on trusted owner''s project'
+);
+
+set local role authenticated;
+select results_eq(
+  $$update public.projects set name = 'Trusted post-republish edit'
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'trusted owner editing after re-publish stays published'
+);
+update public.projects set visibility = 'private'
+  where id = '20000000-0000-4000-8000-000000000082';
+select results_eq(
+  $$update public.projects set visibility = 'public'
+    where id = '20000000-0000-4000-8000-000000000082'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'trusted owner flipping private then public after re-publish publishes again'
+);
+
+-- Untrusted owner (Alice) on held project
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select results_eq(
+  $$update public.projects
+    set name = 'Alice hold edit',
+        markers = '[{"id":"a1","time":3,"aliases":[],"createdAt":1}]'::jsonb,
+        movements = '[{"id":"amv1","name":"I","start":0}]'::jsonb,
+        naming = 'numbers',
+        duration = 182
+    where id = '20000000-0000-4000-8000-000000000081'
+    returning name, publication_status$$,
+  $$values ('Alice hold edit'::text, 'pending'::text)$$,
+  'untrusted owner editing held project saves and stays pending'
+);
+select results_eq(
+  $$update public.projects set visibility = 'private'
+    where id = '20000000-0000-4000-8000-000000000081'
+    returning visibility, moderation_hold$$,
+  $$values ('private'::text, true)$$,
+  'making a held untrusted project private keeps the hold'
+);
+select results_eq(
+  $$update public.projects
+    set visibility = 'public',
+        name = 'Alice hold combo',
+        markers = '[{"id":"a2","time":7,"aliases":[],"createdAt":2}]'::jsonb
+    where id = '20000000-0000-4000-8000-000000000081'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'untrusted owner combining private-to-public with content edits on held project stays pending'
+);
+
+reset role;
+select results_eq(
+  $$select publication_status, moderation_hold
+    from public.moderate_project('20000000-0000-4000-8000-000000000081', 'reject')$$,
+  $$values ('rejected'::text, true)$$,
+  'reject leaves moderation_hold set on untrusted owner''s project'
+);
+
+set local role authenticated;
+select results_eq(
+  $$update public.projects set name = 'Alice held rejected edit'
+    where id = '20000000-0000-4000-8000-000000000081'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'untrusted owner editing a held rejected project leaves it pending'
+);
+
+reset role;
+select results_eq(
+  $$select publication_status, moderation_hold
+    from public.moderate_project(
+      '20000000-0000-4000-8000-000000000081',
+      'publish',
+      (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000081')
+    )$$,
+  $$values ('published'::text, false)$$,
+  'publish clears moderation_hold on untrusted owner''s project'
+);
+
+set local role authenticated;
+select results_eq(
+  $$update public.projects set name = 'Alice post-republish edit'
+    where id = '20000000-0000-4000-8000-000000000081'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'untrusted owner editing after re-publish returns to pending'
+);
+
+-- 10c. Publish requires exact updated_at at microsecond precision
+reset role;
+select throws_matching(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000083', 'publish')$$,
+  'p_expected_updated_at',
+  'publish without a version is refused with a message explaining p_expected_updated_at'
+);
+select throws_matching(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000083', 'publish', null)$$,
+  'p_expected_updated_at',
+  'publish with a null version is refused with a message explaining p_expected_updated_at'
+);
+select throws_matching(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000083', 'publish', '2026-12-01 12:00:00.123000+00'::timestamptz)$$,
+  'changed since it was reviewed',
+  'publish refuses a millisecond-rounded updated_at'
+);
+select throws_matching(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000083', 'publish', '2026-12-01 12:00:00.123455+00'::timestamptz)$$,
+  'changed since it was reviewed',
+  'publish refuses an updated_at off by one microsecond'
+);
+select results_eq(
+  $$select publication_status, updated_at from public.projects
+    where id = '20000000-0000-4000-8000-000000000083'$$,
+  $$values ('pending'::text, '2026-12-01 12:00:00.123456+00'::timestamptz)$$,
+  'refused publishes leave the row pending with its original updated_at'
+);
+
+-- Owner edit between review and publish invalidates the reviewed version
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+update public.projects set name = 'Unreviewed edit'
+  where id = '20000000-0000-4000-8000-000000000083';
+
+reset role;
+select throws_matching(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000083', 'publish', '2026-12-01 12:00:00.123456+00'::timestamptz)$$,
+  'changed since it was reviewed',
+  'publish refuses a stale version after an owner edit'
+);
+select results_eq(
+  $$select name, publication_status from public.projects
+    where id = '20000000-0000-4000-8000-000000000083'$$,
+  $$values ('Unreviewed edit'::text, 'pending'::text)$$,
+  'stale publish leaves the edited row pending and unchanged'
+);
+
+-- Reset stamp to test naming edit invalidates version too
+update public.projects set updated_at = '2026-12-01 12:00:01.654321+00'::timestamptz
+  where id = '20000000-0000-4000-8000-000000000083';
+set local role authenticated;
+update public.projects set naming = 'measures'
+  where id = '20000000-0000-4000-8000-000000000083';
+reset role;
+select throws_matching(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000083', 'publish', '2026-12-01 12:00:01.654321+00'::timestamptz)$$,
+  'changed since it was reviewed',
+  'publish refuses a stale version after a naming change'
+);
+
+-- Publishing with the current exact version succeeds
+select is(
+  (public.moderate_project(
+    '20000000-0000-4000-8000-000000000083',
+    'publish',
+    (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000083')
+  )).publication_status,
+  'published',
+  'publish succeeds with the current exact updated_at'
+);
+
+-- unpublish and reject work without a version argument
+select is(
+  (public.moderate_project('20000000-0000-4000-8000-000000000083', 'unpublish')).publication_status,
+  'pending',
+  'unpublish succeeds without a version argument'
+);
+select is(
+  (public.moderate_project('20000000-0000-4000-8000-000000000083', 'reject')).publication_status,
+  'rejected',
+  'reject succeeds without a version argument'
+);
+
+-- ---------------------------------------------------------------------------
+-- 11. Duration bounds and correction vs edit rules (T143)
+-- ---------------------------------------------------------------------------
+
+reset role;
+insert into public.projects (
+  id, owner_id, name, recording_title, video_id, duration,
+  markers, movements, visibility, publication_status, moderation_hold, updated_at
+)
+values
+  ('20000000-0000-4000-8000-000000000091', '10000000-0000-4000-8000-000000000001', 'Alice duration pub',   'Recording D1', 'vid00000091', 0,   '[]'::jsonb, '[]'::jsonb, 'public',  'published', false, now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000092', '10000000-0000-4000-8000-000000000001', 'Alice duration rej',   'Recording D2', 'vid00000092', 372, '[]'::jsonb, '[]'::jsonb, 'public',  'rejected',  false, now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000093', '10000000-0000-4000-8000-000000000001', 'Alice duration pend',  'Recording D3', 'vid00000093', 372, '[]'::jsonb, '[]'::jsonb, 'public',  'pending',   false, '2026-12-02 10:00:00.123456+00'::timestamptz),
+  ('20000000-0000-4000-8000-000000000094', '10000000-0000-4000-8000-000000000001', 'Alice duration priv',  'Recording D4', 'vid00000094', 372, '[]'::jsonb, '[]'::jsonb, 'private', 'pending',   false, now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000095', '10000000-0000-4000-8000-000000000003', 'Trusted dur held',     'Recording D5', 'vid00000095', 0,   '[]'::jsonb, '[]'::jsonb, 'public',  'pending',   true,  now() - interval '1 hour'),
+  ('20000000-0000-4000-8000-000000000096', '10000000-0000-4000-8000-000000000003', 'Trusted dur unheld',   'Recording D6', 'vid00000096', 372, '[]'::jsonb, '[]'::jsonb, 'public',  'published', false, now() - interval '1 hour');
+
+-- 11a. Helper execute grants and anon view recording
+select set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+set local role anon;
+
+select throws_ok(
+  $$select internal.is_duration_edit(372, 400)$$,
+  '42501',
+  null,
+  'anon cannot execute is_duration_edit'
+);
+select lives_ok(
+  $$select public.record_project_view('20000000-0000-4000-8000-000000000091')$$,
+  'anon can still record a view after adding is_duration_edit to the stamp trigger'
+);
+
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000001', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select is(
+  internal.is_duration_edit(372, 400),
+  true,
+  'authenticated can execute is_duration_edit'
+);
+
+-- 11b. Duration bounds on insert
+select lives_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('At max duration', 'Rec', 'vid99999931', 86400, '[]'::jsonb, '[]'::jsonb, 'private')$$,
+  'insert at exact 86400s upper bound succeeds'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Over max duration', 'Rec', 'vid99999932', 86400.01, '[]'::jsonb, '[]'::jsonb, 'private')$$,
+  '23514',
+  null,
+  'insert over 86400s upper bound is refused'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Huge duration', 'Rec', 'vid99999933', 1e300, '[]'::jsonb, '[]'::jsonb, 'private')$$,
+  '23514',
+  null,
+  'insert with 1e300 duration is refused'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('NaN duration', 'Rec', 'vid99999934', 'NaN'::float8, '[]'::jsonb, '[]'::jsonb, 'private')$$,
+  '23514',
+  null,
+  'insert with NaN duration is refused'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Inf duration', 'Rec', 'vid99999935', 'Infinity'::float8, '[]'::jsonb, '[]'::jsonb, 'private')$$,
+  '23514',
+  null,
+  'insert with Infinity duration is refused'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('NegInf duration', 'Rec', 'vid99999936', '-Infinity'::float8, '[]'::jsonb, '[]'::jsonb, 'private')$$,
+  '23514',
+  null,
+  'insert with -Infinity duration is refused'
+);
+select throws_ok(
+  $$insert into public.projects (name, recording_title, video_id, duration, markers, movements, visibility)
+    values ('Neg duration', 'Rec', 'vid99999937', -1, '[]'::jsonb, '[]'::jsonb, 'private')$$,
+  '23514',
+  null,
+  'insert with negative duration is refused'
+);
+
+-- 11c. Duration bounds on update
+select throws_ok(
+  $$update public.projects set duration = 1e300
+    where id = '20000000-0000-4000-8000-000000000091'$$,
+  '23514',
+  null,
+  'update 0 -> 1e300 is refused'
+);
+reset role;
+update public.projects set duration = 372 where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select throws_ok(
+  $$update public.projects set duration = 1e300
+    where id = '20000000-0000-4000-8000-000000000091'$$,
+  '23514',
+  null,
+  'update 372 -> 1e300 is refused'
+);
+select throws_ok(
+  $$update public.projects set duration = 86400.01
+    where id = '20000000-0000-4000-8000-000000000091'$$,
+  '23514',
+  null,
+  'update 372 -> 86400.01 is refused'
+);
+select throws_ok(
+  $$update public.projects set duration = 'NaN'::float8
+    where id = '20000000-0000-4000-8000-000000000091'$$,
+  '23514',
+  null,
+  'update 372 -> NaN is refused'
+);
+select throws_ok(
+  $$update public.projects set duration = 'Infinity'::float8
+    where id = '20000000-0000-4000-8000-000000000091'$$,
+  '23514',
+  null,
+  'update 372 -> Infinity is refused'
+);
+select throws_ok(
+  $$update public.projects set duration = '-Infinity'::float8
+    where id = '20000000-0000-4000-8000-000000000091'$$,
+  '23514',
+  null,
+  'update 372 -> -Infinity is refused'
+);
+select throws_ok(
+  $$update public.projects set duration = -1
+    where id = '20000000-0000-4000-8000-000000000091'$$,
+  '23514',
+  null,
+  'update 372 -> -1 is refused'
+);
+
+-- 11d. Untrusted owner of a published project: corrections vs edits
+-- 0 -> 372
+reset role;
+update public.projects set duration = 0, publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 372
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'untrusted owner: 0 -> 372 keeps a published project published'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now() - interval '1 hour',
+  'untrusted owner: 0 -> 372 leaves updated_at unchanged'
+);
+
+-- 0 -> 86400 (at upper bound)
+reset role;
+update public.projects set duration = 0, publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 86400
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'untrusted owner: 0 -> 86400 keeps a published project published'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now() - interval '1 hour',
+  'untrusted owner: 0 -> 86400 leaves updated_at unchanged'
+);
+
+-- 372 -> 372.7
+reset role;
+update public.projects set duration = 372, publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 372.7
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'untrusted owner: 372 -> 372.7 keeps a published project published'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now() - interval '1 hour',
+  'untrusted owner: 372 -> 372.7 leaves updated_at unchanged'
+);
+
+-- 372 -> 374 (exact +2s boundary)
+reset role;
+update public.projects set duration = 372, publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 374
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'untrusted owner: 372 -> 374 (+2s) keeps a published project published'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now() - interval '1 hour',
+  'untrusted owner: 372 -> 374 (+2s) leaves updated_at unchanged'
+);
+
+-- 372 -> 370 (exact -2s boundary)
+reset role;
+update public.projects set duration = 372, publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 370
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'untrusted owner: 372 -> 370 (-2s) keeps a published project published'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now() - interval '1 hour',
+  'untrusted owner: 372 -> 370 (-2s) leaves updated_at unchanged'
+);
+
+-- 372 -> 374.01 (just past +2s)
+reset role;
+update public.projects set duration = 372, publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 374.01
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'untrusted owner: 372 -> 374.01 returns a published project to pending'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now(),
+  'untrusted owner: 372 -> 374.01 advances updated_at'
+);
+
+-- 372 -> 369.99 (just past -2s)
+reset role;
+update public.projects set duration = 372, publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 369.99
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'untrusted owner: 372 -> 369.99 returns a published project to pending'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now(),
+  'untrusted owner: 372 -> 369.99 advances updated_at'
+);
+
+-- 372 -> 400
+reset role;
+update public.projects set duration = 372, publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 400
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'untrusted owner: 372 -> 400 returns a published project to pending'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now(),
+  'untrusted owner: 372 -> 400 advances updated_at'
+);
+
+-- 372 -> 0 (resetting to 0 must count as an edit, not a free pass)
+reset role;
+update public.projects set duration = 372, publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 0
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'untrusted owner: 372 -> 0 returns a published project to pending'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now(),
+  'untrusted owner: 372 -> 0 advances updated_at'
+);
+
+-- Combined correction + rename: edit rules apply
+reset role;
+update public.projects set duration = 0, name = 'Alice duration pub', publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 372, name = 'Alice renamed with 0->372'
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'untrusted owner: 0 -> 372 combined with rename returns to pending'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now(),
+  'untrusted owner: 0 -> 372 combined with rename advances updated_at'
+);
+
+reset role;
+update public.projects set duration = 372, name = 'Alice duration pub', publication_status = 'published'
+where id = '20000000-0000-4000-8000-000000000091';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000091';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 372.7, name = 'Alice renamed with small corr'
+    where id = '20000000-0000-4000-8000-000000000091'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'untrusted owner: 372 -> 372.7 combined with rename returns to pending'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000091'),
+  now(),
+  'untrusted owner: 372 -> 372.7 combined with rename advances updated_at'
+);
+
+-- 11e. Untrusted owner of a rejected project
+select results_eq(
+  $$update public.projects set duration = 372.7
+    where id = '20000000-0000-4000-8000-000000000092'
+    returning publication_status$$,
+  $$values ('rejected'::text)$$,
+  'rejected project: small duration correction does not resubmit'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000092'),
+  now() - interval '1 hour',
+  'rejected project: small duration correction leaves updated_at unchanged'
+);
+select results_eq(
+  $$update public.projects set duration = 400
+    where id = '20000000-0000-4000-8000-000000000092'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'rejected project: large duration edit resubmits to pending'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000092'),
+  now(),
+  'rejected project: large duration edit advances updated_at'
+);
+reset role;
+update public.projects set duration = 372, publication_status = 'rejected'
+where id = '20000000-0000-4000-8000-000000000092';
+update public.projects set updated_at = now() - interval '1 hour'
+where id = '20000000-0000-4000-8000-000000000092';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 0
+    where id = '20000000-0000-4000-8000-000000000092'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'rejected project: resetting duration 372 -> 0 resubmits to pending'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000092'),
+  now(),
+  'rejected project: resetting duration 372 -> 0 advances updated_at'
+);
+
+-- 11f. Large duration edit invalidates a maintainer's reviewed version
+update public.projects set duration = 400
+  where id = '20000000-0000-4000-8000-000000000093';
+reset role;
+select throws_matching(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000093', 'publish', '2026-12-02 10:00:00.123456+00'::timestamptz)$$,
+  'changed since it was reviewed',
+  'publish refuses a stale version after a large duration edit'
+);
+
+update public.projects set duration = 372
+where id = '20000000-0000-4000-8000-000000000093';
+update public.projects set updated_at = '2026-12-02 10:00:01.123456+00'::timestamptz
+where id = '20000000-0000-4000-8000-000000000093';
+set local role authenticated;
+update public.projects set duration = 0
+  where id = '20000000-0000-4000-8000-000000000093';
+reset role;
+select throws_matching(
+  $$select public.moderate_project('20000000-0000-4000-8000-000000000093', 'publish', '2026-12-02 10:00:01.123456+00'::timestamptz)$$,
+  'changed since it was reviewed',
+  'publish refuses a stale version after resetting duration to 0'
+);
+
+-- 11g. Private projects: stamp still follows correction vs edit
+set local role authenticated;
+update public.projects set duration = 372.7
+  where id = '20000000-0000-4000-8000-000000000094';
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000094'),
+  now() - interval '1 hour',
+  'private project: small duration correction leaves updated_at unchanged'
+);
+update public.projects set duration = 400
+  where id = '20000000-0000-4000-8000-000000000094';
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000094'),
+  now(),
+  'private project: large duration edit advances updated_at'
+);
+
+-- 11h. Held project never becomes published through any duration write (trusted owner)
+reset role;
+select set_config(
+  'request.jwt.claims',
+  json_build_object('sub', '10000000-0000-4000-8000-000000000003', 'role', 'authenticated', 'aud', 'authenticated')::text,
+  true
+);
+set local role authenticated;
+
+select results_eq(
+  $$update public.projects set duration = 372
+    where id = '20000000-0000-4000-8000-000000000095'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'held pending project (trusted owner): 0 -> 372 stays pending'
+);
+select results_eq(
+  $$update public.projects set duration = 372.7
+    where id = '20000000-0000-4000-8000-000000000095'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'held pending project (trusted owner): 372 -> 372.7 stays pending'
+);
+select results_eq(
+  $$update public.projects set duration = 400
+    where id = '20000000-0000-4000-8000-000000000095'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'held pending project (trusted owner): 372 -> 400 stays pending'
+);
+
+reset role;
+update public.projects set duration = 0, publication_status = 'published', moderation_hold = true
+where id = '20000000-0000-4000-8000-000000000095';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 372
+    where id = '20000000-0000-4000-8000-000000000095'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'held published project (trusted owner): 0 -> 372 returns to pending'
+);
+
+reset role;
+update public.projects set duration = 372, publication_status = 'published', moderation_hold = true
+where id = '20000000-0000-4000-8000-000000000095';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 372.7
+    where id = '20000000-0000-4000-8000-000000000095'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'held published project (trusted owner): 372 -> 372.7 returns to pending'
+);
+
+reset role;
+update public.projects set duration = 372, publication_status = 'rejected', moderation_hold = true
+where id = '20000000-0000-4000-8000-000000000095';
+set local role authenticated;
+select results_eq(
+  $$update public.projects set duration = 400
+    where id = '20000000-0000-4000-8000-000000000095'
+    returning publication_status$$,
+  $$values ('pending'::text)$$,
+  'held rejected project (trusted owner): 372 -> 400 moves to pending, not published'
+);
+
+-- Unheld trusted owner: large duration edit stays published and advances updated_at
+select results_eq(
+  $$update public.projects set duration = 400
+    where id = '20000000-0000-4000-8000-000000000096'
+    returning publication_status$$,
+  $$values ('published'::text)$$,
+  'unheld trusted owner: 372 -> 400 stays published'
+);
+select is(
+  (select updated_at from public.projects where id = '20000000-0000-4000-8000-000000000096'),
+  now(),
+  'unheld trusted owner: 372 -> 400 advances updated_at'
 );
 
 select * from finish();

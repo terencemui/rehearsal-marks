@@ -1,7 +1,10 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAudioController } from './controller';
 import type { AudioController } from './controller';
 import { YouTubePlaybackError } from './errors';
+
+const youtubeCss = readFileSync('src/audio/youtube.css', 'utf8');
 
 /**
  * The YouTube backend's tests drive a faked `window.YT` global — the IFrame
@@ -24,7 +27,7 @@ const CUED = 5;
 
 interface FakePlayerOptions {
   videoId?: string;
-  playerVars?: { origin?: string };
+  playerVars?: { origin?: string; disablekb?: 0 | 1 };
   events: {
     onReady?: () => void;
     /** Either the bare value classic builds pass or the modern `{data}` wrap. */
@@ -48,6 +51,8 @@ class FakeYouTubePlayer {
    * regression to the cue-after pattern cannot pass silently.
    */
   readonly videoId: string | undefined;
+  /** The playerVars passed at construction (origin, disablekb). */
+  readonly playerVars: FakePlayerOptions['playerVars'];
   currentTime = 0;
   duration = 0;
   playerState = -1;
@@ -63,6 +68,7 @@ class FakeYouTubePlayer {
   constructor(host: HTMLElement, options: FakePlayerOptions) {
     this.options = options;
     this.videoId = options.videoId;
+    this.playerVars = options.playerVars;
     this.iframe = document.createElement('iframe');
     host.appendChild(this.iframe);
     players.push(this);
@@ -117,15 +123,20 @@ const players: FakeYouTubePlayer[] = [];
 /** Controllers created by the load helper — destroyed after each test so a
  * running poll interval never outlives its test. */
 const created: AudioController[] = [];
+/** Mounted containers added to document.body by focus tests — removed after each test. */
+const mounted: HTMLElement[] = [];
 
 beforeEach(() => {
   players.length = 0;
   created.length = 0;
+  mounted.length = 0;
   vi.stubGlobal('YT', { Player: FakeYouTubePlayer });
 });
 
 afterEach(() => {
   for (const controller of created) controller.destroy();
+  for (const el of mounted) el.remove();
+  mounted.length = 0;
   document
     .querySelectorAll('script[src="https://www.youtube.com/iframe_api"], script[src*="www-widgetapi"]')
     .forEach((tag) => tag.remove());
@@ -1387,6 +1398,311 @@ describe('AudioController YouTube playback', () => {
       await vi.advanceTimersByTimeAsync(40_000);
       expect(players).toHaveLength(1);
       expect(players[0].destroy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('embed keyboard and focus handoff (T118)', () => {
+    /** Mounts a container on document.body so jsdom allows focusing its iframe. */
+    function mountContainer(): HTMLDivElement {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      mounted.push(container);
+      return container;
+    }
+
+    /** Simulates a pointer moving over the embed and clicking into its iframe. */
+    function clickEmbed(iframe: HTMLIFrameElement): void {
+      iframe.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      iframe.focus();
+      window.dispatchEvent(new Event('blur'));
+    }
+
+    it('constructs the player with disablekb: 1 while keeping origin', async () => {
+      const container = document.createElement('div');
+      const { player } = await loadReady(container);
+
+      expect(player.playerVars).toEqual({
+        origin: window.location.origin,
+        disablekb: 1,
+      });
+    });
+
+    it('suppresses any focus ring on the programmatic focus-return wrapper', () => {
+      expect(youtubeCss).toMatch(/\.rm-youtube-frame:focus\s*\{[^}]*outline:\s*none;/);
+    });
+
+    it('returns focus on play/pause change after a pointer click without scrolling, and works on repeated clicks while hovered', async () => {
+      const container = mountContainer();
+      const { player } = await loadReady(container);
+      const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus');
+
+      clickEmbed(player.iframe);
+      // Before playback toggles (or pointer leaves), focus stays in the embed
+      // so pointer clicks on Settings or drags on the scrubber are uninterrupted.
+      expect(document.activeElement).toBe(player.iframe);
+
+      // Click started playback: focus returns to the page with preventScroll,
+      // even though the pointer has not left the embed.
+      player.dispatch('onStateChange', PLAYING);
+      expect(document.activeElement).not.toBe(player.iframe);
+      expect(focusSpy).toHaveBeenLastCalledWith({ preventScroll: true });
+      const returnedTo = document.activeElement as HTMLElement;
+      expect(returnedTo.tabIndex).toBe(-1);
+
+      // Clicking again without moving the pointer off the embed pauses and
+      // returns focus again.
+      player.iframe.focus();
+      window.dispatchEvent(new Event('blur'));
+      expect(document.activeElement).toBe(player.iframe);
+
+      player.dispatch('onStateChange', PAUSED);
+      expect(document.activeElement).not.toBe(player.iframe);
+      expect(focusSpy).toHaveBeenLastCalledWith({ preventScroll: true });
+
+      focusSpy.mockRestore();
+    });
+
+    it('waits through non-toggle buffering/same-state events (scrubbing) and returns focus when the pointer leaves the embed', async () => {
+      const container = mountContainer();
+      const { player } = await loadReady(container);
+
+      // Start playback first so PLAYING is the established transport state.
+      player.dispatch('onStateChange', PLAYING);
+
+      clickEmbed(player.iframe);
+      expect(document.activeElement).toBe(player.iframe);
+
+      // Scrubbing while playing emits BUFFERING then PLAYING — not a play/pause
+      // toggle, so focus stays put until the pointer leaves the embed.
+      player.dispatch('onStateChange', BUFFERING);
+      expect(document.activeElement).toBe(player.iframe);
+      player.dispatch('onStateChange', PLAYING);
+      expect(document.activeElement).toBe(player.iframe);
+
+      // Leaving the embed returns focus to the page.
+      player.iframe.dispatchEvent(
+        new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }),
+      );
+      expect(document.activeElement).not.toBe(player.iframe);
+    });
+
+    it('does not interrupt a pointer drag that crosses the embed edge until the button is released', async () => {
+      const container = mountContainer();
+      const { player } = await loadReady(container);
+
+      clickEmbed(player.iframe);
+      expect(document.activeElement).toBe(player.iframe);
+
+      // Cursor crosses outside the iframe while primary mouse button is still
+      // held down (e.g. dragging the bottom scrubber or volume slider).
+      player.iframe.dispatchEvent(
+        new MouseEvent('mouseout', { bubbles: true, buttons: 1, relatedTarget: document.body }),
+      );
+      expect(document.activeElement).toBe(player.iframe);
+
+      // Releasing the mouse button outside the embed returns focus to the page.
+      window.dispatchEvent(new MouseEvent('mouseup'));
+      expect(document.activeElement).not.toBe(player.iframe);
+    });
+
+    it('tracks pointer and returns focus when YT.Player replaces the host div with the iframe (real browser DOM)', async () => {
+      let replacedIframe: HTMLIFrameElement | null = null;
+      let fireReady: (() => void) | undefined;
+      let fireState: ((state: number) => void) | undefined;
+      vi.stubGlobal('YT', {
+        Player: class ReplacingPlayer {
+          constructor(host: HTMLElement, options: FakePlayerOptions) {
+            const iframe = document.createElement('iframe');
+            iframe.className = host.className;
+            host.replaceWith(iframe);
+            replacedIframe = iframe;
+            fireReady = () => options.events.onReady?.();
+            fireState = (state: number) => options.events.onStateChange?.({ data: state });
+          }
+          getCurrentTime = vi.fn(() => 0);
+          getDuration = vi.fn(() => 60);
+          getPlayerState = vi.fn(() => CUED);
+          playVideo = vi.fn();
+          pauseVideo = vi.fn();
+          seekTo = vi.fn();
+          setVolume = vi.fn();
+          destroy = vi.fn(() => {
+            replacedIframe?.remove();
+          });
+        },
+      });
+
+      const container = mountContainer();
+      const controller = createAudioController();
+      created.push(controller);
+      const pending = controller.load({
+        source: 'youtube',
+        url: CANONICAL_URL,
+        container,
+        duration: 60,
+      });
+      await flush();
+      fireReady?.();
+      await pending;
+
+      expect(replacedIframe).not.toBeNull();
+      clickEmbed(replacedIframe!);
+      expect(document.activeElement).toBe(replacedIframe);
+
+      fireState?.(PLAYING);
+      expect(document.activeElement).not.toBe(replacedIframe);
+    });
+
+    it('keeps focus in the iframe after Tab or Shift+Tab, even while hovered and across play/pause and pointer leave', async () => {
+      for (const shiftKey of [false, true]) {
+        const container = mountContainer();
+        const { player } = await loadReady(container);
+
+        // Pointer happens to be resting over the embed, then the user tabs in.
+        player.iframe.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey }));
+        player.iframe.focus();
+        window.dispatchEvent(new Event('blur'));
+
+        expect(document.activeElement).toBe(player.iframe);
+
+        // Activating Play inside the embed or moving the pointer off it must
+        // not steal keyboard focus away from the embed.
+        player.dispatch('onStateChange', PLAYING);
+        expect(document.activeElement).toBe(player.iframe);
+
+        player.iframe.dispatchEvent(
+          new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }),
+        );
+        expect(document.activeElement).toBe(player.iframe);
+      }
+    });
+
+    it('still returns focus on a pointer click after Tab landed on a different page control', async () => {
+      const container = mountContainer();
+      const button = document.createElement('button');
+      document.body.appendChild(button);
+      mounted.push(button);
+      const { player } = await loadReady(container);
+
+      // User tabs onto a normal page button, then immediately clicks the video.
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }));
+      button.focus();
+
+      clickEmbed(player.iframe);
+      player.dispatch('onStateChange', PLAYING);
+      expect(document.activeElement).not.toBe(player.iframe);
+    });
+
+    it('does not take focus back when evidence is unclear (no pointer over embed, no Tab)', async () => {
+      const container = mountContainer();
+      const { player } = await loadReady(container);
+
+      // Focus enters the iframe without pointer hover and without Tab.
+      player.iframe.focus();
+      window.dispatchEvent(new Event('blur'));
+      expect(document.activeElement).toBe(player.iframe);
+
+      player.dispatch('onStateChange', PLAYING);
+      expect(document.activeElement).toBe(player.iframe);
+
+      player.iframe.dispatchEvent(
+        new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }),
+      );
+      expect(document.activeElement).toBe(player.iframe);
+    });
+
+    it('does not steal focus when window blurs onto another app while the pointer hovers the embed', async () => {
+      const container = mountContainer();
+      const input = document.createElement('input');
+      document.body.appendChild(input);
+      mounted.push(input);
+      const { player } = await loadReady(container);
+
+      input.focus();
+      player.iframe.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      window.dispatchEvent(new Event('blur'));
+
+      player.dispatch('onStateChange', PLAYING);
+      expect(document.activeElement).toBe(input);
+
+      player.iframe.dispatchEvent(
+        new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }),
+      );
+      expect(document.activeElement).toBe(input);
+    });
+
+    it('cancels a pending focus return once focus moves back to another page control', async () => {
+      const container = mountContainer();
+      const input = document.createElement('input');
+      document.body.appendChild(input);
+      mounted.push(input);
+      const { player } = await loadReady(container);
+
+      // Pointer click arms a pending return (e.g. user clicked Settings).
+      clickEmbed(player.iframe);
+      expect(document.activeElement).toBe(player.iframe);
+
+      // User clicks an input on the page before moving off the embed.
+      input.focus();
+      window.dispatchEvent(new Event('focus'));
+
+      // Even if focus later returns to the iframe without a pointer click (e.g.
+      // via keyboard), the old pending return is gone and must not steal focus.
+      player.iframe.focus();
+      player.dispatch('onStateChange', PLAYING);
+      expect(document.activeElement).toBe(player.iframe);
+
+      player.iframe.dispatchEvent(
+        new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }),
+      );
+      expect(document.activeElement).toBe(player.iframe);
+    });
+
+    it('removes all window, document, and embed focus listeners when destroyed', async () => {
+      const windowAdd = vi.spyOn(window, 'addEventListener');
+      const documentAdd = vi.spyOn(document, 'addEventListener');
+
+      const container = mountContainer();
+      const { controller, player } = await loadReady(container);
+
+      const addedWindowSignals = windowAdd.mock.calls
+        .map(([, , options]) =>
+          typeof options === 'object' && options !== null ? options.signal : undefined,
+        )
+        .filter((s): s is AbortSignal => s !== undefined);
+      const addedDocSignals = documentAdd.mock.calls
+        .map(([, , options]) =>
+          typeof options === 'object' && options !== null ? options.signal : undefined,
+        )
+        .filter((s): s is AbortSignal => s !== undefined);
+
+      expect(addedWindowSignals.length).toBeGreaterThan(0);
+      expect(addedDocSignals.length).toBeGreaterThan(0);
+      for (const signal of [...addedWindowSignals, ...addedDocSignals]) {
+        expect(signal.aborted).toBe(false);
+      }
+
+      const embedFrame = container.querySelector('.rm-youtube-frame') as HTMLElement;
+      const frameFocusSpy = vi.spyOn(embedFrame, 'focus');
+
+      // Arm a pending focus return, then destroy the session.
+      clickEmbed(player.iframe);
+      controller.destroy();
+
+      for (const signal of [...addedWindowSignals, ...addedDocSignals]) {
+        expect(signal.aborted).toBe(true);
+      }
+
+      // Events after teardown do nothing.
+      embedFrame.dispatchEvent(
+        new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }),
+      );
+      window.dispatchEvent(new Event('blur'));
+      expect(frameFocusSpy).not.toHaveBeenCalled();
+
+      windowAdd.mockRestore();
+      documentAdd.mockRestore();
     });
   });
 });

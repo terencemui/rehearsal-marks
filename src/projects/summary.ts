@@ -29,15 +29,31 @@ export function countLabel(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
 
-export type ProjectNameValidation = { ok: true; name: string } | { ok: false };
+/** Maximum characters allowed for a project's editable name (mirrors the DB limit). */
+export const PROJECT_NAME_MAX_LENGTH = 200;
+
+/** Maximum characters allowed for a recording's canonical title (mirrors the DB limit). */
+export const RECORDING_TITLE_MAX_LENGTH = 500;
+
+export type ProjectNameValidation =
+  | { ok: true; name: string }
+  | { ok: false; message?: string };
 
 /**
- * The rename rule: the new name must be non-empty after trimming and
- * different from the current one. An empty or identical name means "keep the
- * current name" — the caller exits the edit without saving.
+ * The rename rule: the new name must be non-empty after trimming, different
+ * from the current one, and within the 200-character limit. An empty or
+ * identical name means "keep the current name" — the caller exits the edit
+ * without saving; an over-long name carries a message so the caller says why
+ * it was refused.
  */
 export function validateProjectName(raw: string, current: string): ProjectNameValidation {
   const trimmed = raw.trim();
   if (trimmed === '' || trimmed === current) return { ok: false };
+  if (trimmed.length > PROJECT_NAME_MAX_LENGTH) {
+    return {
+      ok: false,
+      message: `Project name must be at most ${PROJECT_NAME_MAX_LENGTH} characters.`,
+    };
+  }
   return { ok: true, name: trimmed };
 }

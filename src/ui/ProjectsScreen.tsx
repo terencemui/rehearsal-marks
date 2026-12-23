@@ -2,8 +2,13 @@ import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { filterProjects, NAMINGS } from '../projects';
 import type { Naming } from '../projects';
-import type { ProjectSummary, PublicationStatus } from '../projects/types';
-import { countLabel, formatUpdatedAt, validateProjectName } from '../projects/summary';
+import type { ProjectSummary, ProjectVisibility, PublicationStatus } from '../projects/types';
+import {
+  countLabel,
+  formatUpdatedAt,
+  PROJECT_NAME_MAX_LENGTH,
+  validateProjectName,
+} from '../projects/summary';
 import { formatRulerTime } from '../playback/ruler';
 import type { SaveStatus } from '../projects/autosave';
 import { STATUS_TEXT } from './status';
@@ -19,7 +24,7 @@ const PUBLIC_STATUS: Record<PublicationStatus, { text: string; title: string }> 
   },
   published: {
     text: 'Published',
-    title: 'Public — anyone who is given the project can read it',
+    title: 'Public — listed on the public gallery for anyone to read and play',
   },
   rejected: {
     text: 'Rejected',
@@ -80,6 +85,8 @@ export interface ProjectsScreenProps {
   busy?: boolean;
   /** A transient failure the user must see (e.g. a project that won't open). */
   notice?: string | null;
+  /** Durable alert for a Markings page write that failed after leaving (T125). */
+  saveAlert?: string | null;
   /**
    * The navbar's workspace-scoped search (T112) — a project's own name or its
    * recording's title, the same two fields the gallery matches. Filters the
@@ -104,8 +111,8 @@ export interface ProjectsScreenProps {
   /** Commits a validated, trimmed name; the caller persists and refreshes. */
   onRename: (id: string, name: string) => void;
   onDelete: (id: string) => void;
-  /** Flips a project's public/private visibility; the caller persists and refreshes. */
-  onToggleVisibility: (id: string) => void;
+  /** Sets a project's public/private visibility; the caller persists and refreshes. */
+  onSetVisibility: (id: string, visibility: ProjectVisibility) => void;
   /**
    * Sets how the project names its marks (T72); the caller persists and
    * refreshes. It is the project's own setting, not the viewer's, so it is
@@ -133,16 +140,20 @@ export function ProjectsScreen({
   status,
   busy = false,
   notice = null,
+  saveAlert = null,
   query = '',
   createControl,
   onOpen,
   onOpenMarkings,
   onRename,
   onDelete,
-  onToggleVisibility,
+  onSetVisibility,
   onSetNaming,
 }: ProjectsScreenProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [renameError, setRenameError] = useState<{ projectId: string; message: string } | null>(
+    null,
+  );
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   /** Which card's "More" disclosure is open — at most one at a time (T111). */
   const [moreOpenId, setMoreOpenId] = useState<string | null>(null);
@@ -152,11 +163,13 @@ export function ProjectsScreen({
    * survive their own input's removal without firing a second time.
    */
   const renameEditRef = useRef<{ committed: boolean; cancelled: boolean } | null>(null);
+  const trimmedQuery = query.trim();
   const matching = projects === null ? [] : filterProjects(projects, query);
 
   function beginRename(id: string): void {
     renameEditRef.current = { committed: false, cancelled: false };
     setConfirmingId(null);
+    setRenameError(null);
     setEditingId(id);
   }
 
@@ -170,6 +183,7 @@ export function ProjectsScreen({
   function toggleMore(id: string): void {
     setMoreOpenId((current) => (current === id ? null : id));
     setEditingId(null);
+    setRenameError(null);
     setConfirmingId(null);
   }
 
@@ -185,7 +199,12 @@ export function ProjectsScreen({
     if (edit.committed) return; // Enter's commit followed by blur-on-unmount
     edit.committed = true;
     const validation = validateProjectName(raw, project.name);
-    if (validation.ok) onRename(project.id, validation.name);
+    if (validation.ok) {
+      setRenameError(null);
+      onRename(project.id, validation.name);
+    } else if (validation.message !== undefined) {
+      setRenameError({ projectId: project.id, message: validation.message });
+    }
     setEditingId(null);
     renameEditRef.current = null;
   }
@@ -210,6 +229,11 @@ export function ProjectsScreen({
           {notice}
         </p>
       )}
+      {saveAlert !== null && (
+        <p role="alert" className="workspace-notice">
+          {saveAlert}
+        </p>
+      )}
       {projects === null ? null : projects.length === 0 ? (
         <p className="workspace-empty" role="status">
           No projects yet.
@@ -220,9 +244,9 @@ export function ProjectsScreen({
               "empty server" vs "query matches nothing" split: it only
               appears once a query is present, since the owner already has
               at least one project in this branch. */}
-          {query.trim() !== '' && (
+          {trimmedQuery !== '' && (
             <p className="workspace-search-status" role="status">
-              {countLabel(matching.length, 'project')} found.
+              {countLabel(matching.length, 'project')} found for “{trimmedQuery}”.
             </p>
           )}
           <ol className="gallery-grid">
@@ -313,7 +337,9 @@ export function ProjectsScreen({
                         <input
                           className="workspace-rename-input"
                           aria-label="Project name"
+                          maxLength={PROJECT_NAME_MAX_LENGTH}
                           defaultValue={project.name}
+                          disabled={busy}
                           autoFocus
                           onKeyDown={(event) => {
                             if (event.key === 'Enter')
@@ -332,17 +358,25 @@ export function ProjectsScreen({
                         <button
                           type="button"
                           className="workspace-action"
+                          disabled={busy}
                           onClick={() => beginRename(project.id)}
                         >
                           Rename
                         </button>
+                      )}
+                      {renameError !== null && renameError.projectId === project.id && (
+                        <p role="alert" className="workspace-rename-error">
+                          {renameError.message}
+                        </p>
                       )}
                       <button
                         type="button"
                         className="workspace-action"
                         disabled={busy}
                         title={view.toggleTitle}
-                        onClick={() => onToggleVisibility(project.id)}
+                        onClick={() =>
+                          onSetVisibility(project.id, view.isPublic ? 'private' : 'public')
+                        }
                       >
                         {view.toggleLabel}
                       </button>
@@ -371,6 +405,7 @@ export function ProjectsScreen({
                           <button
                             type="button"
                             className="workspace-action"
+                            disabled={busy}
                             onClick={() => setConfirmingId(null)}
                           >
                             Cancel
@@ -378,6 +413,7 @@ export function ProjectsScreen({
                           <button
                             type="button"
                             className="workspace-action workspace-confirm-delete"
+                            disabled={busy}
                             onClick={() => {
                               setConfirmingId(null);
                               onDelete(project.id);
@@ -390,8 +426,10 @@ export function ProjectsScreen({
                         <button
                           type="button"
                           className="workspace-action"
+                          disabled={busy}
                           onClick={() => {
                             setEditingId(null);
+                            setRenameError(null);
                             setConfirmingId(project.id);
                           }}
                         >

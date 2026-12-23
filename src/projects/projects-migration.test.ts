@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { BANNED_PREFIX } from './errors';
+import { BANNED_PREFIX, PROJECT_ROW_CHECK_CONSTRAINTS } from './errors';
 
 /** The repo-root-relative baseline migration, checked like a consumer would check it. */
 const migrationUrl = resolve(
@@ -31,6 +31,30 @@ const viewsMigrationUrl = resolve(
 const durationMigrationUrl = resolve(
   process.cwd(),
   'supabase/migrations/20261129000000_persist_measured_duration.sql',
+);
+
+/** The T141 row-limits migration — size limits, shape checks, and pre-check query. */
+const rowLimitsMigrationUrl = resolve(
+  process.cwd(),
+  'supabase/migrations/20261223000000_project_row_limits.sql',
+);
+
+/** The T142 moderation hold and versioned publish migration. */
+const moderationHoldMigrationUrl = resolve(
+  process.cwd(),
+  'supabase/migrations/20261224000000_moderation_hold_and_version.sql',
+);
+
+/** The T143 duration bounds and correction-vs-edit migration. */
+const durationCheckMigrationUrl = resolve(
+  process.cwd(),
+  'supabase/migrations/20261225000000_check_duration_correction.sql',
+);
+
+/** The T144 internal-schema and anon column-grant migration. */
+const internalSchemaMigrationUrl = resolve(
+  process.cwd(),
+  'supabase/migrations/20261226000000_internal_helpers_and_anon_columns.sql',
 );
 
 /**
@@ -239,6 +263,38 @@ describe('the project naming migration', () => {
   });
 });
 
+describe('the project row limits migration', () => {
+  const migration = readFileSync(rowLimitsMigrationUrl, 'utf8');
+
+  it('pins every constraint name the transport translates, added NOT VALID then validated', () => {
+    for (const name of Object.values(PROJECT_ROW_CHECK_CONSTRAINTS)) {
+      expect(migration).toMatch(new RegExp(`add constraint ${name}[\\s\\S]*?not valid`));
+      expect(migration).toMatch(new RegExp(`validate constraint ${name};`));
+    }
+  });
+
+  it('sets explicit execute grants by role on every new helper function', () => {
+    for (const fn of [
+      'public.project_js_trim(text)',
+      'public.valid_project_markers(jsonb)',
+      'public.valid_project_movements(jsonb)',
+    ]) {
+      const escaped = fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      expect(migration).toMatch(
+        new RegExp(`revoke execute on function ${escaped} from public, anon, authenticated;`),
+      );
+      expect(migration).toMatch(
+        new RegExp(`grant execute on function ${escaped} to authenticated, service_role;`),
+      );
+    }
+  });
+
+  it('is a migration, not a baseline — it never drops or renames', () => {
+    expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
+    expect(migration).not.toMatch(/\brename\s+to\b/i);
+  });
+});
+
 /**
  * The execute-grant migration (T82). On a hosted project Supabase's default
  * privileges grant EXECUTE on new public functions to anon and authenticated,
@@ -365,5 +421,198 @@ describe('the duration-persistence migration', () => {
   it('is a migration, not a baseline — it never drops or renames', () => {
     expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
     expect(migration).not.toMatch(/\brename\s+to\b/i);
+  });
+});
+
+describe('the project row limits migration', () => {
+  const migration = readFileSync(rowLimitsMigrationUrl, 'utf8');
+
+  it('pins every constraint name the transport translates, added NOT VALID then validated', () => {
+    for (const name of Object.values(PROJECT_ROW_CHECK_CONSTRAINTS)) {
+      expect(migration).toMatch(new RegExp(`add constraint ${name}[\\s\\S]*?not valid`));
+      expect(migration).toMatch(new RegExp(`validate constraint ${name};`));
+    }
+  });
+
+  it('sets explicit execute grants by role on every new helper function', () => {
+    for (const fn of [
+      'public.project_js_trim(text)',
+      'public.valid_project_markers(jsonb)',
+      'public.valid_project_movements(jsonb)',
+    ]) {
+      const escaped = fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      expect(migration).toMatch(
+        new RegExp(`revoke execute on function ${escaped} from public, anon, authenticated;`),
+      );
+      expect(migration).toMatch(
+        new RegExp(`grant execute on function ${escaped} to authenticated, service_role;`),
+      );
+    }
+  });
+
+  it('is a migration, not a baseline — it never drops or renames', () => {
+    expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
+    expect(migration).not.toMatch(/\brename\s+to\b/i);
+  });
+});
+
+describe('the moderation hold and version migration', () => {
+  const migration = readFileSync(moderationHoldMigrationUrl, 'utf8');
+
+  it('adds moderation_hold with default false and grants no client write access', () => {
+    expect(migration).toMatch(/add column moderation_hold boolean not null default false;/);
+    expect(migration).not.toMatch(/grant (insert|update|all)/i);
+  });
+
+  it('replaces the two-argument moderate_project and revokes client execute grants', () => {
+    expect(migration).toMatch(/drop function public\.moderate_project\(uuid, text\);/);
+    expect(migration).toMatch(
+      /create function public\.moderate_project\(\s+p_row_id uuid,\s+p_action text,\s+p_expected_updated_at timestamptz default null\s+\)/,
+    );
+    expect(migration).toMatch(
+      /revoke execute on function public\.moderate_project\(uuid, text, timestamptz\)\s+from public, anon, authenticated;/,
+    );
+  });
+
+  it('guards publish with updated_at in the same UPDATE and ties hold to unpublish/publish', () => {
+    expect(migration).toMatch(
+      /update public\.projects\s+set publication_status = 'published',\s+moderation_hold = false[\s\S]*?and updated_at = p_expected_updated_at/,
+    );
+    expect(migration).toMatch(
+      /when 'unpublish' then[\s\S]*?set publication_status = 'pending',\s+moderation_hold = true/,
+    );
+    expect(migration).toMatch(
+      /when 'reject' then[\s\S]*?set publication_status = 'rejected'\s+where/,
+    );
+  });
+
+  it('checks moderation_hold on every publishing branch of projects_review_edits', () => {
+    expect(migration).toMatch(/v_held := old\.moderation_hold or new\.moderation_hold;/);
+    expect(migration).toMatch(/when not v_held and public\.user_is_trusted\(new\.owner_id\) then 'published'/);
+  });
+});
+
+describe('the duration correction check migration', () => {
+  const migration = readFileSync(durationCheckMigrationUrl, 'utf8');
+
+  it('adds the 86400s upper bound NOT VALID and validates it last', () => {
+    expect(migration).toMatch(
+      /add constraint projects_duration_max_check\s+check \(duration <= 86400\) not valid;/,
+    );
+    expect(migration).toMatch(
+      /alter table public\.projects validate constraint projects_duration_max_check;\s*$/,
+    );
+  });
+
+  it('defines one shared helper with explicit execute grants by role', () => {
+    expect(migration).toMatch(
+      /create or replace function public\.is_duration_edit\(\s+p_old double precision,\s+p_new double precision\s+\)/,
+    );
+    expect(migration).toMatch(
+      /revoke execute on function public\.is_duration_edit\(double precision, double precision\)\s+from public, anon, authenticated;/,
+    );
+    expect(migration).toMatch(
+      /grant execute on function public\.is_duration_edit\(double precision, double precision\)\s+to authenticated, service_role;/,
+    );
+  });
+
+  it('uses the shared helper in both the review function and the stamp trigger', () => {
+    expect(migration).toMatch(
+      /content_changed :=[\s\S]*?or public\.is_duration_edit\(old\.duration, new\.duration\);/,
+    );
+    expect(migration).toMatch(
+      /create or replace trigger projects_set_updated_at[\s\S]*?or public\.is_duration_edit\(old\.duration, new\.duration\)\s+\)/,
+    );
+  });
+
+  it('preserves the moderation hold checks in projects_review_edits', () => {
+    expect(migration).toMatch(/v_held := old\.moderation_hold or new\.moderation_hold;/);
+    expect(migration).toMatch(/when not v_held and public\.user_is_trusted\(new\.owner_id\) then 'published'/);
+  });
+
+  it('is a migration, not a baseline — it never drops or renames', () => {
+    expect(migration).not.toMatch(/\bdrop\s+(table|function|policy|trigger|index|column)\b/i);
+    expect(migration).not.toMatch(/\brename\s+to\b/i);
+  });
+});
+
+describe('the internal helpers and anon columns migration', () => {
+  const migration = readFileSync(internalSchemaMigrationUrl, 'utf8');
+
+  it('notes that the T124 client must be live before applying the migration', () => {
+    expect(migration).toMatch(/#283 \(T124\) must be live before this\s+-- migration is applied/i);
+  });
+
+  it('creates the internal schema with explicit usage grants and no public privileges', () => {
+    expect(migration).toMatch(/create schema internal;/);
+    expect(migration).toMatch(
+      /revoke all on schema internal from public, anon, authenticated, service_role;/,
+    );
+    expect(migration).toMatch(
+      /grant usage on schema internal to anon, authenticated, service_role;/,
+    );
+  });
+
+  it('sets explicit execute grants by role for every moved helper', () => {
+    const expected: Array<[string, string]> = [
+      ['internal.user_banned(uuid)', 'anon, authenticated'],
+      ['internal.user_is_trusted(uuid)', 'authenticated'],
+      ['internal.project_js_trim(text)', 'authenticated, service_role'],
+      ['internal.valid_project_markers(jsonb)', 'authenticated, service_role'],
+      ['internal.valid_project_movements(jsonb)', 'authenticated, service_role'],
+      ['internal.is_duration_edit(double precision, double precision)', 'authenticated, service_role'],
+    ];
+    for (const [fn, roles] of expected) {
+      const escaped = fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      expect(migration).toMatch(
+        new RegExp(`revoke execute on function ${escaped}\\s+from public, anon, authenticated, service_role;`),
+      );
+      expect(migration).toMatch(
+        new RegExp(`grant execute on function ${escaped}\\s+to ${roles};`),
+      );
+    }
+  });
+
+  it('drops every moved public function without CASCADE', () => {
+    for (const fn of [
+      'public.user_banned(uuid)',
+      'public.user_is_trusted(uuid)',
+      'public.valid_project_markers(jsonb)',
+      'public.valid_project_movements(jsonb)',
+      'public.project_js_trim(text)',
+      'public.is_duration_edit(double precision, double precision)',
+    ]) {
+      const escaped = fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      expect(migration).toMatch(new RegExp(`drop function ${escaped};`));
+    }
+    expect(migration).not.toMatch(/drop\s+function[^;]*\bcascade\b/i);
+  });
+
+  it('narrows anon select on projects to the public read and policy columns only', () => {
+    expect(migration).toMatch(/revoke select on public\.projects from anon;/);
+    const grant = migration.match(/grant select \(([^)]*)\) on public\.projects to anon;/);
+    expect(grant).not.toBeNull();
+    const cols = grant![1].split(',').map((c) => c.trim()).filter(Boolean);
+    expect(cols).toEqual([
+      'id',
+      'name',
+      'recording_title',
+      'video_id',
+      'duration',
+      'created_at',
+      'view_count',
+      'markers',
+      'movements',
+      'naming',
+      'publication_status',
+      'visibility',
+    ]);
+    expect(cols).not.toContain('owner_id');
+    expect(cols).not.toContain('updated_at');
+    expect(cols).not.toContain('moderation_hold');
+  });
+
+  it('keeps the documented public functions intact', () => {
+    expect(migration).not.toMatch(/drop function public\.(record_project_view|delete_my_account|moderate_project)/);
   });
 });

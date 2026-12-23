@@ -1,6 +1,12 @@
 /* The YouTube backend's host elements — the video stays visible, per the
    API's terms; the shared ruler (styled by playback/ruler.css) sits below. */
 
+/* Programmatic focus returns here after a pointer click inside the embed so
+   the page's keyboard shortcuts keep working without showing a focus ring. */
+.rm-youtube-frame:focus {
+  outline: none;
+}
+
 .rm-youtube-player {
   margin-bottom: 8px;
 }

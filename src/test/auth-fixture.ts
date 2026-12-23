@@ -67,6 +67,13 @@ export function mockAuthBackend(options: MockAuthOptions = {}): MockAuthBackend 
       // The real flow redirects away and the session lands through the
       // session events on return; tests drive that with setUser.
     }),
+    signInWithGoogleInNewTab: vi.fn(async () => {
+      if (nextSignInFails) {
+        nextSignInFails = false;
+        throw new Error('google sign-in failed');
+      }
+      return 'opened' as const;
+    }),
     signOut: vi.fn(async () => {
       if (nextSignOutFails) {
         nextSignOutFails = false;
