@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Navigate, Route, Routes, useLocation } from 'react-router';
+import { Navigate, Route, Routes, ScrollRestoration, useLocation } from 'react-router';
 import { createAudioController } from './audio';
 import type { AudioController } from './audio';
 import { clearOAuthErrorReturn, createDefaultAuthController, readAuthEnv, SIGN_IN_FAILED } from './auth';
@@ -355,6 +355,7 @@ function WiredApp({
 
   return (
     <>
+      <ScrollRestoration />
       <main>
         <Navbar
           railClass={railClass}
