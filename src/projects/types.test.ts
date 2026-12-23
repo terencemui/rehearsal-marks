@@ -46,6 +46,7 @@ function expected(overrides: Partial<ServerProject> = {}): ServerProject {
     publicationStatus: 'published',
     createdAt: Date.parse('2026-08-28T12:00:00Z'),
     updatedAt: Date.parse('2026-08-28T12:00:00Z'),
+    version: '2026-08-28T12:00:00Z',
     ...overrides,
   };
 }
@@ -57,6 +58,13 @@ function expectInvalid(value: unknown): void {
 describe('parseProjectRow', () => {
   it('maps a full projects row to the app\'s camelCase project, timestamps as epoch ms', () => {
     expect(parseProjectRow(row())).toEqual(expected());
+  });
+
+  it('preserves the exact updated_at text (microseconds included) as version for conditional writes', () => {
+    const raw = '2026-08-28T12:00:00.123456+00:00';
+    const parsed = parseProjectRow(row({ updated_at: raw }));
+    expect(parsed.updatedAt).toBe(Date.parse(raw));
+    expect(parsed.version).toBe(raw);
   });
 
   it('parses markers and movements through the domain\'s own rules', () => {

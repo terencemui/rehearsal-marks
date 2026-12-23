@@ -20,9 +20,11 @@ export type {
   PublicProjectSummary,
 } from './api';
 export type {
+  ProjectRead,
   ProjectSummary,
   ProjectUpdate,
   ProjectValues,
+  SaveProjectOptions,
   ServerProject,
   ProjectVisibility,
   PublicationStatus,

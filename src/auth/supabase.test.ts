@@ -193,4 +193,90 @@ describe('createSupabaseAuth', () => {
       },
     });
   });
+
+  it('opens a new tab synchronously before awaiting signInWithOAuth when signing in without leaving', async () => {
+    window.history.replaceState(null, '', '/projects/p1/markings');
+    const order: string[] = [];
+    const popup = {
+      opener: window,
+      close: vi.fn(),
+      location: { replace: vi.fn(() => order.push('navigate')) },
+    };
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => {
+      order.push('open');
+      return popup as unknown as Window;
+    });
+    signInWithOAuth.mockImplementationOnce(async () => {
+      order.push('oauth');
+      return { data: { url: 'https://accounts.google.com/o/oauth2/auth' }, error: null } as never;
+    });
+
+    const auth = createSupabaseAuth(GOOD_AUTH_ENV);
+    const result = await auth.signInWithGoogleInNewTab();
+
+    expect(result).toBe('opened');
+    expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
+    expect(order).toEqual(['open', 'oauth', 'navigate']);
+    expect(signInWithOAuth).toHaveBeenCalledWith({
+      provider: 'google',
+      options: {
+        redirectTo: `${window.location.origin}/`,
+        skipBrowserRedirect: true,
+      },
+    });
+    expect(popup.opener).toBeNull();
+    expect(popup.location.replace).toHaveBeenCalledWith('https://accounts.google.com/o/oauth2/auth');
+    expect(popup.close).not.toHaveBeenCalled();
+    openSpy.mockRestore();
+  });
+
+  it('returns popup-blocked without calling signInWithOAuth when the browser blocks the tab', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    const auth = createSupabaseAuth(GOOD_AUTH_ENV);
+
+    const result = await auth.signInWithGoogleInNewTab();
+
+    expect(result).toBe('popup-blocked');
+    expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
+    expect(signInWithOAuth).not.toHaveBeenCalled();
+    openSpy.mockRestore();
+  });
+
+  it('closes the blank tab and rejects when signInWithOAuth fails in the new-tab flow', async () => {
+    const popup = {
+      opener: window,
+      close: vi.fn(),
+      location: { replace: vi.fn() },
+    };
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    signInWithOAuth.mockImplementationOnce(async () => ({
+      data: { url: null },
+      error: new Error('oauth failed'),
+    }) as never);
+
+    const auth = createSupabaseAuth(GOOD_AUTH_ENV);
+    await expect(auth.signInWithGoogleInNewTab()).rejects.toThrow('oauth failed');
+    expect(popup.close).toHaveBeenCalledOnce();
+    expect(popup.location.replace).not.toHaveBeenCalled();
+    openSpy.mockRestore();
+  });
+
+  it('closes the blank tab and rejects when signInWithOAuth returns no URL', async () => {
+    const popup = {
+      opener: window,
+      close: vi.fn(),
+      location: { replace: vi.fn() },
+    };
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    signInWithOAuth.mockImplementationOnce(async () => ({
+      data: { url: null },
+      error: null,
+    }) as never);
+
+    const auth = createSupabaseAuth(GOOD_AUTH_ENV);
+    await expect(auth.signInWithGoogleInNewTab()).rejects.toThrow(/no sign-in url/i);
+    expect(popup.close).toHaveBeenCalledOnce();
+    expect(popup.location.replace).not.toHaveBeenCalled();
+    openSpy.mockRestore();
+  });
 });

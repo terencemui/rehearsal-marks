@@ -2,10 +2,12 @@ import { useCallback, useEffect, useRef } from 'react';
 import './unsavedChangesDialog.css';
 
 export interface UnsavedChangesDialogProps {
-  /** Leaves, discarding everything not committed. */
+  /** Leaves or signs out, discarding everything not committed. */
   onDiscard: () => void;
   /** Stays on the page, with the work intact. */
   onStay: () => void;
+  /** What the owner is about to do — defaults to leaving the page (T127). */
+  intent?: 'leave' | 'sign-out';
 }
 
 /** Everything inside the dialog a Tab can land on, in DOM order. */
@@ -37,7 +39,7 @@ const FOCUSABLE = 'button, [href], input, select, textarea, [tabindex]:not([tabi
  * on one of the page's own controls would commit or edit the work while the
  * question about that work was still standing.
  */
-export function UnsavedChangesDialog({ onDiscard, onStay }: UnsavedChangesDialogProps) {
+export function UnsavedChangesDialog({ onDiscard, onStay, intent = 'leave' }: UnsavedChangesDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   /** What had the focus when the question was asked — where Stay returns it. */
   const askedFromRef = useRef(document.activeElement);
@@ -92,14 +94,16 @@ export function UnsavedChangesDialog({ onDiscard, onStay }: UnsavedChangesDialog
         className="unsaved-dialog"
       >
         <p id="unsaved-changes-question" className="unsaved-dialog-question">
-          You have unsaved changes to this project’s markings. Leaving now discards them.
+          {intent === 'sign-out'
+            ? 'You have unsaved changes to this project’s markings. Signing out now discards them.'
+            : 'You have unsaved changes to this project’s markings. Leaving now discards them.'}
         </p>
         <div className="unsaved-dialog-actions">
           <button type="button" className="unsaved-dialog-stay" autoFocus onClick={stay}>
             Stay
           </button>
           <button type="button" className="unsaved-dialog-discard" onClick={onDiscard}>
-            Discard changes
+            {intent === 'sign-out' ? 'Discard and sign out' : 'Discard changes'}
           </button>
         </div>
       </div>

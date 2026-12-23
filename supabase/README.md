@@ -19,6 +19,105 @@ authorization boundary.
   `--include-seed` to apply it, but **`db reset --linked` seeds by default** —
   pass `--no-seed`. Production's first published project is bootstrapped
   separately — see `docs/maintainer-projects.md`.
+- `tests/` — pgTAP tests run against the local database by `npm run test:db`
+  and in CI (see **Database tests** below).
+
+## Internal schema
+
+PostgREST exposes only the schemas listed in `[api] schemas` in `config.toml`
+(`public` and `graphql_public`). Database helpers that exist for RLS policies,
+triggers, or `CHECK` constraints — and that no client or maintainer query calls
+directly — live in the unexposed `internal` schema rather than `public`:
+
+- `internal.user_banned(uuid)`
+- `internal.user_is_trusted(uuid)`
+- `internal.project_js_trim(text)`
+- `internal.valid_project_markers(jsonb)`
+- `internal.valid_project_movements(jsonb)`
+- `internal.is_duration_edit(double precision, double precision)`
+
+Functions that the app or maintainer docs call directly stay in `public`
+(`record_project_view`, `delete_my_account`, `moderate_project`). Trigger
+functions (`returns trigger`) are not exposed by PostgREST and stay in `public`
+beside their triggers.
+
+When adding a new database helper:
+
+1. Put it in `internal`, never `public`, unless a client or maintainer must call
+   it as an RPC.
+2. `revoke execute on function ... from public, anon, authenticated, service_role;`
+   and then `grant execute` explicitly only to the roles that evaluate the
+   policy, trigger, or constraint calling it (default privileges differ between
+   hosted and local Supabase, so revoking from `public` alone is not enough).
+3. Keep `security definer` helpers pinned with `set search_path = public` and
+   schema-qualified table names.
+
+## Database tests
+
+`npm run test:db` runs the pgTAP suite in `supabase/tests/` against the local
+database (`supabase test db --local`). It needs Docker, no hosted credentials,
+and never touches the hosted project. `npm run test` stays unit-only and does
+not need Docker.
+
+Database-only start is enough — you do not need `supabase start` (Studio,
+Auth, Storage, Realtime, and Edge Runtime are not used):
+
+```bash
+npx supabase db start
+npm run test:db
+npx supabase stop
+```
+
+On this repo the database container alone uses roughly 150 MiB of RAM at idle
+(Docker on a 4 GB allocation is plenty). After adding or changing a migration,
+run `npx supabase db reset --local` before `npm run test:db` so the running
+database reflects the updated chain. Only one local stack can run at a time;
+stop it with `npx supabase stop` when finished.
+
+### Adding a test
+
+Add a `*.test.sql` file in `supabase/tests/` and wrap it in a transaction so
+every run starts clean and rolls back:
+
+```sql
+begin;
+select plan(1);
+
+-- Setup as postgres (bypasses RLS and triggers), using @example.com emails
+-- and fixed UUIDs distinct from seed.sql. Do not depend on seed.sql.
+insert into auth.users (
+  id, instance_id, aud, role, email, email_confirmed_at, created_at, updated_at
+) values (
+  '10000000-0000-4000-8000-000000000099',
+  '00000000-0000-0000-0000-000000000000',
+  'authenticated', 'authenticated', 'tester@example.com',
+  now(), now(), now()
+);
+
+-- Act as PostgREST does: set request.jwt.claims, then switch role.
+select set_config(
+  'request.jwt.claims',
+  json_build_object(
+    'sub', '10000000-0000-4000-8000-000000000099',
+    'role', 'authenticated',
+    'aud', 'authenticated'
+  )::text,
+  true
+);
+set local role authenticated;
+
+-- Use throws_ok(..., '42501', null, ...) for refused privileges and
+-- results_eq / is / is_empty for allowed and RLS-filtered queries.
+select ok(true, 'example assertion');
+
+reset role;
+select * from finish();
+rollback;
+```
+
+For `anon`, omit `sub` and set `'role', 'anon'` with `set local role anon;`.
+Call `reset role;` before inserting fixtures or inspecting state that RLS
+hides. Run a single file with `npx supabase test db --local supabase/tests/<file>.test.sql`.
 
 ## Wiring the app
 

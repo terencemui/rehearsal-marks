@@ -29,6 +29,26 @@ export const PUBLICATION_STATUSES: readonly PublicationStatus[] = [
   'rejected',
 ];
 
+/** The schema's key shape — the id a `projects` row can carry. */
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Whether `id` has the UUID shape the `projects` table keys on. */
+export function isUuid(id: string): boolean {
+  return UUID_PATTERN.test(id);
+}
+
+/**
+ * The outcome of reading a single project for an owner surface (T124):
+ * - `owned` — the current session owns the row; open it for the owner.
+ * - `not-owned` — a published public row exists for this id, owned by someone
+ *   else (or read without a session); redirect to `/gallery/:id`.
+ * - `missing` — no row is visible to the current session, or the id is not a UUID.
+ */
+export type ProjectRead =
+  | { kind: 'owned'; project: ServerProject }
+  | { kind: 'not-owned' }
+  | { kind: 'missing' };
+
 /**
  * A server project as the app reads it: the row's content, identity, review
  * state, and stamps. `playerMode` is deliberately absent — the first-open
@@ -55,6 +75,12 @@ export interface ServerProject {
   createdAt: number;
   /** Epoch ms. */
   updatedAt: number;
+  /**
+   * The row's server version: the exact `updated_at` timestamp text as
+   * PostgREST returned it (microseconds included), used as the equality
+   * condition on conditional content writes (T126).
+   */
+  version: string;
 }
 
 /** The workspace list's row: content facts plus the review state. */
@@ -86,22 +112,38 @@ export interface ProjectValues {
 }
 
 /**
- * The fields the markings autosave writes — the project's own substance, plus
- * `duration`. The update grant covers more than this, but the settings on it
- * each have an operation of their own: `visibility` (and, since T72, `naming`)
- * are project decisions written through `setVisibility` / `setNaming`, never
- * smuggled in on a markings save (ADR-0007's save split). Ownership and review
- * status are never client-settable at all; `duration` is the one exception to
- * "recording identity is fixed at creation" — the client may only correct the
- * bare-creation placeholder to the embed's measured length, never set an
- * arbitrary value, and the review trigger does not treat that correction as
- * content (see the duration-persistence migration).
+ * The fields a project save writes — the project's own substance (name,
+ * markers, movements). The update grant covers more than this, but the
+ * settings on it each have an operation of their own: `visibility` (and, since
+ * T72, `naming`) are project decisions written through `setVisibility` /
+ * `setNaming`, never smuggled in on a markings save (ADR-0007's save split).
+ * Ownership and review status are never client-settable at all. `duration` is
+ * the one exception to "recording identity is fixed at creation", and it is
+ * always written on its own as `{ duration }` (never alongside content) by a
+ * best-effort correction when the embed's measured length fills a bare
+ * project's 0 or differs from the stored one by at most 2 seconds (see T122
+ * and T143). The database bounds `duration` to 0–86,400 seconds (24 hours),
+ * exempts only those corrections from review and from moving `updated_at`, and
+ * treats any larger change — or a correction combined with a content edit — as
+ * a content edit.
  */
 export interface ProjectUpdate {
   name?: string;
   markers?: Marker[];
   movements?: Movement[];
   duration?: number;
+}
+
+/** Options for `ProjectsApi.saveProject` (T126). */
+export interface SaveProjectOptions {
+  /**
+   * Optimistic-concurrency condition: when set, the update applies only if the
+   * row's `updated_at` matches this exact timestamp text as returned by the
+   * server (microseconds included). If no row matches, the call rejects with a
+   * `version-mismatch` `ProjectsError`. Omit for deliberate single-field writes
+   * (rename, duration correction) that stay unconditional.
+   */
+  expectedVersion?: string;
 }
 
 /**
@@ -181,6 +223,8 @@ export function parseProjectRow(value: unknown): ServerProject {
     'publication_status',
   );
 
+  const updatedAtRaw = assertTimestampText(row.updated_at, 'updated_at');
+
   return {
     id: assertString(row.id, 'id'),
     name,
@@ -193,7 +237,8 @@ export function parseProjectRow(value: unknown): ServerProject {
     visibility,
     publicationStatus,
     createdAt: assertTimestamp(row.created_at, 'created_at'),
-    updatedAt: assertTimestamp(row.updated_at, 'updated_at'),
+    updatedAt: Date.parse(updatedAtRaw),
+    version: updatedAtRaw,
   };
 }
 
@@ -259,10 +304,15 @@ function assertOneOf<T extends string>(
   return text as T;
 }
 
-/** A Postgres timestamptz — PostgREST returns ISO-8601 — as epoch ms. */
-function assertTimestamp(value: unknown, label: string): number {
+/** A Postgres timestamptz — PostgREST returns ISO-8601 — validated and kept verbatim. */
+function assertTimestampText(value: unknown, label: string): string {
   const text = assertString(value, label);
   const epochMs = Date.parse(text);
   if (!Number.isFinite(epochMs)) throw invalidRow(`${label} "${text}" is not a timestamp.`);
-  return epochMs;
+  return text;
+}
+
+/** A Postgres timestamptz — PostgREST returns ISO-8601 — as epoch ms. */
+function assertTimestamp(value: unknown, label: string): number {
+  return Date.parse(assertTimestampText(value, label));
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { marker } from '../test/marker-fixture';
 import { deriveLabels } from './labels';
-import { nextMarker, previousMarker } from './navigation';
+import { FRAME_EPSILON, PREVIOUS_MARKER_GRACE_SECONDS, nextMarker, previousMarker } from './navigation';
 
 /**
  * The fixture: three markers at 10s, 20s, and 30s — labels A, B, C in time
@@ -104,5 +104,57 @@ describe('navigation with markers past the recording end', () => {
   it('leaves times unbounded when duration is unknown', () => {
     expect(nextMarker(pastEndMarkers(), 372, 0)?.id).toBe('c');
     expect(nextMarker(pastEndMarkers(), 372)?.id).toBe('c');
+  });
+});
+
+describe('previousMarker while playing', () => {
+  it('uses its own grace period constant without widening FRAME_EPSILON', () => {
+    expect(FRAME_EPSILON).toBe(0.05);
+    expect(PREVIOUS_MARKER_GRACE_SECONDS).toBe(1.5);
+  });
+
+  it('walks back past marks 10/20/30 from 35 with 0.4s of playback between presses, then wraps', () => {
+    const markers = abcMarkers();
+    expect(previousMarker(markers, 35, 40, true)?.id).toBe('c');
+    expect(previousMarker(markers, 30.4, 40, true)?.id).toBe('b');
+    expect(previousMarker(markers, 20.4, 40, true)?.id).toBe('a');
+    expect(previousMarker(markers, 10.4, 40, true)?.id).toBe('c');
+  });
+
+  it('returns the mark just passed beyond the 1.5s grace period', () => {
+    const markers = abcMarkers();
+    expect(previousMarker(markers, 32, 40, true)?.id).toBe('c');
+    expect(previousMarker(markers, 31.51, 40, true)?.id).toBe('c');
+    expect(previousMarker(markers, 31.5, 40, true)?.id).toBe('b');
+  });
+
+  it('skips marks sharing one instant as a group while playing', () => {
+    const markers = deriveLabels([
+      marker('a', 10),
+      marker('b1', 20),
+      marker('b2', 20),
+      marker('c', 30),
+    ]);
+    expect(previousMarker(markers, 20.4, 40, true)?.id).toBe('a');
+  });
+
+  it('steps back to the preceding mark when marks are closer than the grace period', () => {
+    const markers = deriveLabels([marker('a', 10), marker('b', 11), marker('c', 20)]);
+    expect(previousMarker(markers, 11.4, 40, true)?.id).toBe('a');
+  });
+
+  it('walks back past markers stored past the recording end while playing', () => {
+    const markers = deriveLabels([marker('a', 10), marker('b', 20), marker('c', 4800), marker('d', 5000)]);
+    expect(previousMarker(markers, 372, 372, true)?.id).toBe('b');
+  });
+
+  it('wraps to the last marker when before every marker while playing', () => {
+    expect(previousMarker(abcMarkers(), 0, 40, true)?.id).toBe('c');
+  });
+
+  it('keeps paused behaviour unchanged when playing is false', () => {
+    const markers = abcMarkers();
+    expect(previousMarker(markers, 30.4, 40, false)?.id).toBe('c');
+    expect(previousMarker(markers, 20.4, 40, false)?.id).toBe('b');
   });
 });

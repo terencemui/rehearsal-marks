@@ -1,43 +1,59 @@
-# Contributing a label set
+# Contributing a project
 
-A label set is the community's shared markers for a recording: your markers
-plus the facts that tie them to exactly one YouTube video. Contributing one
-happens entirely in the app — nothing to download, nothing to set up, no
-GitHub account.
+A project belongs to a signed-in user: one recording (a YouTube video), a
+name, its movements, its markers, its naming, and its visibility. Contributing
+happens entirely in the app — nothing to download, nothing to set up, no GitHub
+account.
 
-## From the app
+## Creating and marking a project
 
-You marked a public performance on YouTube and want every student to start
-from your markers. The whole path is inside the app:
+> **Playback is read-only; marking is not.** Reading and playing a published
+> project on the public gallery never changes it (ADR-0003). Authoring a
+> project's markings happens on its **Markings page** (ADR-0007): place a
+> marker at the playhead, adjust its time, give it an alias, and lay out the
+> movements. From your workspace, open the **More** menu (`⋯`) on the project
+> card and choose **Markings**; on the player page, use the **Markings →** link
+> beside the markers panel.
 
-> **Playback is read-only; marking is not.** A student practising a
-> recording never changes it (ADR-0003), and the surface that authors a
-> project's markers is a page of its own (ADR-0007): place a marker at the
-> playhead, move it, name it, and lay out the movements it belongs to. The
-> **Markings** button on the project's row in your projects list opens it,
-> as does the **Markings →** link beside a project's markers.
+1. **Sign in with Google.** The only account the app ever asks for. Reading and
+   playing published projects on the public gallery never requires an account;
+   creating and editing projects does.
+2. **Create a project in your workspace.** Open `/projects`, click **+ New
+   project**, paste a YouTube link, and click **Create from link**. The app
+   fetches the recording title once from YouTube, creates the project on the
+   server, and opens its Markings page.
+3. **Add your markings.** Play the recording and press `M` where a rehearsal
+   mark goes by — the marker falls at the playhead. Adjust anything that landed
+   early or late by nudging the active row with `[` and `]` (add `Shift` for a
+   larger step) or typing a time. Choose how the project names its rehearsal
+   marks using the **Naming** select inside **More** (`⋯`) on its workspace
+   card.
 
-1. **Open the project you want to contribute.**
-2. **Sign in with Google.** The only account the app ever asks for. Reading
-   label sets never requires one; publishing does.
-3. **Mark the recording.** A project you own is yours to fill. Play it and
-   press `M` where a landmark goes by — the marker falls at the playhead —
-   then correct anything that landed early or late, by nudging it or typing
-   the time.
-4. **Submit your label set.** One step in the app. Your markers for this
-   video go to the Commons as a **pending** submission — visible to you,
-   not yet to anyone else. Submissions are limited to three per 7 days,
-   resubmissions included.
-5. **Await review.** A maintainer listens and checks the markers, exactly as
-   they would check any contribution. A set the maintainer denies comes
-   back to you with its row marked **Rejected** — submit it again, and it
-   returns to review.
-6. **Published.** Your label set loads for every student who opens the
-   video. Updating the set returns it to pending and goes through review
-   again (a contributor whose past sets were accepted publishes updates
-   immediately).
+## Visibility and review
 
-A label set is facts about a recording (like a table of contents), not
-copyrightable expression — sharing your own markers is unproblematic. Publish
-only markers you placed yourself on this exact performance: markers made
-against one recording never transfer to another, and the app says so plainly.
+Every project has a **visibility** — **public** or **private** — and there is
+no separate submit step, no submission rate limit, and no one-project-per-recording
+limit (ADR-0006):
+
+- **Public (the default).** New projects start as public so their markings can
+  reach other students on the public gallery after review. Each public project
+  carries a **publication status**:
+  - **Pending review** (`pending`): visible to you alone until a maintainer
+    reviews it.
+  - **Published** (`published`): listed on the public gallery at `/`, where
+    anyone can read and play it without an account.
+  - **Rejected** (`rejected`): visible to you alone; edit its name, markers, or
+    movements to return it to review.
+- **Private.** Visible to you alone and never reviewed. Switch a project between
+  public and private at any time using **Make private** / **Make public** in
+  the card's **More** menu (`⋯`). Making a private project public sends it
+  through review.
+- **Edits to a published project.** Changing a published public project's name,
+  markers, or movements returns it to **Pending review** until a maintainer
+  reviews the change.
+- **Trusted user.** A user with at least three published public projects is a
+  **trusted user**: their new public projects publish immediately, and their
+  edits skip review.
+
+Publish only markers you placed yourself on that exact recording: markers made
+against one recording never transfer to another.
