@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createAudioController } from '../audio';
 import type { LoadOptions, LoadResult } from '../audio';
 import { YouTubePlaybackError } from '../audio/errors';
 import { canonicalYouTubeUrl } from '../domain';
@@ -2816,5 +2817,163 @@ describe('Player — YouTube projects', () => {
       expect(strip.querySelector('.player-marker-row')).toBeNull();
       expect(sideColumn.querySelectorAll('.player-marker-row')).toHaveLength(2);
     });
+  });
+});
+
+describe('Player — YouTube load recovery (T117)', () => {
+  interface MinimalPlayerOptions {
+    events: {
+      onReady?: () => void;
+      onError?: (payload: number | { data: number }) => void;
+    };
+  }
+
+  const built: StubYouTubePlayer[] = [];
+
+  class StubYouTubePlayer {
+    readonly options: MinimalPlayerOptions;
+    readonly iframe: HTMLIFrameElement;
+    duration = 200;
+    destroy = vi.fn(() => {
+      this.iframe.remove();
+    });
+
+    constructor(host: HTMLElement, options: MinimalPlayerOptions) {
+      this.options = options;
+      this.iframe = document.createElement('iframe');
+      host.appendChild(this.iframe);
+      built.push(this);
+    }
+
+    getCurrentTime = () => 0;
+    getDuration = () => this.duration;
+    getPlayerState = () => 5;
+    playVideo = () => {};
+    pauseVideo = () => {};
+    seekTo = () => {};
+    setVolume = () => {};
+  }
+
+  afterEach(() => {
+    built.length = 0;
+    document
+      .querySelectorAll(
+        'script[src="https://www.youtube.com/iframe_api"], script[src*="www-widgetapi"]',
+      )
+      .forEach((tag) => tag.remove());
+    delete window.onYouTubeIframeAPIReady;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('recovers through Retry after a partial API load leaves a stub behind', async () => {
+    vi.useFakeTimers();
+    vi.unstubAllGlobals();
+
+    const controller = createAudioController();
+    const record = serverProject({ duration: 200 });
+    const { autosave } = testAutosave(record);
+    const { container, unmount } = render(<Player autosave={autosave} controller={controller} />);
+
+    // iframe_api ran and left a loading stub + www-widgetapi tag, then stalled.
+    vi.stubGlobal('YT', { loading: 1, loaded: 0 });
+    const widgetScript = document.createElement('script');
+    widgetScript.src =
+      'https://www.youtube.com/s/player/abc123/www-widgetapi.vflset/www-widgetapi.js';
+    document.head.appendChild(widgetScript);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/couldn’t be played/i);
+    expect(window.YT).toBeUndefined();
+    expect(document.querySelector('script[src*="www-widgetapi"]')).toBeNull();
+
+    // Unblock the script and press Retry: the card clears and a real player loads.
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(
+      document.querySelector('script[src="https://www.youtube.com/iframe_api"]'),
+    ).not.toBeNull();
+
+    vi.stubGlobal('YT', { Player: StubYouTubePlayer });
+    await act(async () => {
+      window.onYouTubeIframeAPIReady?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(built).toHaveLength(1);
+    await act(async () => {
+      built[0].options.events.onReady?.();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(container.querySelector('[data-settled]')).not.toBeNull();
+    unmount();
+  });
+
+  it('shows the failure card with no unhandled rejection when YT.Player throws', async () => {
+    vi.stubGlobal('YT', {
+      Player: class ThrowingPlayer {
+        constructor() {
+          throw new Error('constructor boom');
+        }
+      },
+    });
+
+    const controller = createAudioController();
+    const record = serverProject({ duration: 200 });
+    const { autosave } = testAutosave(record);
+    const { unmount } = render(<Player autosave={autosave} controller={controller} />);
+
+    const card = await screen.findByRole('alert');
+    expect(card).toHaveTextContent(/couldn’t be played/i);
+    expect(within(card).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    unmount();
+  });
+
+  it('shows the failure card 30s after construction when no event fires, and Retry builds a new player', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('YT', { Player: StubYouTubePlayer });
+
+    const controller = createAudioController();
+    const record = serverProject({ duration: 200 });
+    const { autosave } = testAutosave(record);
+    const { container, unmount } = render(<Player autosave={autosave} controller={controller} />);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(built).toHaveLength(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29_999);
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/couldn’t be played/i);
+    expect(built[0].destroy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(built).toHaveLength(2);
+
+    await act(async () => {
+      built[1].options.events.onReady?.();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(container.querySelector('[data-settled]')).not.toBeNull();
+    unmount();
   });
 });
