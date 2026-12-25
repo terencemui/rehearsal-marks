@@ -117,10 +117,9 @@ export function RecordingSurface({
   /**
    * The measured cap on the markers list. In the side-by-side split it keeps
    * the list's bottom within the video's, down to `MARKERS_MIN_HEIGHT`; in the
-   * stacked layout (and the failure state) it caps the list to the viewport
-   * with the same floor, so the panel fits on screen and scrolls within it.
-   * null is only the pre-measure first paint — the stylesheet's fixed cap
-   * holds until the geometry lands.
+   * failure state it caps the list to the viewport with the same floor. null is
+   * the pre-measure first paint and the stacked layout, where the stylesheet's
+   * cap holds.
    */
   const [markersMaxHeight, setMarkersMaxHeight] = useState<number | null>(null);
   // The playback store lives behind the seam; the surface subscribes to it directly.
@@ -141,9 +140,7 @@ export function RecordingSurface({
    * is the video's bottom — the gap between the list's own top and the video's
    * bottom, floored at `MARKERS_MIN_HEIGHT` so a wrapped readout alias never
    * squeezes the list away (the side column may then run below the video). In
-   * the stacked layout the list sits below the video, so the bound is the
-   * viewport instead — a panel that fits on screen and scrolls within it
-   * rather than growing the page past the fold, with the same floor. Re-run
+   * the stacked layout no inline cap is set (player.css sizes the list). Re-run
    * whenever the geometry moves (the video column grows as its embed renders
    * 16:9, the side column grows as a passed marker's alias wraps, the viewport
    * resizes).
@@ -157,6 +154,14 @@ export function RecordingSurface({
       if (videoColumn === null || list === null) return;
       const videoBottom = videoColumn.getBoundingClientRect().bottom;
       const listTop = list.getBoundingClientRect().top;
+      // Stacked layout: the side column starts under the video. Where the list
+      // sits on screen depends on the scroll, so nothing here is measured from
+      // it; the stylesheet sizes the stacked list (player.css).
+      const sideColumn = split.querySelector<HTMLElement>('.player-side-column');
+      if (sideColumn !== null && sideColumn.getBoundingClientRect().top >= videoBottom) {
+        setMarkersMaxHeight(null);
+        return;
+      }
       if (listTop >= videoBottom) {
         // No measurable layout yet (jsdom, a detached element): the stylesheet
         // cap owns the first paint.
@@ -164,12 +169,8 @@ export function RecordingSurface({
           setMarkersMaxHeight(null);
           return;
         }
-        // Stacked layout (or no measurable video): the list sits below the
-        // video, so there is no video bottom to stay within. Cap it to the
-        // viewport instead — a panel that fits on screen and scrolls within
-        // it, rather than one that grows the page past the fold. The floor
-        // keeps a fold consumed by a full-width video from collapsing it to a
-        // sliver; the stylesheet cap stays the ceiling.
+        // Side by side with no video bottom to stay within (the failure state,
+        // or a readout that has pushed the list past it): cap to the viewport.
         setMarkersMaxHeight(
           Math.min(
             MARKERS_STYLESHEET_CAP,
@@ -188,9 +189,9 @@ export function RecordingSurface({
       );
     };
     measure();
-    // The stacked cap reads the viewport's height, which the observed elements
-    // don't announce — a viewport resize must re-run the measure too, or a
-    // shorter viewport would leave the panel sticking past the new fold.
+    // The viewport-based cap reads the window's height, and crossing the
+    // stacking breakpoint swaps who sizes the list; a viewport resize must
+    // re-run the measure for both.
     const onViewportResize = (): void => measure();
     window.addEventListener('resize', onViewportResize);
     let observer: ResizeObserver | null = null;
