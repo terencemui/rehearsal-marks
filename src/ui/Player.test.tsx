@@ -2352,6 +2352,29 @@ describe('Player — the timeline strip and markers (T38)', () => {
     }
   });
 
+  it('still caps to the viewport side by side when a failed video has no height', async () => {
+    const { container } = await renderLoadedPlayer();
+    const list = container.querySelector('.player-marker-list') as HTMLElement;
+    const videoColumn = container.querySelector('.player-video-column') as HTMLElement;
+    const sideColumn = container.querySelector('.player-side-column') as HTMLElement;
+
+    // Both columns start at the same height, so this is not stacked, though
+    // the empty video column ends where the side column starts. jsdom's window
+    // is 768 tall: 768 − 600 − 8 = 160.
+    Object.defineProperty(videoColumn, 'getBoundingClientRect', {
+      value: () => boxRect({ top: 80, bottom: 80, height: 0 }),
+    });
+    Object.defineProperty(sideColumn, 'getBoundingClientRect', {
+      value: () => boxRect({ top: 80, bottom: 880, height: 800 }),
+    });
+    Object.defineProperty(list, 'getBoundingClientRect', {
+      value: () => boxRect({ top: 600, bottom: 900, height: 300 }),
+    });
+    act(() => fireResizeObservers());
+
+    expect(list.style.maxHeight).toBe('160px');
+  });
+
   it('sizes the stacked list from the small viewport height, between a floor and the cap', () => {
     expect(playerCss).toMatch(
       /@media \(max-width: 920px\) \{\s*\.player-marker-list\s*\{\s*max-height:\s*clamp\(120px, 50svh, 320px\);/,

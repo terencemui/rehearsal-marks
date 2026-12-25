@@ -235,7 +235,7 @@ export interface MarkersPanelProps {
   onSeekMovement(movement: Movement): void;
   /**
    * A measured cap on the list, so its bottom stays within the video's. When
-   * omitted the stylesheet's fixed cap owns the scroll — the stacked layout,
+   * omitted the stylesheet's cap owns the scroll — the stacked layout,
    * where there is no video bottom to stay within.
    */
   maxHeight?: number;
