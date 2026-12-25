@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router';
+import { Link, useLocation, useMatch, useNavigate } from 'react-router';
 import type { AuthState } from '../auth';
+import { OPEN_CREATE_STATE } from '../routes';
 import { UserControl } from './UserControl';
 import './navbar.css';
 
@@ -58,8 +59,8 @@ function SearchGlyph({ close = false }: { close?: boolean }) {
 }
 
 /**
- * The one global navbar (T44): the wordmark and the account control, and
- * nothing else (T86). The Gallery, Projects, and Help links are gone: the
+ * The one global navbar (T44): the wordmark, the New project link, the search
+ * and the account control, and nothing else (T86, T87, T147). The Gallery, Projects, and Help links are gone: the
  * wordmark is the way home, the account menu is the way to the workspace and
  * the account actions, and the legal documents are linked from the account
  * control in both auth states. Renders on every routed page, including the
@@ -74,7 +75,14 @@ function SearchGlyph({ close = false }: { close?: boolean }) {
  * the wordmark is announced as the app's name alone, and the box that draws
  * its initial adds nothing to read.
  *
- * The gallery search (T87, T93) is the field between them. On the gallery its
+ * The New project link (T147) leads to the workspace's one create form, and
+ * asks for it to be open; signed out, it leads to the same address's landing,
+ * which explains that creating needs an account. `/projects` has its own way
+ * to create in both auth states, so the link is absent there. It sits beside
+ * the wordmark, not the account control, and is drawn while the session is
+ * still being restored, so nothing moves it when the account control appears.
+ *
+ * The gallery search (T87, T93) is the field in the middle. On the gallery its
  * value is the URL's `?q=`, written with history replace so Back leaves the
  * gallery rather than stepping through partial queries; everywhere else it is
  * an empty draft. Enter and the magnifier button share one submit path, which
@@ -98,6 +106,7 @@ export function Navbar({
   const navigate = useNavigate();
   const pathname = location.pathname;
   const onGallery = pathname === '/';
+  const onProjects = useMatch('/projects') !== null;
   /**
    * The search override (T112): signed in at `/projects`, the field searches
    * the owner's own projects instead of the gallery — writing that route's
@@ -178,11 +187,23 @@ export function Navbar({
   return (
     <nav className="app-nav" aria-label="Primary">
       <div className={`${railClass} app-nav-inner`}>
-        <div className="app-name">
-          <Link to="/" className="app-name-link">
-            <span className="app-mark" aria-hidden="true">R</span>
-            <span className="app-name-text">Rehearsal Marks</span>
-          </Link>
+        <div className="app-nav-start">
+          <div className="app-name">
+            <Link to="/" className="app-name-link">
+              <span className="app-mark" aria-hidden="true">R</span>
+              <span className="app-name-text">Rehearsal Marks</span>
+            </Link>
+          </div>
+          {!onProjects && (
+            <Link
+              to="/projects"
+              state={authState.kind === 'anonymous' ? undefined : OPEN_CREATE_STATE}
+              className="app-nav-create"
+            >
+              <span aria-hidden="true">+</span>
+              <span className="app-nav-create-text">New project</span>
+            </Link>
+          )}
         </div>
         <form
           ref={formRef}

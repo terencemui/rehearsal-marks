@@ -238,16 +238,19 @@
 
 /* When the rail is too narrow for the wordmark, the search button, the legal
    links and Sign in on one row, Privacy · Terms leaves the signed-out bar and
-   is shown in the page footer instead (app.css, T134). Signed in, the trigger
-   is capped to the room left beside the full wordmark, the search button and
-   the gaps so a long display name ellipsises rather than pushing the others. */
+   is shown in the page footer instead (app.css, T134). */
 @container (max-width: 480px) {
   .user-signed-out .user-legal-line {
     display: none;
   }
+}
 
+/* Signed in, the trigger is capped to the room left beside the full wordmark,
+   the New project plus, the search button and the gaps (T134, T147) so a long
+   display name ellipsises rather than pushing the others. */
+@container (max-width: 620px) {
   .user-trigger {
-    max-width: min(220px, 40vw, calc(100cqi - 256px));
+    max-width: min(220px, 40vw, calc(100cqi - 304px));
   }
 }
 
@@ -255,6 +258,6 @@
    trigger regains the room the words freed. */
 @container (max-width: 400px) {
   .user-trigger {
-    max-width: min(220px, 40vw, calc(100cqi - 84px));
+    max-width: min(220px, 40vw, calc(100cqi - 124px));
   }
 }

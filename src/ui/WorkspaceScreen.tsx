@@ -1,4 +1,5 @@
-import { useNavigate, useSearchParams } from 'react-router';
+import { useEffect, useState } from 'react';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { Naming } from '../projects';
 import { validateProjectName } from '../projects/summary';
 import { ProjectsError } from '../projects/errors';
@@ -6,7 +7,7 @@ import type { SaveStatus } from '../projects/autosave';
 import { returnsToReview } from '../projects/types';
 import type { ProjectSummary, ProjectVisibility } from '../projects/types';
 import type { ProjectsApi } from '../projects/api';
-import { markingsPath } from '../routes';
+import { asksToOpenCreate, markingsPath } from '../routes';
 import { createProjectFromYouTubeLink } from '../youtube';
 import { CreateProject } from './CreateProject';
 import { pageTitle, useDocumentTitle } from './documentTitle';
@@ -121,6 +122,21 @@ export function WorkspaceScreen({
   /** The navbar's workspace-scoped search (T112) — the same `?q=` the gallery reads. */
   const [searchParams] = useSearchParams();
   const query = searchParams.get('q') ?? '';
+  /**
+   * The navbar's New project link asks for the create form to be open (T147).
+   * The ask is read once, on mount, then cleared from the history entry, which
+   * would otherwise reopen a cancelled form on reload or Back.
+   */
+  const location = useLocation();
+  const createAsked = asksToOpenCreate(location.state);
+  const [openCreateOnArrival] = useState(createAsked);
+  useEffect(() => {
+    if (!createAsked) return;
+    void navigate(
+      { pathname: location.pathname, search: location.search },
+      { replace: true, state: null, preventScrollReset: true },
+    );
+  }, [createAsked, location.pathname, location.search, navigate]);
 
   /**
    * The create surface's one input: a pasted YouTube link becomes a bare
@@ -348,6 +364,7 @@ export function WorkspaceScreen({
           linkError={linkError}
           busy={creatingFromLink}
           creatingFromLink={creatingFromLink}
+          openOnArrival={openCreateOnArrival}
           countPublished={(videoId) =>
             projectsApi.listPublishedForVideo(videoId).then((rows) => rows.length)
           }

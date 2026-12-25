@@ -13,6 +13,8 @@ export interface CreateProjectProps {
   busy?: boolean;
   /** True while *this* surface's link create runs — only then does the button report progress. */
   creatingFromLink?: boolean;
+  /** True when the user came here through the navbar's New project link (T147); read on mount only. */
+  openOnArrival?: boolean;
   /**
    * Optional: the published-project count for a video, shown as a debounced
    * peek under the field once the text parses as a YouTube link (T51). Null
@@ -45,6 +47,7 @@ export function CreateProject({
   linkError,
   busy = false,
   creatingFromLink = false,
+  openOnArrival = false,
   countPublished,
 }: CreateProjectProps) {
   const [url, setUrl] = useState('');
@@ -54,11 +57,16 @@ export function CreateProject({
   // already open, so a remount (e.g. a tab switch and back) must restore
   // that same openness rather than hide the guidance behind a button nobody
   // pressed.
-  const [isOpen, setIsOpen] = useState(() => linkError !== null || creatingFromLink);
+  const [isOpen, setIsOpen] = useState(
+    () => openOnArrival || linkError !== null || creatingFromLink,
+  );
   const inputRef = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  /** Move focus only after an explicit Open or Cancel click, never on mount. */
-  const pendingFocusRef = useRef<'input' | 'trigger' | null>(null);
+  /**
+   * Move focus only after an explicit Open or Cancel click — the navbar's New
+   * project link counts as one (T147) — never on any other mount.
+   */
+  const pendingFocusRef = useRef<'input' | 'trigger' | null>(openOnArrival ? 'input' : null);
   const inputId = useId();
   const errorId = useId();
   const peekId = useId();

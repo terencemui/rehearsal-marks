@@ -1812,13 +1812,137 @@ describe('The navbar fits on a phone (T134)', () => {
     expect(compactBlock).not.toMatch(/display:\s*none|visibility:\s*hidden/);
   });
 
-  it('caps the signed-in trigger by rail width below 480px so long names ellipsis', () => {
+  it('caps the signed-in trigger by rail width on narrow rails so long names ellipsis', () => {
     expect(userCss).toMatch(
-      /@container \(max-width: 480px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 256px\)\)/,
+      /@container \(max-width: 620px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 304px\)\)/,
     );
     expect(userCss).toMatch(
-      /@container \(max-width: 400px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 84px\)\)/,
+      /@container \(max-width: 400px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 124px\)\)/,
     );
+  });
+});
+
+describe('A new project can be started from the navbar (T147)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+
+  function newProjectLink(): HTMLElement {
+    return within(screen.getByRole('navigation')).getByRole('link', { name: 'New project' });
+  }
+
+  function queryNewProjectLink(): HTMLElement | null {
+    return within(screen.getByRole('navigation')).queryByRole('link', { name: 'New project' });
+  }
+
+  it('opens the workspace’s create form with the link field focused when signed in', async () => {
+    const user = userEvent.setup();
+    const { currentPath } = renderApp({ auth: mockAuth(OWNER), initialEntry: '/' });
+    await screen.findByRole('button', { name: 'Ava Cellist' });
+
+    await user.click(newProjectLink());
+
+    const field = await screen.findByLabelText(/paste a YouTube link/i);
+    expect(currentPath()).toBe('/projects');
+    // The list landing later must not hand focus to the page's heading (T136).
+    await screen.findByText('No projects yet.');
+    expect(field).toHaveFocus();
+  });
+
+  it('opens the form once: returning to the workspace finds it closed', async () => {
+    const user = userEvent.setup();
+    const { go, navigateTo, currentPath } = renderApp({
+      auth: mockAuth(OWNER),
+      initialEntry: '/',
+    });
+    await screen.findByRole('button', { name: 'Ava Cellist' });
+    await user.click(newProjectLink());
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }));
+    expect(screen.getByRole('button', { name: '+ New project' })).toHaveFocus();
+
+    // The same history entry again, as a reload would restore it.
+    await navigateTo('/privacy');
+    await go(-1);
+    expect(currentPath()).toBe('/projects');
+    expect(await screen.findByRole('button', { name: '+ New project' })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/paste a YouTube link/i)).not.toBeInTheDocument();
+
+    // One entry was added, not two: Back from the workspace is the gallery.
+    await go(-1);
+    expect(currentPath()).toBe('/');
+  });
+
+  it('takes a signed-out visitor to the landing without starting sign-in', async () => {
+    const user = userEvent.setup();
+    const { auth, currentPath } = renderApp({ initialEntry: '/' });
+    await findNavSignIn();
+
+    await user.click(newProjectLink());
+
+    expect(currentPath()).toBe('/projects');
+    expect(screen.getByRole('button', { name: 'Sign in with Google' })).toBeInTheDocument();
+    expect(auth.signInWithGoogle).not.toHaveBeenCalled();
+
+    // Creating is not resumed: signing in from here opens the plain workspace.
+    await signIn(user, auth);
+    expect(await screen.findByRole('button', { name: '+ New project' })).toBeInTheDocument();
+  });
+
+  it('is on every page but /projects, which has its own way to create', async () => {
+    const { navigateTo } = renderApp({ initialEntry: '/projects' });
+    await findNavSignIn();
+    expect(queryNewProjectLink()).not.toBeInTheDocument();
+    await navigateTo('/projects/');
+    expect(queryNewProjectLink()).not.toBeInTheDocument();
+
+    for (const path of ['/', '/privacy', '/terms', '/gallery/p1', '/projects/p1']) {
+      await navigateTo(path);
+      expect(newProjectLink()).toBeInTheDocument();
+    }
+  });
+
+  it('is already drawn while the session is being restored, and works once it lands', async () => {
+    const user = userEvent.setup();
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ auth, initialEntry: '/' });
+    const link = newProjectLink();
+
+    await user.click(link);
+    act(() => auth.backend.resolveRestore(OWNER));
+
+    expect(await screen.findByLabelText(/paste a YouTube link/i)).toHaveFocus();
+  });
+
+  it('saves a Markings page’s last edit on the way out', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({ id: 'p1', visibility: 'private', duration: 372, markers: [] }),
+      OWNER.id,
+    );
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 42),
+    });
+    renderApp({ api, controller, auth: mockAuth(OWNER), initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    await user.click(await screen.findByRole('button', { name: 'Add marker' }));
+
+    await user.click(newProjectLink());
+
+    expect(await screen.findByLabelText(/paste a YouTube link/i)).toHaveFocus();
+    await waitFor(() => expect(api.get('p1')?.markers).toHaveLength(1));
+  });
+
+  it('is a 32px box that shrinks to its plus, keeping its accessible name', () => {
+    const css = rulesOf(navbarCss);
+    expect(css).toMatch(/\.app-nav-create\s*\{[^}]*height:\s*32px/);
+    expect(css).toMatch(/\.app-nav-create\s*\{[^}]*white-space:\s*nowrap/);
+    // Two tight spans: beside the full centred field, and on small rails.
+    const compact =
+      css.match(
+        /@container \(\(width > 1000px\) and \(width <= 1220px\)\) or \(width <= 620px\)\s*\{([\s\S]*?\})\s*\}/,
+      )?.[1] ?? '';
+    expect(compact).toMatch(/\.app-nav-create-text\s*\{[^}]*clip-path:\s*inset\(50%\)/);
+    expect(compact).not.toMatch(/display:\s*none|visibility:\s*hidden/);
   });
 });
 

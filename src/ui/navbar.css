@@ -1,5 +1,5 @@
-/* The persistent navbar (T44): the wordmark and the account control, and
-   nothing else (T86) — the shell chrome that spans the window, its bottom
+/* The persistent navbar (T44): the wordmark, the New project link, the search
+   and the account control, and nothing else (T86, T87, T147) — the shell chrome that spans the window, its bottom
    border the only divider the chrome needs.
 
    It wears the direction (T76): the ground is the sheet's paper under a
@@ -47,6 +47,15 @@
   container-type: inline-size;
 }
 
+/* The rail's near end: the wordmark, and the New project link beside it (T147).
+   One grid item, so the page without the link carries no empty track. */
+.app-nav-start {
+  grid-area: name;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
 /* The app's name is a title on the document, so it takes the document's face.
    It is a flex row rather than a line of text because the wordmark carries a
    mark beside the words: a box needs centring against the face's cap height,
@@ -60,7 +69,6 @@
    control's box — see `.app-nav-inner` above for why the shell is reading
    it. */
 .app-name {
-  grid-area: name;
   display: flex;
   align-items: center;
   margin: 0;
@@ -102,6 +110,36 @@
   font-size: 15px;
   font-weight: 600;
   line-height: 1;
+}
+
+/* The New project link (T147) wears the account control's box (user.css): 32px,
+   one ink rule, no fill, the pencil on hover or focus. */
+.app-nav-create {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  box-sizing: border-box;
+  height: 32px;
+  min-width: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  font: 500 13.5px/1 var(--sans);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.app-nav-create:hover,
+.app-nav-create:focus-visible {
+  border-color: var(--pencil);
+  color: var(--pencil);
+}
+
+.app-nav-create:focus-visible {
+  outline: 2px solid var(--pencil);
+  outline-offset: 1px;
 }
 
 /* The gallery search (T87, T93): a 32px box ruled in the softer ink at rest
@@ -217,7 +255,7 @@
    magnifier beside the account control rather than shrinking (T94). Its panel
    drops over the page, aligned with the rail's content. 1000px leaves 260px
    either side of the centred field: 40px clear of the 220px account cap and
-   71px clear of the ~189px wordmark. */
+   31px clear of the ~189px wordmark with the 32px New project box beside it. */
 @container (max-width: 1000px) {
   .app-nav-search {
     grid-area: search;
@@ -247,6 +285,33 @@
     padding: 12px var(--rail-padding);
     background: var(--paper);
     border-bottom: 1px solid var(--rule);
+  }
+}
+
+/* The New project link is only its plus on the two spans too tight for the
+   words (T147): beside the full centred field until the rail is wide enough for
+   both, and on small rails, where the row is shared with the search button and
+   the account control. Between them the field is collapsed and the words fit.
+   They are visually hidden, not removed, so the link is still announced. */
+@container ((width > 1000px) and (width <= 1220px)) or (width <= 620px) {
+  .app-nav-start {
+    gap: 8px;
+  }
+
+  .app-nav-create {
+    display: inline-grid;
+    place-items: center;
+    width: 32px;
+    padding: 0;
+  }
+
+  .app-nav-create-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
 }
 
