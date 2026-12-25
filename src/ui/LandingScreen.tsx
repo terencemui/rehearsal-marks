@@ -1,5 +1,6 @@
 import { Link } from 'react-router';
 import { pageTitle, useDocumentTitle } from './documentTitle';
+import { useOpenCreateAsk } from './openCreate';
 import './landing.css';
 
 export interface LandingScreenProps {
@@ -21,6 +22,8 @@ export interface LandingScreenProps {
  */
 export function LandingScreen({ onSignIn, notice = null }: LandingScreenProps) {
   useDocumentTitle(pageTitle('Sign in'));
+  // Nothing to open here; taking the ask is what stops it outliving this page.
+  useOpenCreateAsk();
   return (
     <section className="landing" aria-label="Welcome">
       {notice !== null && (

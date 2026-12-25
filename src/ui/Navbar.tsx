@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import { Link, useLocation, useMatch, useNavigate } from 'react-router';
 import type { AuthState } from '../auth';
-import { OPEN_CREATE_STATE } from '../routes';
+import { OPEN_CREATE_STATE } from './openCreate';
 import { UserControl } from './UserControl';
 import './navbar.css';
 
@@ -77,8 +77,8 @@ function SearchGlyph({ close = false }: { close?: boolean }) {
  *
  * The New project link (T147) leads to the workspace's one create form, and
  * asks for it to be open; signed out, it leads to the same address's landing,
- * which explains that creating needs an account. `/projects` has its own way
- * to create in both auth states, so the link is absent there. It sits beside
+ * which explains that creating needs an account. The link is absent on `/projects`
+ * itself, which has the form's own trigger or the prompt to sign in. It sits beside
  * the wordmark, not the account control, and is drawn while the session is
  * still being restored, so nothing moves it when the account control appears.
  *
@@ -113,7 +113,7 @@ export function Navbar({
    * own `?q=`. Signed out at the same address, or anywhere else, it keeps
    * searching the gallery.
    */
-  const scopedToWorkspace = pathname === '/projects' && authState.kind === 'signed-in';
+  const scopedToWorkspace = onProjects && authState.kind === 'signed-in';
   const urlQuery = new URLSearchParams(location.search).get('q') ?? '';
   const [draft, setDraft] = useState(urlQuery);
   const [searchOpen, setSearchOpen] = useState(false);

@@ -31,7 +31,7 @@
    the wordmark's box is 27px and rides inside the row. */
 .app-nav-inner {
   display: grid;
-  /* The middle track takes whatever the wordmark and the account control
+  /* The middle track takes whatever the near end and the account control
      leave, never collapsing narrower than the 32px search button so the
      trigger cannot spill over the wordmark (T134). The wide field itself is
      centred on the rail, not on this track, since the ends are not equally

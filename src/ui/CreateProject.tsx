@@ -30,7 +30,8 @@ const PEEK_DEBOUNCE_MS = 400;
  * The one create surface: paste a YouTube link. Pasting an accepted link
  * creates a project named after the video and opens the player — there is no
  * other way into a project. Closed by default behind a "+ New project"
- * trigger (T109); it opens itself back up on mount when a rejection or an
+ * trigger (T109), unless the user came through the navbar's New project link
+ * (T147); it opens itself back up on mount when a rejection or an
  * in-flight create is already pending, so guidance is never hidden behind a
  * button nobody pressed.
  *

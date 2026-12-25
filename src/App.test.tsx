@@ -1886,7 +1886,7 @@ describe('A new project can be started from the navbar (T147)', () => {
     expect(await screen.findByRole('button', { name: '+ New project' })).toBeInTheDocument();
   });
 
-  it('is on every page but /projects, which has its own way to create', async () => {
+  it('is on every page but /projects itself', async () => {
     const { navigateTo } = renderApp({ initialEntry: '/projects' });
     await findNavSignIn();
     expect(queryNewProjectLink()).not.toBeInTheDocument();
@@ -1908,6 +1908,52 @@ describe('A new project can be started from the navbar (T147)', () => {
     await user.click(link);
     act(() => auth.backend.resolveRestore(OWNER));
 
+    expect(await screen.findByLabelText(/paste a YouTube link/i)).toHaveFocus();
+  });
+
+  it('forgets an ask made during a restore that settles signed out', async () => {
+    const user = userEvent.setup();
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ auth, initialEntry: '/' });
+    await user.click(newProjectLink());
+    act(() => auth.backend.resolveRestore(null));
+    await screen.findByRole('button', { name: 'Sign in with Google' });
+
+    await signIn(user, auth.backend);
+
+    expect(await screen.findByRole('button', { name: '+ New project' })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/paste a YouTube link/i)).not.toBeInTheDocument();
+  });
+
+  it('warns before leaving a Markings page with unsaved changes, then opens the form', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    // A published project saves by hand, so an edit is left uncommitted.
+    api.seed(
+      serverProject({
+        id: 'p1',
+        visibility: 'public',
+        publicationStatus: 'published',
+        duration: 372,
+        markers: [],
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OWNER),
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+    await user.click(await screen.findByRole('button', { name: 'Add marker' }));
+
+    await user.click(newProjectLink());
+    const discard = await screen.findByRole('button', { name: /discard/i });
+    expect(currentPath()).toBe('/projects/p1/markings');
+
+    await user.click(discard);
     expect(await screen.findByLabelText(/paste a YouTube link/i)).toHaveFocus();
   });
 

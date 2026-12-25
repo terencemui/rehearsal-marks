@@ -97,7 +97,7 @@ export interface WiredAppProps {
  * landing when signed out, T51), `/privacy` and `/terms` the legal documents,
  * `/projects/:id` the editable project page, `/gallery/:id` the read-only
  * view over a published public project, and any unknown path falls back to
- * `/`. A persistent navbar — the wordmark and the account control (T86) —
+ * `/`. A persistent navbar (T44; its contents are Navbar.tsx's to say)
  * renders on every page, inside the shared page rail. Opening a project is
  * navigation now (T45): the page is its own session, restored by a refresh of
  * its URL, and browser Back — or the wordmark — is the exit, flushing the
