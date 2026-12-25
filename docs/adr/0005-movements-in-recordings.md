@@ -2,6 +2,7 @@
 
 **Status:** Accepted — 2026-08-28
 **Amended — 2026-10-01 (#169):** a label is written in the hand the *project's* **Naming** names, and under `measures` it is not the mark's name at all. The amendment is under the "Labels restart per movement" bullet, below.
+**Amended — 2026-12-24 (T145):** an alias is unique within its movement, not across the project. Under the "A–Z letter-jump keys" bullet, below.
 **Supersedes:** the A–Z "surviving keyboard navigation" clause of ADR-0003
 
 ## Context
@@ -21,6 +22,12 @@ The domain model has no concept of a subdivision of a recording. A single video 
   >
   > _Rejected:_ a per-viewer preference, for exactly that reason; an authored-label column, which would store what a rank derives and leave the two free to disagree after a marker moves or a movement is deleted; and naming the marks by movement-qualified labels (`II-C`), which solves a different problem — which movement a mark is in — and neither the score nor the panel has one.
 - **The A–Z letter-jump keys are removed entirely** — for every project, not just multi-movement ones. Labels became ambiguous, and resolving that ambiguity (current-movement, next-occurrence, or a movement-key-first press) all fought the single-press premise of ADR-0003. With the keys gone, the alias-vs-label collision rule — which existed only to keep letter navigation unambiguous — is **dropped**; aliases keep non-empty, ≤16 chars, per-set dedupe, and case-insensitive uniqueness against *other aliases only*.
+
+  > _Amended 2026-12-24 (T145)._ That uniqueness is now **per movement**. Under `measures` the alias is the mark's name, and bar numbers restart with each movement, so a project-wide rule refused names the score really uses. Marks before the first movement form their own group, and a project with no movements is one group, as before.
+  >
+  > It is a rule for *giving* a mark a name, not for the stored document. Membership is derived, so moving a mark or a boundary can bring two marks with the same name into one movement. That move is allowed and the project still opens; renaming either mark to a name already taken there is refused as usual.
+  >
+  > _Rejected:_ enforcing it when a project is read, which would let a deleted boundary make a project unreadable; and refusing the move itself, which would make a correct boundary impossible to place until an unrelated name was changed.
 - **The practice surface.** The markers panel groups rows by movement under a sticky, scroll-driven movement header that swaps as the next movement's group scrolls into place and seeks to the movement's start when clicked. ↑/↓ still walk the full recording across movement boundaries; the practice readout's passed/next slots stay bare (movement-qualified slots and a movement subtitle line are held as prototype candidates, not shipped).
 - **Movements ship in the label set.** The project file and Commons row gain an additive `movements` array alongside markers; membership and labels are derived from it at load. Whether this rides as schema version 1 (tolerant) or 2 is a migration detail for implementation.
 

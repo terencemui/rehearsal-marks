@@ -557,12 +557,13 @@ describe('App Projects workspace', () => {
     expect(screen.queryByText('Save failed.')).not.toBeInTheDocument();
   });
 
-  it('shows the server refusal message without asking to try again when create hits invalid-project', async () => {
+  it.each([
+    ['invalid-project', 'Recording title must be at most 500 characters.'],
+    ['project-limit', "You've reached the limit of 200 projects."],
+  ] as const)('shows the server refusal message without asking to try again when create hits %s', async (code, message) => {
     const user = userEvent.setup();
     const api = fakeProjectsApi();
-    vi.spyOn(api, 'createProject').mockRejectedValueOnce(
-      new ProjectsError('Recording title must be at most 500 characters.', 'invalid-project'),
-    );
+    vi.spyOn(api, 'createProject').mockRejectedValueOnce(new ProjectsError(message, code));
     const { auth } = renderApp({ api });
     await signIn(user, auth);
 
@@ -571,7 +572,7 @@ describe('App Projects workspace', () => {
     await user.click(screen.getByRole('button', { name: 'Create from link' }));
 
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Recording title must be at most 500 characters.');
+    expect(alert).toHaveTextContent(message);
     expect(alert).not.toHaveTextContent(/try again/i);
   });
 

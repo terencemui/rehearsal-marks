@@ -1,17 +1,16 @@
 import { DomainError } from './errors';
 import type { Marker } from './marker';
-import { setAliases } from './markers';
+import { normalizeAliases } from './markers';
 import type { Movement } from './movement';
 
 /**
  * The JSON-document validators the app's boundaries share: a server project
  * row's `markers` and `movements` jsonb columns (ADR-0006), read in
  * `projects/types.ts` and `projects/read.ts`. Each validator checks shape,
- * enforces the domain's identity rules, and routes every marker through the
- * domain's own setAliases (it trims and enforces every alias rule against the
- * final derived label set), so a hand-edited document cannot smuggle in state
- * the app itself could not create. Errors are neutral DomainErrors; the owning
- * boundary rebrands them.
+ * enforces the domain's identity rules, and routes every marker's aliases
+ * through the domain's own normalizeAliases, so a hand-edited document cannot
+ * smuggle in state the app itself could not create. Errors are neutral
+ * DomainErrors; the owning boundary rebrands them.
  */
 
 type JsonObject = Record<string, unknown>;
@@ -78,10 +77,11 @@ function assertNonNegativeNumber(value: unknown, path: string): number {
 /**
  * Parses a markers document — the shared validation for the server project
  * row's `markers` column. Validates shape, enforces unique marker ids, and
- * routes every marker through the domain's own setAliases (it trims and
- * enforces every alias rule against the final derived label set), so a
- * hand-edited document cannot smuggle in state the app itself could not
- * create. Errors are neutral DomainErrors; the owning boundary rebrands them.
+ * normalizes each marker's own aliases. Two markers may share an alias here:
+ * uniqueness is a rule for naming a mark within its movement (ADR-0005), and a
+ * later move or boundary change can bring two such marks together, which must
+ * not make the project unreadable. Errors are neutral DomainErrors; the owning
+ * boundary rebrands them.
  */
 export function parseMarkers(value: unknown): Marker[] {
   const raw = assertArray(value, '"markers"');
@@ -107,18 +107,16 @@ export function parseMarkers(value: unknown): Marker[] {
     seenIds.add(m.id);
   }
 
-  let validated = markers;
-  for (const m of markers) {
+  return markers.map((m) => {
     try {
-      validated = setAliases(validated, m.id, m.aliases);
+      return { ...m, aliases: normalizeAliases(m.aliases) };
     } catch (error) {
       if (error instanceof DomainError) {
         throw invalidMarkers(`marker "${m.id}": ${error.message}`);
       }
       throw error;
     }
-  }
-  return validated;
+  });
 }
 
 /**

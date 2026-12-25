@@ -245,6 +245,23 @@ describe('createSupabaseProjectsApi writes', () => {
       code: 'banned',
     });
 
+    const full = setupAdapter(() =>
+      jsonResponse({ message: 'PROJECT_LIMIT: too many projects', code: 'P0001' }, 400),
+    );
+    await expect(
+      full.api.createProject({
+        name: 'x',
+        recordingTitle: 'r',
+        videoId: 'dQw4w9WgXcQ',
+        duration: 0,
+        markers: [],
+        movements: [],
+      }),
+    ).rejects.toMatchObject({
+      code: 'project-limit',
+      message: expect.stringMatching(/limit of 200 projects/),
+    });
+
     const failed = setupAdapter(() => jsonResponse({ message: 'boom', code: '500' }, 500));
     await expect(failed.api.deleteProject(projectId)).rejects.toMatchObject({
       code: 'fetch-failed',

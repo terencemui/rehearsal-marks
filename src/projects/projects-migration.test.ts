@@ -1,7 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { BANNED_PREFIX, PROJECT_ROW_CHECK_CONSTRAINTS } from './errors';
+import {
+  BANNED_PREFIX,
+  MAX_PROJECTS_PER_USER,
+  PROJECT_LIMIT_PREFIX,
+  PROJECT_ROW_CHECK_CONSTRAINTS,
+} from './errors';
 
 /** The repo-root-relative baseline migration, checked like a consumer would check it. */
 const migrationUrl = resolve(
@@ -55,6 +60,11 @@ const durationCheckMigrationUrl = resolve(
 const internalSchemaMigrationUrl = resolve(
   process.cwd(),
   'supabase/migrations/20261226000000_internal_helpers_and_anon_columns.sql',
+);
+
+const projectCapMigrationUrl = resolve(
+  process.cwd(),
+  'supabase/migrations/20261227000000_project_count_cap.sql',
 );
 
 /**
@@ -614,5 +624,14 @@ describe('the internal helpers and anon columns migration', () => {
 
   it('keeps the documented public functions intact', () => {
     expect(migration).not.toMatch(/drop function public\.(record_project_view|delete_my_account|moderate_project)/);
+  });
+});
+
+describe('the project count cap migration', () => {
+  const migration = readFileSync(projectCapMigrationUrl, 'utf8');
+
+  it('raises with the prefix and cap the client explains', () => {
+    expect(migration).toContain(`>= ${MAX_PROJECTS_PER_USER} then`);
+    expect(migration).toContain(`raise exception '${PROJECT_LIMIT_PREFIX}: `);
   });
 });

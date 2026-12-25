@@ -599,7 +599,7 @@ function MarkingsSurface({
     const placed = createMarker(controller.getCurrentTime());
     mutate((current) => ({
       ...current,
-      markers: addMarker(current.markers, placed),
+      markers: addMarker(current.markers, placed, current.movements),
     }));
     setChosenId(placed.id);
   }, [controller, mutate]);
@@ -647,7 +647,12 @@ function MarkingsSurface({
         // its own guidance, and the mutation never happens.
         mutate((current) => ({
           ...current,
-          markers: setAliases(current.markers, marker.id, text === '' ? [] : [text]),
+          markers: setAliases(
+            current.markers,
+            marker.id,
+            text === '' ? [] : [text],
+            current.movements,
+          ),
         }));
       } catch (error) {
         setAliasError({ markerId: marker.id, message: errorMessage(error) });

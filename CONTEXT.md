@@ -19,7 +19,7 @@ A marker's derived name (A, B, … Z, AA, AB, …), written from its time rank w
 _Avoid_: letter, index, number
 
 **Alias**:
-A user's own name for a marker ("Recap", "1"), attached to the marker's identity, never the label.
+A user's own name for a marker ("Recap", "1"), attached to the marker's identity, never the label. Unique within its movement, so bar numbers may restart with each one.
 _Avoid_: name, title, custom label
 
 **Naming**:

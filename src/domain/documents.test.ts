@@ -43,12 +43,10 @@ describe('parseMarkers', () => {
     expect(parsed.find((m) => m.id === 'b')?.aliases).toEqual(['C']);
   });
 
-  it('rejects empty, over-long, repeated, and already-taken aliases', () => {
-    const base = [marker('a', 10, ['Recap'])];
+  it('rejects empty, over-long, and repeated aliases', () => {
     expectDomainError(() => parseMarkers([marker('b', 20, ['  '])]), 'invalid-markers');
     expectDomainError(() => parseMarkers([marker('b', 20, ['x'.repeat(17)])]), 'invalid-markers');
     expectDomainError(() => parseMarkers([marker('b', 20, ['Recap', 'recap'])]), 'invalid-markers');
-    expectDomainError(() => parseMarkers([...base, marker('b', 20, ['Recap'])]), 'invalid-markers');
   });
 
   it('rejects a document that is not an array', () => {
@@ -59,6 +57,12 @@ describe('parseMarkers', () => {
 
   it('rejects a marker that is not an object', () => {
     expectDomainError(() => parseMarkers(['nope']), 'invalid-value');
+  });
+
+  it('reads markers that share an alias — a boundary change can bring them together', () => {
+    const doc = [marker('a', 10, ['12']), marker('b', 20, ['12'])];
+
+    expect(parseMarkers(doc).map((m) => m.aliases)).toEqual([['12'], ['12']]);
   });
 
   it('rejects duplicate marker ids — id is stable identity for aliases', () => {
