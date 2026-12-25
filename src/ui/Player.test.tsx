@@ -2322,17 +2322,50 @@ describe('Player — the timeline strip and markers (T38)', () => {
     expect(list.style.maxHeight).toBe('192px');
   });
 
-  it('caps the list to the viewport when stacked below the video, so the panel fits on screen', async () => {
+  it('leaves the stacked list to the stylesheet, so scrolling never resizes it', async () => {
     const { container } = await renderLoadedPlayer();
     const list = container.querySelector('.player-marker-list') as HTMLElement;
     const videoColumn = container.querySelector('.player-video-column') as HTMLElement;
+    const sideColumn = container.querySelector('.player-side-column') as HTMLElement;
 
-    // The stacked layout puts the list below the video — there is no video
-    // bottom to stay within, so the cap is the viewport instead: the gap from
-    // the list's top to the fold. jsdom's window is 768 tall, so the cap is
-    // 768 − 600 − 8 = 160, keeping the panel on screen where it scrolls.
+    // Side by side first, so there is an inline cap for stacking to clear.
+    let sideTop = 0;
+    let listTop = 100;
     Object.defineProperty(videoColumn, 'getBoundingClientRect', {
       value: () => boxRect({ top: 0, bottom: 300, height: 300 }),
+    });
+    Object.defineProperty(sideColumn, 'getBoundingClientRect', {
+      value: () => boxRect({ top: sideTop, bottom: sideTop + 600, height: 600 }),
+    });
+    Object.defineProperty(list, 'getBoundingClientRect', {
+      value: () => boxRect({ top: listTop, bottom: listTop + 120, height: 120 }),
+    });
+    act(() => fireResizeObservers());
+    expect(list.style.maxHeight).toBe('192px');
+
+    // Stacked: the side column starts under the video. The list's place on
+    // screen follows the scroll, so no inline cap may be read from it.
+    sideTop = 332;
+    for (listTop of [720, 400, 40, -200]) {
+      act(() => fireResizeObservers());
+      expect(list.style.maxHeight).toBe('');
+    }
+  });
+
+  it('still caps to the viewport side by side when a failed video has no height', async () => {
+    const { container } = await renderLoadedPlayer();
+    const list = container.querySelector('.player-marker-list') as HTMLElement;
+    const videoColumn = container.querySelector('.player-video-column') as HTMLElement;
+    const sideColumn = container.querySelector('.player-side-column') as HTMLElement;
+
+    // Both columns start at the same height, so this is not stacked, though
+    // the empty video column ends where the side column starts. jsdom's window
+    // is 768 tall: 768 − 600 − 8 = 160.
+    Object.defineProperty(videoColumn, 'getBoundingClientRect', {
+      value: () => boxRect({ top: 80, bottom: 80, height: 0 }),
+    });
+    Object.defineProperty(sideColumn, 'getBoundingClientRect', {
+      value: () => boxRect({ top: 80, bottom: 880, height: 800 }),
     });
     Object.defineProperty(list, 'getBoundingClientRect', {
       value: () => boxRect({ top: 600, bottom: 900, height: 300 }),
@@ -2342,41 +2375,14 @@ describe('Player — the timeline strip and markers (T38)', () => {
     expect(list.style.maxHeight).toBe('160px');
   });
 
-  it('floors the stacked list so a fold consumed by a full-width video never slivers it', async () => {
-    const { container } = await renderLoadedPlayer();
-    const list = container.querySelector('.player-marker-list') as HTMLElement;
-    const videoColumn = container.querySelector('.player-video-column') as HTMLElement;
-
-    // Just under the stacking breakpoint a full-width video fills the fold,
-    // leaving the list only 40px of viewport (768 − 720 − 8) — the floor
-    // keeps a usable band.
-    Object.defineProperty(videoColumn, 'getBoundingClientRect', {
-      value: () => boxRect({ top: 0, bottom: 700, height: 700 }),
-    });
-    Object.defineProperty(list, 'getBoundingClientRect', {
-      value: () => boxRect({ top: 720, bottom: 900, height: 180 }),
-    });
-    act(() => fireResizeObservers());
-
-    expect(list.style.maxHeight).toBe('120px');
-  });
-
-  it('never inflates the stacked list past the stylesheet cap', async () => {
-    const { container } = await renderLoadedPlayer();
-    const list = container.querySelector('.player-marker-list') as HTMLElement;
-    const videoColumn = container.querySelector('.player-video-column') as HTMLElement;
-
-    // A stacked layout with the list high up leaves the fold most of the
-    // viewport to spare, but the panel still tops out at the stylesheet cap.
-    Object.defineProperty(videoColumn, 'getBoundingClientRect', {
-      value: () => boxRect({ top: 0, bottom: 200, height: 200 }),
-    });
-    Object.defineProperty(list, 'getBoundingClientRect', {
-      value: () => boxRect({ top: 300, bottom: 620, height: 320 }),
-    });
-    act(() => fireResizeObservers());
-
-    expect(list.style.maxHeight).toBe('320px');
+  it('sizes the stacked list from the small viewport height, between a floor and the cap', () => {
+    expect(playerCss).toMatch(
+      /@media \(max-width: 920px\) \{\s*\.player-marker-list\s*\{\s*max-height:\s*clamp\(120px, 50svh, 320px\);/,
+    );
+    // Equal specificity, so the override has to follow the base rule.
+    expect(playerCss.indexOf('clamp(120px, 50svh, 320px)')).toBeGreaterThan(
+      playerCss.search(/max-height:\s*320px;/),
+    );
   });
 
   it('observes the columns that grow without moving the split, so the cap re-measures', async () => {
