@@ -192,6 +192,32 @@ describe('setAliases', () => {
     expectDomainError(() => setAliases(markers, 'a', ['RECAP']), 'alias-duplicate');
   });
 
+  it('lets each movement use the same alias, but refuses a repeat within one', () => {
+    const movements = [
+      { id: 'mv1', name: 'I', start: 10 },
+      { id: 'mv2', name: 'II', start: 50 },
+    ];
+    // One mark before any movement, two in the first, two in the second.
+    const markers = [
+      marker('pre', 5, ['12']),
+      marker('a', 10, ['12']),
+      marker('b', 20),
+      marker('c', 50),
+      marker('d', 60),
+    ];
+
+    // A mark on a boundary belongs to the movement that starts there.
+    const next = setAliases(markers, 'c', ['12'], movements);
+    expect(next.find((m) => m.id === 'c')?.aliases).toEqual(['12']);
+
+    expectDomainError(() => setAliases(next, 'b', ['12'], movements), 'alias-duplicate');
+    expectDomainError(() => setAliases(next, 'd', ['12'], movements), 'alias-duplicate');
+    expectDomainError(
+      () => addMarker(next, marker('e', 70, ['12']), movements),
+      'alias-duplicate',
+    );
+  });
+
   it('accepts an alias that matches a derived label — the collision rule is gone', () => {
     // ADR-0005: the alias-vs-label collision rule existed only to keep the A–Z
     // letter-jump keys unambiguous. With the keys gone, an alias may read as

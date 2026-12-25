@@ -769,6 +769,40 @@ describe('a mark can be placed, named and removed (T56)', () => {
     expect(api.get('p1')?.markers[0].aliases).toEqual([]);
   });
 
+  it('lets a second movement reuse a bar number, and refuses it within one', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi();
+    api.seed(
+      project({
+        visibility: 'private',
+        markers: [
+          { ...marker('m1', 10), aliases: ['12'] },
+          marker('m2', 20),
+          marker('m3', 30),
+        ],
+        movements: [
+          { id: 'mv1', name: 'I. Allegro', start: 0 },
+          { id: 'mv2', name: 'II. Andante', start: 25 },
+        ],
+      }),
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { container } = renderApp({ api, controller, initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+
+    await user.click(markerRows(container)[2]);
+    await user.type(aliasField(container), '12');
+    await user.tab();
+    await waitFor(() => expect(api.get('p1')?.markers[2].aliases).toEqual(['12']));
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    await user.click(markerRows(container)[1]);
+    await user.type(aliasField(container), '12');
+    await user.tab();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/already used .* in this movement/i);
+    expect(api.get('p1')?.markers[1].aliases).toEqual([]);
+  });
+
   it('keeps that guidance where it was refused — another row’s success is no answer to it', async () => {
     const user = userEvent.setup();
     const api = fakeProjectsApi();

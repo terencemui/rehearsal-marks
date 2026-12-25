@@ -11,7 +11,8 @@ export type ProjectsErrorCode =
   | 'not-found'
   | 'version-mismatch'
   | 'invalid-response'
-  | 'invalid-project';
+  | 'invalid-project'
+  | 'project-limit';
 
 export class ProjectsError extends Error {
   readonly code: ProjectsErrorCode;
@@ -33,6 +34,13 @@ export class ProjectsError extends Error {
  * migration SQL.
  */
 export const BANNED_PREFIX = 'BANNED';
+
+/**
+ * The prefix and cap the project-count trigger enforces (T145 migration). Kept
+ * in sync with the trigger by `src/projects/projects-migration.test.ts`.
+ */
+export const PROJECT_LIMIT_PREFIX = 'PROJECT_LIMIT';
+export const MAX_PROJECTS_PER_USER = 200;
 
 /**
  * Check constraint names enforced on `public.projects` by the row-limits

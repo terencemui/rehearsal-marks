@@ -151,7 +151,8 @@ Calling `publish` without the third argument is refused with an error naming
 `updated_at` moves when `name`, `markers`, `movements`, `visibility`, `naming`,
 or `publication_status` changes, so an owner's autosave or rename between
 review and publish invalidates the reviewed timestamp. A `duration`-only update
-does not move `updated_at`.
+moves it only when it changes a known length by more than 2 seconds; the first
+measured length and small corrections do not.
 
 #### The moderation hold
 

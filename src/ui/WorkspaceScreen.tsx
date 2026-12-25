@@ -29,7 +29,8 @@ function isDirectReasonError(error: unknown): error is ProjectsError {
     (error.code === 'banned' ||
       error.code === 'not-signed-in' ||
       error.code === 'not-found' ||
-      error.code === 'invalid-project')
+      error.code === 'invalid-project' ||
+      error.code === 'project-limit')
   );
 }
 

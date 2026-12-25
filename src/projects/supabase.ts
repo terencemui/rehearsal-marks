@@ -16,7 +16,12 @@
 
 import { createClient, isAuthRetryableFetchError } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { PROJECT_ROW_CHECK_CONSTRAINTS, ProjectsError } from './errors';
+import {
+  MAX_PROJECTS_PER_USER,
+  PROJECT_LIMIT_PREFIX,
+  PROJECT_ROW_CHECK_CONSTRAINTS,
+  ProjectsError,
+} from './errors';
 import { PROJECT_NAME_MAX_LENGTH, RECORDING_TITLE_MAX_LENGTH } from './summary';
 import type { ProjectsApi } from './api';
 import { isUuid, parseProjectRow, summarizeProject } from './types';
@@ -326,7 +331,7 @@ const CHECK_CONSTRAINT_MESSAGES: ReadonlyArray<readonly [string, string]> = [
 /**
  * A PostgREST rejection, translated into the app's own vocabulary. The
  * moderation-gate trigger's `BANNED` prefix (pinned by the migration contract
- * test) is the suspension; HTTP 401 or `PGRST301`–`PGRST303` is an expired or
+ * test) is the suspension; `PROJECT_LIMIT` is a create past the cap; HTTP 401 or `PGRST301`–`PGRST303` is an expired or
  * invalid session; a missing row is the 404; a Postgres check violation
  * (`23514`) is an `invalid-project` refusal whose message explains what broke
  * instead of blaming the connection; timeouts and everything else — network
@@ -356,6 +361,12 @@ export function postgrestErrorToProjectsError(
     return new ProjectsError(
       'This account is suspended from editing projects.',
       'banned',
+    );
+  }
+  if (message.startsWith(PROJECT_LIMIT_PREFIX)) {
+    return new ProjectsError(
+      `You've reached the limit of ${MAX_PROJECTS_PER_USER} projects. Delete one to make room for another.`,
+      'project-limit',
     );
   }
   if (status === 401 || AUTH_ERROR_CODES.has(code)) {
