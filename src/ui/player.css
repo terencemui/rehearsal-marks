@@ -550,11 +550,9 @@ where they are. */
 
 /* The list scrolls within its band. In the side-by-side split the player
    measures that band against the video's bottom and caps the list inline, so
-   a marker-heavy project never outruns the recording. In the stacked layout
-   the player measures the viewport instead (the list sits below the video,
-   with no bottom to stay within) — this fixed cap is the ceiling that keeps
-   the panel at the design's tallest, plus the first paint before the geometry
-   is known. */
+   a marker-heavy project never outruns the recording. This fixed cap is the
+   ceiling that keeps the panel at the design's tallest, plus the first paint
+   before the geometry is known; the stacked layout overrides it below. */
 .player-marker-list {
   list-style: none;
   margin: 0;
@@ -564,6 +562,16 @@ where they are. */
   gap: 2px;
   max-height: 320px;
   overflow-y: auto;
+}
+
+/* Stacked (the split's breakpoint, above): the list sits below the video, so
+   its band comes from the viewport's height alone, never from where the list
+   has been scrolled to (T146). `svh` keeps it still as a phone's address bar
+   hides and shows. */
+@media (max-width: 920px) {
+  .player-marker-list {
+    max-height: clamp(120px, 50svh, 320px);
+  }
 }
 
 /* Closed up rather than given daylight, where the rows have their own
