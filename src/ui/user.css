@@ -247,10 +247,11 @@
 
 /* Signed in, the trigger is capped to the room left beside the full wordmark,
    the New project plus, the search button and the gaps (T134, T147) so a long
-   display name ellipsises rather than pushing the others. */
+   display name ellipsises rather than pushing the others. The room is what the
+   name's wider fallback face leaves. */
 @container (max-width: 620px) {
   .user-trigger {
-    max-width: min(220px, 40vw, calc(100cqi - 304px));
+    max-width: min(220px, 40vw, calc(100cqi - 308px));
   }
 }
 

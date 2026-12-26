@@ -1190,11 +1190,13 @@ describe('The navbar wears the direction (T76)', () => {
   });
 
   it('keeps the navbar’s 57px row in both auth states', () => {
-    // 12px above, the 32px control, 12px below, and the hairline: the height
+    // 12px above, the 32px boxes, 12px below, and the hairline: the height
     // the shell's player rail budget pays for (app.css). A taller control
     // would take those pixels off the recording.
     expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*padding-block:\s*12px/);
     expect(userCss).toMatch(/\.user-sign-in,\s*\.user-trigger\s*\{[^}]*height:\s*32px/);
+    // The wordmark's mark is the same height as the boxes beside it (T147).
+    expect(navbarCss).toMatch(/\.app-mark\s*\{[^}]*height:\s*32px/);
     expect(navbarCss).toMatch(/\.app-nav\s*\{[^}]*border-bottom:\s*1px solid var\(--rule\)/);
   });
 });
@@ -1470,7 +1472,7 @@ describe('The gallery search (T87)', () => {
     expect(navbarCss).not.toMatch(/grid-template-areas:\s*'name auth'\s*'search search'/);
     expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*container-type:\s*inline-size/);
     expect(navbarCss).toMatch(
-      /@container \(max-width: 1000px\)\s*\{[\s\S]*?\.app-nav-search-trigger\s*\{[^}]*display:\s*inline-grid/,
+      /@container \(max-width: 1020px\)\s*\{[\s\S]*?\.app-nav-search-trigger\s*\{[^}]*display:\s*inline-grid/,
     );
 
     // One box rule: 32px, the softer ink at rest going to the full ink on
@@ -1606,7 +1608,7 @@ describe('The gallery search (T87)', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(trigger).toHaveAttribute('aria-controls', 'app-nav-search-panel');
     expect(navbarCss).toMatch(
-      /@container \(max-width: 1000px\)\s*\{[\s\S]*?\.app-nav-search-trigger\s*\{[^}]*display:\s*inline-grid/,
+      /@container \(max-width: 1020px\)\s*\{[\s\S]*?\.app-nav-search-trigger\s*\{[^}]*display:\s*inline-grid/,
     );
     expect(navbarCss).toMatch(
       /\.app-nav-search\[data-open='true'\] \.app-nav-search-panel\s*\{[^}]*display:\s*flex/,
@@ -1814,7 +1816,7 @@ describe('The navbar fits on a phone (T134)', () => {
 
   it('caps the signed-in trigger by rail width on narrow rails so long names ellipsis', () => {
     expect(userCss).toMatch(
-      /@container \(max-width: 620px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 304px\)\)/,
+      /@container \(max-width: 620px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 308px\)\)/,
     );
     expect(userCss).toMatch(
       /@container \(max-width: 400px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 124px\)\)/,
@@ -1985,7 +1987,7 @@ describe('A new project can be started from the navbar (T147)', () => {
     // Two tight spans: beside the full centred field, and on small rails.
     const compact =
       css.match(
-        /@container \(\(width > 1000px\) and \(width <= 1220px\)\) or \(width <= 620px\)\s*\{([\s\S]*?\})\s*\}/,
+        /@container \(\(width > 1020px\) and \(width <= 1220px\)\) or \(width <= 620px\)\s*\{([\s\S]*?\})\s*\}/,
       )?.[1] ?? '';
     expect(compact).toMatch(/\.app-nav-create-text\s*\{[^}]*clip-path:\s*inset\(50%\)/);
     expect(compact).not.toMatch(/display:\s*none|visibility:\s*hidden/);
