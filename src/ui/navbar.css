@@ -1,5 +1,5 @@
-/* The persistent navbar (T44): the wordmark and the account control, and
-   nothing else (T86) — the shell chrome that spans the window, its bottom
+/* The persistent navbar (T44): the wordmark, the search, the New project link
+   and the account control, and nothing else (T86, T87, T147) — the shell chrome that spans the window, its bottom
    border the only divider the chrome needs.
 
    It wears the direction (T76): the ground is the sheet's paper under a
@@ -27,24 +27,39 @@
    derived from the chrome above and below the recording (app.css), and the
    navbar's 57px — this padding, the tallest thing in the row, and the hairline
    under it — is part of that sum. Nothing here may grow it either, and the
-   tallest thing is the account control's 32px box (user.css), not the name:
-   the wordmark's box is 27px and rides inside the row. */
+   tallest thing is the 32px box that the wordmark's mark, the New project link,
+   the search and the account control (user.css) all share. */
 .app-nav-inner {
   display: grid;
-  /* The middle track takes whatever the wordmark and the account control
+  /* The middle track takes whatever the near end and the account control
      leave, never collapsing narrower than the 32px search button so the
      trigger cannot spill over the wordmark (T134). The wide field itself is
      centred on the rail, not on this track, since the ends are not equally
      wide (T94). */
   grid-template-columns: auto minmax(32px, 1fr) auto;
-  grid-template-areas: 'name search auth';
-  align-items: center;
+  grid-template-areas: 'name search end';
+  /* Every box in the row is 32px, so the top is the middle too, until a notice
+     hangs under the account control (user.css): then the row stays level above
+     it (T147). */
+  align-items: start;
   gap: 8px;
   padding-block: 12px;
   /* The field collapses on the rail's actual width, not the window's: the
      player rail is also capped by the window's height (app.css), so a
      short-wide window is tight at any viewport width (T94). */
   container-type: inline-size;
+}
+
+/* The rail's far end: the New project link, and the account control beside it
+   (T147). One grid item, so the page without the link carries no empty track.
+   They align at the top, so a notice under the account control leaves the two
+   boxes level. */
+.app-nav-end {
+  grid-area: end;
+  justify-self: end;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
 }
 
 /* The app's name is a title on the document, so it takes the document's face.
@@ -54,11 +69,10 @@
 
    It is a flex row for a second reason — it has one child, the link, and a
    flex container lays its item out by its own height rather than on a line
-   box's baseline. The name's height is therefore its content's exactly (27px,
+   box's baseline. The name's height is therefore its content's exactly (32px,
    the box's), with no half-leading a face's metrics could add to it. That is
-   what keeps the name out of the navbar's height, which is the account
-   control's box — see `.app-nav-inner` above for why the shell is reading
-   it. */
+   what keeps the name from growing the navbar past its 32px row — see
+   `.app-nav-inner` above for why the shell is reading it. */
 .app-name {
   grid-area: name;
   display: flex;
@@ -86,7 +100,8 @@
 /* The mark in the wordmark (T76). A rehearsal mark in a score is a letter in a
    ruled box: the app is named after the object, and the name's own initial is
    the one letter that can stand for all of them. It is the same box the
-   practice readout draws (player.css), at the size a 21px name has room for.
+   practice readout draws (player.css), at the 32px of the navbar's other boxes,
+   so the row reads as one line of them (T147).
 
    Markup rather than the prototype's `content` pseudo-element, and `aria-hidden`
    (Navbar.tsx): the box is drawn but not announced, so the wordmark reads as
@@ -96,12 +111,42 @@
   display: grid;
   place-items: center;
   box-sizing: border-box;
-  width: 27px;
-  height: 27px;
+  width: 32px;
+  height: 32px;
   border: 1.5px solid var(--ink);
-  font-size: 15px;
+  font-size: 18px;
   font-weight: 600;
   line-height: 1;
+}
+
+/* The New project link (T147) wears the account control's box (user.css): 32px,
+   one ink rule, no fill, the pencil on hover or focus. */
+.app-nav-create {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  box-sizing: border-box;
+  height: 32px;
+  min-width: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  font: 500 13.5px/1 var(--sans);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.app-nav-create:hover,
+.app-nav-create:focus-visible {
+  border-color: var(--pencil);
+  color: var(--pencil);
+}
+
+.app-nav-create:focus-visible {
+  outline: 2px solid var(--pencil);
+  outline-offset: 1px;
 }
 
 /* The gallery search (T87, T93): a 32px box ruled in the softer ink at rest
@@ -132,9 +177,10 @@
        it over the wordmark. `auto` makes the rail the containing block. */
     grid-area: auto;
     position: absolute;
-    top: 50%;
+    /* The rail's own padding-block: the row's top. */
+    top: 12px;
     left: 50%;
-    transform: translate(-50%, -50%);
+    transform: translateX(-50%);
     width: 480px;
   }
 }
@@ -206,19 +252,13 @@
   display: none;
 }
 
-/* The account control sits at the rail's far end. */
-.app-nav-auth {
-  grid-area: auth;
-  justify-self: end;
-}
-
 /* Once the rail's content is too narrow for the 480px field plus clearance
    from the wordmark and the account control, the field collapses into a
-   magnifier beside the account control rather than shrinking (T94). Its panel
-   drops over the page, aligned with the rail's content. 1000px leaves 260px
-   either side of the centred field: 40px clear of the 220px account cap and
-   71px clear of the ~189px wordmark. */
-@container (max-width: 1000px) {
+   magnifier beside the far end's boxes rather than shrinking (T94). Its panel
+   drops over the page, aligned with the rail's content. 1020px leaves 270px
+   either side of the centred field: 10px clear of the 220px account cap with
+   the 32px New project box beside it. */
+@container (max-width: 1020px) {
   .app-nav-search {
     grid-area: search;
     position: static;
@@ -247,6 +287,33 @@
     padding: 12px var(--rail-padding);
     background: var(--paper);
     border-bottom: 1px solid var(--rule);
+  }
+}
+
+/* The New project link is only its plus on the two spans too tight for the
+   words (T147): beside the full centred field until the rail is wide enough for
+   both, and on small rails, where the row is shared with the search button and
+   the account control. Between them the field is collapsed and the words fit.
+   They are visually hidden, not removed, so the link is still announced. */
+@container ((width > 1020px) and (width <= 1200px)) or (width <= 620px) {
+  .app-nav-end {
+    gap: 8px;
+  }
+
+  .app-nav-create {
+    display: inline-grid;
+    place-items: center;
+    width: 32px;
+    padding: 0;
+  }
+
+  .app-nav-create-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
 }
 
