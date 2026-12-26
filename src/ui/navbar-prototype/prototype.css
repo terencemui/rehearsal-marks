@@ -1,0 +1,142 @@
+/* PROTOTYPE: overrides on top of the real navbar.css, one block per variant. A is the
+   shipped layout and needs none. */
+
+.pv-B .app-name,
+.pv-C .app-name,
+.pv-D .app-name {
+  grid-area: name;
+}
+
+/* B: create sits beside the account control, the field stays centred. */
+.pv-end {
+  grid-area: auth;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* C: field and create are one centred group. */
+.pv-middle {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 480px;
+}
+.pv-C .app-nav-search {
+  position: static;
+  transform: none;
+  flex: 1;
+  width: auto;
+}
+@container (min-width: 1120px) {
+  .pv-middle {
+    width: 600px;
+  }
+}
+@container (max-width: 1020px) {
+  .pv-middle {
+    grid-area: search;
+    position: static;
+    transform: none;
+    justify-self: end;
+    width: auto;
+  }
+}
+
+/* D: everything but the account packs from the left; the field takes the room there is. */
+.pv-D .app-nav-inner {
+  display: flex;
+}
+.pv-D .app-nav-auth {
+  margin-left: auto;
+}
+.pv-D .app-nav-search {
+  position: static;
+  transform: none;
+  flex: 1;
+  width: auto;
+  max-width: 480px;
+  margin-left: 16px;
+}
+@container (max-width: 1020px) and (min-width: 820.02px) {
+  .pv-D .app-nav-search-trigger {
+    display: none;
+  }
+  .pv-D .app-nav-search-panel,
+  .pv-D .app-nav-search[data-open='true'] .app-nav-search-panel {
+    position: static;
+    display: flex;
+    padding: 0;
+    border: 0;
+  }
+}
+@container (max-width: 820px) {
+  .pv-D .app-nav-search {
+    flex: none;
+    margin-left: 0;
+  }
+}
+
+/* C and D never need the plus alone beside the open field: undo navbar.css's
+   1020-1220px shrink. */
+@container (width > 1020px) and (width <= 1220px) {
+  .pv-C .app-nav-create,
+  .pv-D .app-nav-create {
+    display: inline-flex;
+    width: auto;
+    padding: 0 12px;
+  }
+  .pv-C .app-nav-create-text,
+  .pv-D .app-nav-create-text {
+    position: static;
+    width: auto;
+    height: auto;
+    margin: 0;
+    clip-path: none;
+  }
+}
+
+.pv-switcher {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  z-index: 1000;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: #14161a;
+  box-shadow: 0 4px 20px rgb(0 0 0 / 35%);
+  color: #fff;
+  font: 500 13px/1 system-ui, sans-serif;
+  white-space: nowrap;
+}
+.pv-switcher button,
+.pv-switcher select {
+  height: 28px;
+  border: 0;
+  border-radius: 14px;
+  padding: 0 10px;
+  background: #3a3e46;
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+.pv-label {
+  min-width: 215px;
+  text-align: center;
+}
+@media (max-width: 480px) {
+  .pv-label {
+    min-width: 0;
+    max-width: 130px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
