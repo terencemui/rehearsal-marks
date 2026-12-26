@@ -59,7 +59,7 @@ function SearchGlyph({ close = false }: { close?: boolean }) {
 }
 
 /**
- * The one global navbar (T44): the wordmark, the New project link, the search
+ * The one global navbar (T44): the wordmark, the search, the New project link
  * and the account control, and nothing else (T86, T87, T147). The Gallery, Projects, and Help links are gone: the
  * wordmark is the way home, the account menu is the way to the workspace and
  * the account actions, and the legal documents are linked from the account
@@ -79,8 +79,8 @@ function SearchGlyph({ close = false }: { close?: boolean }) {
  * asks for it to be open; signed out, it leads to the same address's landing,
  * which explains that creating needs an account. The link is absent on `/projects`
  * itself, which has the form's own trigger or the prompt to sign in. It sits beside
- * the wordmark, not the account control, and is drawn while the session is
- * still being restored, so nothing moves it when the account control appears.
+ * the account control, whose width is unknown until the session is restored, so
+ * the two are drawn together: a link drawn first would jump when it appeared.
  *
  * The gallery search (T87, T93) is the field in the middle. On the gallery its
  * value is the URL's `?q=`, written with history replace so Back leaves the
@@ -187,23 +187,11 @@ export function Navbar({
   return (
     <nav className="app-nav" aria-label="Primary">
       <div className={`${railClass} app-nav-inner`}>
-        <div className="app-nav-start">
-          <div className="app-name">
-            <Link to="/" className="app-name-link">
-              <span className="app-mark" aria-hidden="true">R</span>
-              <span className="app-name-text">Rehearsal Marks</span>
-            </Link>
-          </div>
-          {!onProjects && (
-            <Link
-              to="/projects"
-              state={authState.kind === 'anonymous' ? undefined : OPEN_CREATE_STATE}
-              className="app-nav-create"
-            >
-              <span aria-hidden="true">+</span>
-              <span className="app-nav-create-text">New project</span>
-            </Link>
-          )}
+        <div className="app-name">
+          <Link to="/" className="app-name-link">
+            <span className="app-mark" aria-hidden="true">R</span>
+            <span className="app-name-text">Rehearsal Marks</span>
+          </Link>
         </div>
         <form
           ref={formRef}
@@ -238,7 +226,17 @@ export function Navbar({
             </button>
           </div>
         </form>
-        <div className="app-nav-auth">
+        <div className="app-nav-end">
+          {!onProjects && authState.kind !== 'restoring' && (
+            <Link
+              to="/projects"
+              state={authState.kind === 'signed-in' ? OPEN_CREATE_STATE : undefined}
+              className="app-nav-create"
+            >
+              <span aria-hidden="true">+</span>
+              <span className="app-nav-create-text">New project</span>
+            </Link>
+          )}
           <UserControl
             state={authState}
             onSignIn={onSignIn}

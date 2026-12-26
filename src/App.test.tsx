@@ -1456,7 +1456,7 @@ describe('The gallery search (T87)', () => {
     expect(navbarCss).toMatch(
       /\.app-nav-inner\s*\{[^}]*grid-template-columns:\s*auto minmax\(32px, 1fr\) auto/,
     );
-    expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*grid-template-areas:\s*'name search auth'/);
+    expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*grid-template-areas:\s*'name search end'/);
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*grid-area:\s*search/);
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*width:\s*100%/);
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*max-width:\s*480px/);
@@ -1465,7 +1465,7 @@ describe('The gallery search (T87)', () => {
     );
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*width:\s*480px/);
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*left:\s*50%/);
-    expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*transform:\s*translate\(-50%, -50%\)/);
+    expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*transform:\s*translateX\(-50%\)/);
     // The narrow width is the disclosure, not a second row or a shrunken
     // field (T94): the rail is the query container, so the player's
     // height-capped rail collapses too.
@@ -1901,30 +1901,25 @@ describe('A new project can be started from the navbar (T147)', () => {
     }
   });
 
-  it('is already drawn while the session is being restored, and works once it lands', async () => {
-    const user = userEvent.setup();
+  it.each([
+    ['signed in', OWNER],
+    ['signed out', null],
+  ])('arrives together with the account control when the session settles %s', async (_, owner) => {
     const auth = mockAuth(null, { holdRestore: true });
     renderApp({ auth, initialEntry: '/' });
+    // Drawn first, it would jump left when the account control took its room.
+    expect(queryNewProjectLink()).not.toBeInTheDocument();
+
+    act(() => auth.backend.resolveRestore(owner));
+
+    const control = owner
+      ? await screen.findByRole('button', { name: owner.name })
+      : await findNavSignIn();
+    // Beside the account control, after the search, in reading and Tab order.
     const link = newProjectLink();
-
-    await user.click(link);
-    act(() => auth.backend.resolveRestore(OWNER));
-
-    expect(await screen.findByLabelText(/paste a YouTube link/i)).toHaveFocus();
-  });
-
-  it('forgets an ask made during a restore that settles signed out', async () => {
-    const user = userEvent.setup();
-    const auth = mockAuth(null, { holdRestore: true });
-    renderApp({ auth, initialEntry: '/' });
-    await user.click(newProjectLink());
-    act(() => auth.backend.resolveRestore(null));
-    await screen.findByRole('button', { name: 'Sign in with Google' });
-
-    await signIn(user, auth.backend);
-
-    expect(await screen.findByRole('button', { name: '+ New project' })).toBeInTheDocument();
-    expect(screen.queryByLabelText(/paste a YouTube link/i)).not.toBeInTheDocument();
+    const search = within(screen.getByRole('navigation')).getByRole('search');
+    expect(search.compareDocumentPosition(link)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(link.compareDocumentPosition(control)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
   it('warns before leaving a Markings page with unsaved changes, then opens the form', async () => {
@@ -1980,6 +1975,14 @@ describe('A new project can be started from the navbar (T147)', () => {
     await waitFor(() => expect(api.get('p1')?.markers).toHaveLength(1));
   });
 
+  it('is not pushed along by a notice under the account control', () => {
+    // The notice's width is cancelled by its margin, and the row stays level
+    // above it rather than centring on the taller bar.
+    expect(userCss).toMatch(/\.user-notice\s*\{[^}]*max-width:\s*min\(24em,\s*100cqi\)/);
+    expect(userCss).toMatch(/\.user-notice:not\(:first-child\)\s*\{[^}]*margin-left:\s*-24em/);
+    expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*align-items:\s*start/);
+  });
+
   it('is a 32px box that shrinks to its plus, keeping its accessible name', () => {
     const css = rulesOf(navbarCss);
     expect(css).toMatch(/\.app-nav-create\s*\{[^}]*height:\s*32px/);
@@ -1987,7 +1990,7 @@ describe('A new project can be started from the navbar (T147)', () => {
     // Two tight spans: beside the full centred field, and on small rails.
     const compact =
       css.match(
-        /@container \(\(width > 1020px\) and \(width <= 1220px\)\) or \(width <= 620px\)\s*\{([\s\S]*?\})\s*\}/,
+        /@container \(\(width > 1020px\) and \(width <= 1200px\)\) or \(width <= 620px\)\s*\{([\s\S]*?\})\s*\}/,
       )?.[1] ?? '';
     expect(compact).toMatch(/\.app-nav-create-text\s*\{[^}]*clip-path:\s*inset\(50%\)/);
     expect(compact).not.toMatch(/display:\s*none|visibility:\s*hidden/);

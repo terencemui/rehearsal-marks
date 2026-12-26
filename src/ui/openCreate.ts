@@ -19,9 +19,7 @@ function asksToOpenCreate(state: unknown): boolean {
 /**
  * Whether the user arrived through the New project link: read once, on mount,
  * then cleared from the history entry, which would otherwise reopen a cancelled
- * form on reload or Back. Everything `/projects` settles on takes the ask — the
- * signed-out landing too, so one made while the session was still being
- * restored does not wait there and open the form at a later sign-in.
+ * form on reload or Back.
  */
 export function useOpenCreateAsk(): boolean {
   const navigate = useNavigate();

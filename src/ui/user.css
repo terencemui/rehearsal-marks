@@ -224,10 +224,16 @@
    alone. */
 .user-notice {
   margin: 0;
-  max-width: 24em;
+  max-width: min(24em, 100cqi);
   font-size: 12.5px;
   line-height: 18px;
   color: var(--ink-2);
+}
+
+/* Beneath a control, it hangs to the left under the whole row and takes no width
+   of its own, or it would push the New project link into the search (T147). */
+.user-notice:not(:first-child) {
+  margin-left: -24em;
 }
 
 @media (prefers-reduced-motion: reduce) {

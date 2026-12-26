@@ -1,4 +1,4 @@
-/* The persistent navbar (T44): the wordmark, the New project link, the search
+/* The persistent navbar (T44): the wordmark, the search, the New project link
    and the account control, and nothing else (T86, T87, T147) — the shell chrome that spans the window, its bottom
    border the only divider the chrome needs.
 
@@ -37,8 +37,11 @@
      centred on the rail, not on this track, since the ends are not equally
      wide (T94). */
   grid-template-columns: auto minmax(32px, 1fr) auto;
-  grid-template-areas: 'name search auth';
-  align-items: center;
+  grid-template-areas: 'name search end';
+  /* Every box in the row is 32px, so the top is the middle too, until a notice
+     hangs under the account control (user.css): then the row stays level above
+     it (T147). */
+  align-items: start;
   gap: 8px;
   padding-block: 12px;
   /* The field collapses on the rail's actual width, not the window's: the
@@ -47,13 +50,16 @@
   container-type: inline-size;
 }
 
-/* The rail's near end: the wordmark, and the New project link beside it (T147).
-   One grid item, so the page without the link carries no empty track. */
-.app-nav-start {
-  grid-area: name;
+/* The rail's far end: the New project link, and the account control beside it
+   (T147). One grid item, so the page without the link carries no empty track.
+   They align at the top, so a notice under the account control leaves the two
+   boxes level. */
+.app-nav-end {
+  grid-area: end;
+  justify-self: end;
   display: flex;
-  align-items: center;
-  gap: 16px;
+  align-items: flex-start;
+  gap: 12px;
 }
 
 /* The app's name is a title on the document, so it takes the document's face.
@@ -68,6 +74,7 @@
    what keeps the name from growing the navbar past its 32px row — see
    `.app-nav-inner` above for why the shell is reading it. */
 .app-name {
+  grid-area: name;
   display: flex;
   align-items: center;
   margin: 0;
@@ -170,9 +177,10 @@
        it over the wordmark. `auto` makes the rail the containing block. */
     grid-area: auto;
     position: absolute;
-    top: 50%;
+    /* The rail's own padding-block: the row's top. */
+    top: 12px;
     left: 50%;
-    transform: translate(-50%, -50%);
+    transform: translateX(-50%);
     width: 480px;
   }
 }
@@ -244,19 +252,12 @@
   display: none;
 }
 
-/* The account control sits at the rail's far end. */
-.app-nav-auth {
-  grid-area: auth;
-  justify-self: end;
-}
-
 /* Once the rail's content is too narrow for the 480px field plus clearance
    from the wordmark and the account control, the field collapses into a
-   magnifier beside the account control rather than shrinking (T94). Its panel
+   magnifier beside the far end's boxes rather than shrinking (T94). Its panel
    drops over the page, aligned with the rail's content. 1020px leaves 270px
-   either side of the centred field: 50px clear of the 220px account cap, and
-   10px clear of the wordmark with the 32px New project box beside it when the
-   name is in the wider fallback face (~220px, against ~194px). */
+   either side of the centred field: 10px clear of the 220px account cap with
+   the 32px New project box beside it. */
 @container (max-width: 1020px) {
   .app-nav-search {
     grid-area: search;
@@ -294,8 +295,8 @@
    both, and on small rails, where the row is shared with the search button and
    the account control. Between them the field is collapsed and the words fit.
    They are visually hidden, not removed, so the link is still announced. */
-@container ((width > 1020px) and (width <= 1220px)) or (width <= 620px) {
-  .app-nav-start {
+@container ((width > 1020px) and (width <= 1200px)) or (width <= 620px) {
+  .app-nav-end {
     gap: 8px;
   }
 
