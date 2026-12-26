@@ -1190,11 +1190,13 @@ describe('The navbar wears the direction (T76)', () => {
   });
 
   it('keeps the navbar’s 57px row in both auth states', () => {
-    // 12px above, the 32px control, 12px below, and the hairline: the height
+    // 12px above, the 32px boxes, 12px below, and the hairline: the height
     // the shell's player rail budget pays for (app.css). A taller control
     // would take those pixels off the recording.
     expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*padding-block:\s*12px/);
     expect(userCss).toMatch(/\.user-sign-in,\s*\.user-trigger\s*\{[^}]*height:\s*32px/);
+    // The wordmark's mark is the same height as the boxes beside it (T147).
+    expect(navbarCss).toMatch(/\.app-mark\s*\{[^}]*height:\s*32px/);
     expect(navbarCss).toMatch(/\.app-nav\s*\{[^}]*border-bottom:\s*1px solid var\(--rule\)/);
   });
 });
@@ -1454,7 +1456,7 @@ describe('The gallery search (T87)', () => {
     expect(navbarCss).toMatch(
       /\.app-nav-inner\s*\{[^}]*grid-template-columns:\s*auto minmax\(32px, 1fr\) auto/,
     );
-    expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*grid-template-areas:\s*'name search auth'/);
+    expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*grid-template-areas:\s*'name search end'/);
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*grid-area:\s*search/);
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*width:\s*100%/);
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*max-width:\s*480px/);
@@ -1463,14 +1465,14 @@ describe('The gallery search (T87)', () => {
     );
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*width:\s*480px/);
     expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*left:\s*50%/);
-    expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*transform:\s*translate\(-50%, -50%\)/);
+    expect(navbarCss).toMatch(/\.app-nav-search\s*\{[^}]*transform:\s*translateX\(-50%\)/);
     // The narrow width is the disclosure, not a second row or a shrunken
     // field (T94): the rail is the query container, so the player's
     // height-capped rail collapses too.
     expect(navbarCss).not.toMatch(/grid-template-areas:\s*'name auth'\s*'search search'/);
     expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*container-type:\s*inline-size/);
     expect(navbarCss).toMatch(
-      /@container \(max-width: 1000px\)\s*\{[\s\S]*?\.app-nav-search-trigger\s*\{[^}]*display:\s*inline-grid/,
+      /@container \(max-width: 1020px\)\s*\{[\s\S]*?\.app-nav-search-trigger\s*\{[^}]*display:\s*inline-grid/,
     );
 
     // One box rule: 32px, the softer ink at rest going to the full ink on
@@ -1606,7 +1608,7 @@ describe('The gallery search (T87)', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(trigger).toHaveAttribute('aria-controls', 'app-nav-search-panel');
     expect(navbarCss).toMatch(
-      /@container \(max-width: 1000px\)\s*\{[\s\S]*?\.app-nav-search-trigger\s*\{[^}]*display:\s*inline-grid/,
+      /@container \(max-width: 1020px\)\s*\{[\s\S]*?\.app-nav-search-trigger\s*\{[^}]*display:\s*inline-grid/,
     );
     expect(navbarCss).toMatch(
       /\.app-nav-search\[data-open='true'\] \.app-nav-search-panel\s*\{[^}]*display:\s*flex/,
@@ -1812,13 +1814,186 @@ describe('The navbar fits on a phone (T134)', () => {
     expect(compactBlock).not.toMatch(/display:\s*none|visibility:\s*hidden/);
   });
 
-  it('caps the signed-in trigger by rail width below 480px so long names ellipsis', () => {
+  it('caps the signed-in trigger by rail width on narrow rails so long names ellipsis', () => {
     expect(userCss).toMatch(
-      /@container \(max-width: 480px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 256px\)\)/,
+      /@container \(max-width: 620px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 308px\)\)/,
     );
     expect(userCss).toMatch(
-      /@container \(max-width: 400px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 84px\)\)/,
+      /@container \(max-width: 400px\)\s*\{[\s\S]*?\.user-trigger\s*\{[^}]*max-width:\s*min\(220px,\s*40vw,\s*calc\(100cqi - 124px\)\)/,
     );
+  });
+});
+
+describe('A new project can be started from the navbar (T147)', () => {
+  const OWNER = { id: 'u1', name: 'Ava Cellist', email: 'ava@example.com' };
+
+  function newProjectLink(): HTMLElement {
+    return within(screen.getByRole('navigation')).getByRole('link', { name: 'New project' });
+  }
+
+  function queryNewProjectLink(): HTMLElement | null {
+    return within(screen.getByRole('navigation')).queryByRole('link', { name: 'New project' });
+  }
+
+  it('opens the workspace’s create form with the link field focused when signed in', async () => {
+    const user = userEvent.setup();
+    const { currentPath } = renderApp({ auth: mockAuth(OWNER), initialEntry: '/' });
+    await screen.findByRole('button', { name: 'Ava Cellist' });
+
+    await user.click(newProjectLink());
+
+    const field = await screen.findByLabelText(/paste a YouTube link/i);
+    expect(currentPath()).toBe('/projects');
+    // The list landing later must not hand focus to the page's heading (T136).
+    await screen.findByText('No projects yet.');
+    expect(field).toHaveFocus();
+  });
+
+  it('opens the form once: returning to the workspace finds it closed', async () => {
+    const user = userEvent.setup();
+    const { go, navigateTo, currentPath } = renderApp({
+      auth: mockAuth(OWNER),
+      initialEntry: '/',
+    });
+    await screen.findByRole('button', { name: 'Ava Cellist' });
+    await user.click(newProjectLink());
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }));
+    expect(screen.getByRole('button', { name: '+ New project' })).toHaveFocus();
+
+    // The same history entry again, as a reload would restore it.
+    await navigateTo('/privacy');
+    await go(-1);
+    expect(currentPath()).toBe('/projects');
+    expect(await screen.findByRole('button', { name: '+ New project' })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/paste a YouTube link/i)).not.toBeInTheDocument();
+
+    // One entry was added, not two: Back from the workspace is the gallery.
+    await go(-1);
+    expect(currentPath()).toBe('/');
+  });
+
+  it('takes a signed-out visitor to the landing without starting sign-in', async () => {
+    const user = userEvent.setup();
+    const { auth, currentPath } = renderApp({ initialEntry: '/' });
+    await findNavSignIn();
+
+    await user.click(newProjectLink());
+
+    expect(currentPath()).toBe('/projects');
+    expect(screen.getByRole('button', { name: 'Sign in with Google' })).toBeInTheDocument();
+    expect(auth.signInWithGoogle).not.toHaveBeenCalled();
+
+    // Creating is not resumed: signing in from here opens the plain workspace.
+    await signIn(user, auth);
+    expect(await screen.findByRole('button', { name: '+ New project' })).toBeInTheDocument();
+  });
+
+  it('is on every page but /projects itself', async () => {
+    const { navigateTo } = renderApp({ initialEntry: '/projects' });
+    await findNavSignIn();
+    expect(queryNewProjectLink()).not.toBeInTheDocument();
+    await navigateTo('/projects/');
+    expect(queryNewProjectLink()).not.toBeInTheDocument();
+
+    for (const path of ['/', '/privacy', '/terms', '/gallery/p1', '/projects/p1']) {
+      await navigateTo(path);
+      expect(newProjectLink()).toBeInTheDocument();
+    }
+  });
+
+  it.each([
+    ['signed in', OWNER],
+    ['signed out', null],
+  ])('arrives together with the account control when the session settles %s', async (_, owner) => {
+    const auth = mockAuth(null, { holdRestore: true });
+    renderApp({ auth, initialEntry: '/' });
+    // Drawn first, it would jump left when the account control took its room.
+    expect(queryNewProjectLink()).not.toBeInTheDocument();
+
+    act(() => auth.backend.resolveRestore(owner));
+
+    const control = owner
+      ? await screen.findByRole('button', { name: owner.name })
+      : await findNavSignIn();
+    // Beside the account control, after the search, in reading and Tab order.
+    const link = newProjectLink();
+    const search = within(screen.getByRole('navigation')).getByRole('search');
+    expect(search.compareDocumentPosition(link)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(link.compareDocumentPosition(control)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it('warns before leaving a Markings page with unsaved changes, then opens the form', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    // A published project saves by hand, so an edit is left uncommitted.
+    api.seed(
+      serverProject({
+        id: 'p1',
+        visibility: 'public',
+        publicationStatus: 'published',
+        duration: 372,
+        markers: [],
+      }),
+      OWNER.id,
+    );
+    const controller = mockController({ load: vi.fn(async () => ({ duration: 372 })) });
+    const { currentPath } = renderApp({
+      api,
+      controller,
+      auth: mockAuth(OWNER),
+      initialEntry: '/projects/p1/markings',
+    });
+    await waitForPlayerSettled();
+    await user.click(await screen.findByRole('button', { name: 'Add marker' }));
+
+    await user.click(newProjectLink());
+    const discard = await screen.findByRole('button', { name: /discard/i });
+    expect(currentPath()).toBe('/projects/p1/markings');
+
+    await user.click(discard);
+    expect(await screen.findByLabelText(/paste a YouTube link/i)).toHaveFocus();
+  });
+
+  it('saves a Markings page’s last edit on the way out', async () => {
+    const user = userEvent.setup();
+    const api = fakeProjectsApi(OWNER.id);
+    api.seed(
+      serverProject({ id: 'p1', visibility: 'private', duration: 372, markers: [] }),
+      OWNER.id,
+    );
+    const controller = mockController({
+      load: vi.fn(async () => ({ duration: 372 })),
+      getCurrentTime: vi.fn(() => 42),
+    });
+    renderApp({ api, controller, auth: mockAuth(OWNER), initialEntry: '/projects/p1/markings' });
+    await waitForPlayerSettled();
+    await user.click(await screen.findByRole('button', { name: 'Add marker' }));
+
+    await user.click(newProjectLink());
+
+    expect(await screen.findByLabelText(/paste a YouTube link/i)).toHaveFocus();
+    await waitFor(() => expect(api.get('p1')?.markers).toHaveLength(1));
+  });
+
+  it('is not pushed along by a notice under the account control', () => {
+    // The notice's width is cancelled by its margin, and the row stays level
+    // above it rather than centring on the taller bar.
+    expect(userCss).toMatch(/\.user-notice\s*\{[^}]*max-width:\s*min\(24em,\s*100cqi\)/);
+    expect(userCss).toMatch(/\.user-notice:not\(:first-child\)\s*\{[^}]*margin-left:\s*-24em/);
+    expect(navbarCss).toMatch(/\.app-nav-inner\s*\{[^}]*align-items:\s*start/);
+  });
+
+  it('is a 32px box that shrinks to its plus, keeping its accessible name', () => {
+    const css = rulesOf(navbarCss);
+    expect(css).toMatch(/\.app-nav-create\s*\{[^}]*height:\s*32px/);
+    expect(css).toMatch(/\.app-nav-create\s*\{[^}]*white-space:\s*nowrap/);
+    // Two tight spans: beside the full centred field, and on small rails.
+    const compact =
+      css.match(
+        /@container \(\(width > 1020px\) and \(width <= 1200px\)\) or \(width <= 620px\)\s*\{([\s\S]*?\})\s*\}/,
+      )?.[1] ?? '';
+    expect(compact).toMatch(/\.app-nav-create-text\s*\{[^}]*clip-path:\s*inset\(50%\)/);
+    expect(compact).not.toMatch(/display:\s*none|visibility:\s*hidden/);
   });
 });
 

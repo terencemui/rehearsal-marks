@@ -10,6 +10,7 @@ import { markingsPath } from '../routes';
 import { createProjectFromYouTubeLink } from '../youtube';
 import { CreateProject } from './CreateProject';
 import { pageTitle, useDocumentTitle } from './documentTitle';
+import { useOpenCreateAsk } from './openCreate';
 import { ProjectsScreen } from './ProjectsScreen';
 
 type MutationOutcome = 'saved' | 'saved-review' | 'error' | 'notice' | 'skipped';
@@ -121,6 +122,7 @@ export function WorkspaceScreen({
   /** The navbar's workspace-scoped search (T112) — the same `?q=` the gallery reads. */
   const [searchParams] = useSearchParams();
   const query = searchParams.get('q') ?? '';
+  const openCreateOnArrival = useOpenCreateAsk();
 
   /**
    * The create surface's one input: a pasted YouTube link becomes a bare
@@ -348,6 +350,7 @@ export function WorkspaceScreen({
           linkError={linkError}
           busy={creatingFromLink}
           creatingFromLink={creatingFromLink}
+          openOnArrival={openCreateOnArrival}
           countPublished={(videoId) =>
             projectsApi.listPublishedForVideo(videoId).then((rows) => rows.length)
           }
